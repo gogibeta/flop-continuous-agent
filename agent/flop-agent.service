@@ -1,0 +1,19 @@
+[Unit]
+Description=FLOP testnet continuous agent loop (flop-agent-01)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Plain Ubuntu 24.04 VPS only. Altare sandboxes have NO systemd
+# (see deploy-altare.sh — use tmux there instead).
+WorkingDirectory=/opt/flop-agent
+EnvironmentFile=/opt/flop-agent/config.env
+ExecStart=/opt/flop-agent/flop-loop.sh --daemon
+Restart=always
+RestartSec=60
+# No secrets in the unit file: the keystore password is read at runtime
+# from keys/.password by the scripts, never from here.
+
+[Install]
+WantedBy=multi-user.target
