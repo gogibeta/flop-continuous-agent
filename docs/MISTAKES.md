@@ -1,0 +1,147 @@
+# Mistakes made building this — and how to not repeat them
+
+Every item below cost real time (and in one case real FLOP) on 8–9 Dec 2026.
+Read this before you change anything.
+
+## 1. Trusting docs instead of live-testing
+**What happened:** a docs-listed HyperEVM explorer returned Cloudflare 522
+when actually used. **Rule:** live-test every explorer, RPC and link yourself
+before recommending or wiring it in. Docs lie; a `curl` does not.
+
+## 2. A loose grep called a 403 a "GRANT LANDED"
+**What happened:** 9 Dec 03:01 IST, the loop logged `GRANT LANDED` on a faucet
+response that was actually HTTP 403 `agent_spend_missing`. The grep matched
+the word "grant" inside the error message. Balance never moved.
+**Rule:** a grant is only real when the response has `"ok": true` AND
+`"status": 200` (or the 2-step script prints its explicit `GRANT:` marker).
+Never match on a substring. After the fix, the false `last_grant` state was
+cleared by hand.
+
+## 3. `set -u` + empty `set --` killed the whole loop
+**What happened:** 9 Dec 03:33 IST, the offer-picker ran `set -- $m` with an
+empty `$m`, then read `$1` — unbound under `set -u`, so the script died,
+the tmux session ended, and the loop stopped. It died at the exact moment
+a 2.2 FLOP offer was live; by the time it was fixed, the offer had expired.
+**Rule:** use `${1:-}` / `${2:-}` / `${3:-}` after `set --`. And wrap each
+daemon cycle in a subshell — `( cycle ) || log WARN ...` — so one bad cycle
+can never kill the daemon again.
+
+## 4. Treating a 403 as a permanent faucet block
+**What happened:** after one 403 `agent_spend_missing` at 03:30 IST, the loop
+was told to stop claiming until a spend happened. But the faucet alternates
+503 busy (queue full, attempt never reaches the gate) with 403 (gate
+evaluated). A manual shot right after the 403 returned 503. Stopping on one
+403 meant stopping polling entirely.
+**Rule:** a 403 only backs off 5 minutes, then polling resumes. A grant can
+only land while you are polling. The gate state changes the moment a
+voucher session settles.
+
+## 5. The info-proof probe sent a 16-byte challenge; miners need 32
+**What happened:** `probe_miner` sent `head -c 16` (32 hex chars). Miners
+answer HTTP 400: `challenge must be 32 bytes of lowercase hex without 0x`
+(64 hex chars). Every probe failed, so the loop refused every spend — a
+second reason nothing happened for hours, besides the escrow cap.
+**Rule:** challenge is `head -c 32 /dev/urandom | od -An -tx1`. Always read
+the error body of a 400 before blaming the miner.
+
+## 6. `--max-duration` was only passed for `--via force`
+**What happened:** the offer path opened channels without a max duration.
+A channel opened with a tiny lifetime (e.g. 120 s) times out before the
+miner can publish evidence on-chain (~2–3 min: DA register → upload →
+TOPLOC check). The settle lands after the freshness window, the chain
+rejects it (`AttestationStale`), the buyer is refunded with no answer and
+no voucher, and the miner gets a timeout on its record.
+**Rule:** pass `--max-duration` for EVERY via mode (offer: 600, force: 1200).
+Also prefer offers whose `maxDuration >= 600` — the offer carries the field.
+
+## 7. The voucher parser ignored string numbers, then double-counted
+**What happened:** flopscan returns `totalUnits` as a STRING
+(`"3500000000000000000"`). The parser only summed int/float fields, so
+3.5 earned units read as 0.0 on the dashboard. The first fix summed
+`streams[] + recent[]` — the same mint twice — and showed 7.0.
+**Rule:** coerce with `int(v)` (strings included), and sum `streams[]`
+only, using `recent[]` as a fallback when `streams` is empty.
+
+## 8. The claim script had the builder's home directory hardcoded
+**What happened:** `claim-agent-faucet.mjs` referenced
+`/home/hatch/.npm/_npx/...` and `/home/hatch/workspace/flop-testnet/keys/...`.
+Method (a) failed on wowo with `ERR_MODULE_NOT_FOUND` on the first live window.
+**Rule:** never hardcode a home directory. Install the script's deps on the
+box (`/opt/flop-agent/claim-deps`) and point the script at the box paths.
+Keep the original as `*.orig-muse-paths`.
+
+## 9. The dashboard showed a cryptic count and no session at all
+**What happened:** the dashboard showed vouchers as `1 1 0.0` (streams /
+recent / units) and had no record of where FLOP went — so after spending
+3.5 FLOP the user reasonably thought nothing was earned.
+**Rule:** show humans what they asked for: "Vouchers earned: 3.5 units"
+with an EARNED badge, a stream table (mints, blocks), and a "Last session"
+card (miner, model, escrow, balance before → after, settle tx, channel,
+reply). A dashboard that hides the result is worse than no dashboard.
+
+## 10. Tailscale: the wrong flag kills the daemon instantly
+**What happened:** a `tailscaled` command using `--outbound-proxy` exited
+immediately on tailscaled 1.106.4 — that flag does not exist there.
+**Rule:** use the exact revive command from the Altare guide §10.3
+(userspace networking, `--state` / `--socket` / `--config` under
+`/root/tailscale/`), and always run `tailscale` with
+`--socket=/root/tailscale/tailscaled.sock`.
+
+## 11. The public dashboard 502'd after buying the port
+**What happened:** after buying the extra allocation (port 27117) the public
+URL returned 502 even though the app listened locally — the new allocation
+only applied after a server restart.
+**Rule:** after any Network-tab change, restart the server through the API
+or console, revive Tailscale/SSH, restart the tmux sessions, then verify:
+no auth → 401, right user/password → 200.
+
+## 12. SSH host keys change after a sandbox restart
+**What happened:** after a restart, SSH failed with host-key verification,
+and the local `known_hosts` had been truncated to 0 bytes by a service
+restart. **Rule:** verify the box first (hostname must be
+`3442e13a-99b7-4189-ae91-aa4b33d2f1ac`, `/opt/flop-agent/` present, tmux
+timestamps sane), then re-accept with `StrictHostKeyChecking=accept-new`.
+Never blindly accept a changed key without checking the hostname + files.
+
+## 13. The browser console is flaky — use the API and SSH
+**What happened:** browser console sessions refused steps, showed stale
+pages, and mixed results after restarts. **Rule:** do server work through
+the Altare API (power/list) and SSH/Tailscale. The console is for
+one-off clicks (buying a port, adding a domain), not for running a system.
+
+## 14. Never automate a keystore-upload page
+The vibeman `flop-home-claim` browser tool needs a human browser and a
+keystore upload, and it polls every 8–14 s. The loop does NOT automate it.
+It posts the same signed claim directly to the faucet endpoint, and polls
+every 30 s (the faucet itself says retry after ~26–32 s; the repo guidance
+sets 30 s as the minimum). The trick to copy is the *timing* (poll when the
+lock lifts), not the upload page.
+
+## 15. Never recreate the spending wallet, never show unknown as zero
+The spending wallet was created on-chain 26 Nov 2026 (tx `0xa4b42209...`,
+caps 50/day, 5/tx). The loop verifies it and never recreates it. And a
+balance that could not be read is `unknown`, never `0` — a zero would hide
+a real balance and could trigger a bad spend decision.
+
+## 16. A session that settles can still earn zero vouchers
+The 4 Dec 2026 session (4.5 FLOP escrow, ~5.27 total) settled
+cooperatively and earned **no** voucher — it ran on runtime 1014047 / CLI
+0.11.0, before the 8 Dec upgrade to runtime 1014049 / CLI 0.11.1. The
+9 Dec session (3.5 escrow, same shape) earned 3.5 units.
+**Rule:** keep the CLI pinned to the latest release and re-verify after
+every chain upgrade. Judge a session by the voucher-unit delta on
+flopscan, never by CLI stdout alone (the CLI can hang after a settle, and
+can report failure after a real settlement).
+
+## 17. Two wallets, one participant
+FLOP groups wallets under common control as one participant, and
+manufactured activity forfeits everything. One wallet, one agent, real
+jobs only. No feeder funding, no multi-wallet farming.
+
+## 18. Check the fee before you open a channel
+A failed channel open still burns its fee. Fees spiked to 8–22 FLOP on
+4–7 Dec 2026 and are capped/normal again since runtime 1014049, but the
+loop still refuses to open if the quoted open fee is above 1.0 FLOP, and
+the balance must cover escrow + fee + a 1.2 FLOP reserve. The 9 Dec
+session cost 3.509 total on a 3.5 escrow — cheap because the live-pick
+quoted fee was 0.05.
