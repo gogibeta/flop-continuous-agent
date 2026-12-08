@@ -1,0 +1,14 @@
+# Secrets and runtime data — NEVER commit these.
+# The keystore + password live only on the box (/opt/flop-agent/keys/).
+keys/
+*.password
+.password
+.dashboard_pw_hash
+config.env
+state/
+logs/
+sessions/
+dashboard/
+__pycache__/
+*.log
+*.jsonl
