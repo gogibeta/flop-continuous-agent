@@ -827,3 +827,160 @@ the user approves. The exact changes this scan implies:
    actually up first).
 6. **Faucet queue (coming) + scored phase:** re-check when the official
    queue lands and when/if a scored phase / activation block is announced.
+
+---
+
+## 11. 2026-12-09 — Linh #3209 (miner DA failure, timeout reclaim) + workhardli xiaoyan-01
+
+Sources: @ntl_linh251 post 9 Dec 05:41 UTC —
+https://x.com/ntl_linh251/status/2130538224485625959 — and GitHub issue
+flop-labs/network#3209 (open, by ntllinh2511, 8 Dec 08:58 UTC), comment
+7541465500 (the fix write-up linked from the post). Raw: `latest-scan-
+2026-12-09/raw/` (`thread-2130538224485625959.json`, `issue-3209.json`,
+`issue-3209-comments.json`). @workhardli post 9 Dec 05:15 UTC —
+https://x.com/workhardli/status/2130531659124797912 — raw in the same
+folder (`thread-2130531659124797912.json`).
+
+### 11.1 The DA failure — why miners go dark and sessions time out
+
+- **Root cause found:** DA providers answer **HTTP 429 Too Many Requests
+  with `retry-after` up to 60 s** — they are NOT slow, they are rate
+  limiting. `da-validator` sleeps the full `retry-after` before asking
+  the same provider again. One 429 wait eats half of the worker's fixed
+  **120 s `da-validator` timeout**, which is hit regularly: median
+  `da.submit` **~100 s**, median `da.reconstruct` **~60 s** per hour on
+  Linh's worker. Packet capture proved it (429 + `retry-after: 33`,
+  then 200 after the wait). The 429s are NOT driven by the miner's own
+  volume — a single blob in flight hit 4×429 in 13 requests, and
+  providers answered 429 to a first request from an IP they hadn't seen
+  in minutes, with most `retry-after` windows resetting at the same
+  second. Looks like a shared/overloaded limiter on the provider side.
+- **Worker bug (0.1.544 and 0.1.575; almondous confirmed the same on
+  0.1.603):** when a DA step fails inside `close.transcript`,
+  `close.seal`, `close.flush`, `retirement.publish` or
+  `retirement.settle` (AttestationStale), the background recovery
+  re-publishes/reconstructs the blob successfully — and then the close
+  is **never resumed**. No `close.persist`, `close.seal`, `retirement.*`
+  or settle is ever logged for that channel. It stays `Open` until a
+  buyer (or anyone) calls `timeout`, which refunds the buyer and counts
+  against the miner's reliability, although the work was delivered and
+  acked within seconds. Two regression cases filed: (1) resume the
+  unfinished close from the checkpoint after background DA repair;
+  (2) retry `retirement.publish` from the saved `.retired` seal while
+  the channel is still `Open`. A third variant: everything completes
+  but too late for the attestation window → `AttestationStale` on
+  settle, not retried.
+- **Scale:** network-wide qwen3-8b in one window (8 Dec 16:20–23:50
+  UTC): **27,731 settled vs 14,543 timeouts (34%)**. Linh's miner in
+  the same window: **47 settled, 64 timed out**. 0xadrien9's miner
+  (0.1.575, RTX A6000, qwen3-14b, 14.5 h): 945 sessions opened, 764
+  settled, **33 channels with a close/retirement phase failed after
+  turn 0 was served and checkpointed**; 12 still `Open` (101.68 FLOP
+  escrow), 21 `Closed` without settlement (135.10 FLOP). None of the
+  33 was settled later. **A ~1-in-3 timeout rate is the current
+  environment, not a sign our picker is broken.**
+
+### 11.2 The miner-vanish — one stuck blob kills the whole miner
+
+- The worker's readiness check (`checkReady()`) loops over every failed
+  publication and retries it; it returns false as soon as one throws.
+  That feeds `is_ready` in `/session/info`, and while not ready,
+  `/session/open` answers **503** to every new buyer. So **one stuck DA
+  publication makes the miner refuse all new sessions and drops it
+  from the gateway catalogue** (`price_sources` and probes — not listed
+  as refused, just gone). Linh's miner was dark **1 h 40 min** (03:45–
+  05:22 UTC 9 Dec) with a healthy GPU, healthy endpoint, and offers
+  going out every 6 s. `/session/info` took >2 min to answer and said
+  `is_ready: false` while `calibration.ready` was true.
+- **Restart does not help:** the pending publication sits on the
+  worker's data volume; restart → reload → stuck again. It is only
+  dropped once the channel is closed, and nobody closes these (the
+  miner can't settle them, buyers rarely call `timeout`). 16 of Linh's
+  failed channels were still `Open` well past `maxDuration`.
+- **The fix, on chain all along:** `computeChannel.timeout()` is
+  permissionless once a channel is past `maxDuration`. Linh called it
+  on the 16 dead channels at 05:22 UTC: `is_ready` became true with no
+  restart, 5 sessions opened at 05:22:41, probe showed `admitted` at
+  05:25, back in `price_sources` at 05:26. Cost: +1 `timeoutCount` per
+  channel on the miner; buyers get refunded.
+- **Buyer-side meaning:** a miner that vanishes from the gateway is
+  usually not dead — it is stuck on one DA publication. Our
+  `/session/info-proof` probe (`ready: true`) already guards against
+  picking such a miner at probe time, and a session failure cools the
+  miner for 45 min (no change needed — see §11.4). And any channel of
+  ours stuck `Open` past `maxDuration` is ours to close for a refund.
+
+### 11.3 The timeout reclaim call — verified, then implemented
+
+- **Call:** `computeChannel.timeout(channelId: H256)` — exactly one
+  argument, permissionless once head > openedAt + sla.maxDuration.
+  Verified live from chain metadata 9 Dec 2026: our settled channel
+  `0x48bf065095d6d1196a7f7ff8de60a02123afc986e323d48f180b4be5530468bf`
+  has state `{"closed": null}`, openedAt 1125011, sla.maxDuration
+  1200, so its timeout block was 1126211; head was 1148461. (It was
+  skipped anyway — state Closed, not Open.)
+- **Implemented 9 Dec 11:21–11:24 IST:** new script
+  `continuous-agent/reclaim-timeout.mjs` (deployed to
+  `/opt/flop-agent/`). Guards: channel must exist on-chain (a 64-hex
+  value that is not a channel is dropped, not submitted), agent must be
+  ours (`5GFHAReP…`), state must be Open, head must be past
+  openedAt + maxDuration (read per-channel, never assumed), quoted fee
+  must fit the free balance, max 3 timeouts per run. Default is
+  dry-run; `--live` submits. The loop's `reclaim_check` in
+  `flop-loop.sh` now calls it with `--live` every cycle (DRY-RUN mode
+  skips it).
+- **First runs submitted 0 — correctly:** the settled channel was
+  skipped (Closed) and the settle-tx hash
+  `0xce29d6a7c104ffdc6bdd4fc2724efefda16b74ca467842efe3b7788a9b32739e`
+  (recorded as a "channel" by the wrapper's 64-hex scan) was dropped as
+  not-a-channel. `known_channels.json` cleaned to 1 entry. Lesson: a
+  64-hex value is not a channel id until the chain says it is.
+- **Still forbidden:** `flop channel finalize` on an Open channel
+  (`BadState` + fee burn). Timeout is the reclaim; finalize is only
+  for force-settled channels.
+
+### 11.4 Offer-path maxDuration raised 600 → 1200
+
+- **Why:** DA close steps take ~60–120 s each (flush, transcript,
+  seal, publish, settle — five steps), and a close needs several of
+  them in sequence inside the channel's lifetime. A 600-block window
+  starves the close and ends in `AttestationStale` or a stuck Open
+  channel. Standing offers allow 1200, and the force path already used
+  1200. **Changed 9 Dec 11:21 IST:** `flop-loop.sh` offer path now
+  passes `--max-duration 1200`, same as force. Escrow cap unchanged
+  (2.5 FLOP). This also closes the gap from MISTAKES.md #6, which set
+  offer 600 / force 1200.
+- **Session-open 503 handling needed no change:** a miner whose worker
+  is not ready answers 503 on open; the loop already cools any miner
+  whose session fails for 45 minutes.
+
+### 11.5 workhardli — miner xiaoyan-01 (lead, not yet verified)
+
+- **Post 9 Dec 05:15 UTC:** "xiaoyan-01", **RTX A6000, 24/7,
+  Qwen3-14B, from 0.8 FLOP, up to 32 turns/job, 24 concurrent slots.**
+  Find on flopmesh.com / hayesfloptribe.com by searching
+  "xiaoyan-01". Direct order: `POST
+  https://api.xiaoyan63.top/session/offer`.
+- **Checked 9 Dec 11:17 IST:** a GET on that endpoint returns **401**
+  — it is an authenticated session endpoint, not a public page. Do NOT
+  POST to it blindly: a POST may open a channel (escrow). Our loop
+  already scans the same flopmesh offer pool via API, so if xiaoyan-01
+  lists there we already see it. Recorded as a lead; verify as a live
+  offer (probe + escrow ≤ cap) before any spend, like any other miner.
+  Note: balance 1.126703 FLOP cannot cover even a 0.8 escrow + fee +
+  1.2 reserve, so no session is possible until a faucet grant refills
+  us.
+
+### 11.6 What this changes in our system (done 9 Dec 11:21–11:24 IST)
+
+1. Reclaim now auto-submits `computeChannel.timeout` with the guards
+   in §11.3 (was: log only).
+2. Offer-path `--max-duration` 600 → 1200 (force already 1200).
+3. `known_channels.json` pruned to real channels only.
+4. No change to faucet polling (dedicated 30 s loop), spend guards
+   (2.5 escrow cap, 1.0 fee cap, 1.2 reserve, 2/day), or the 45-min
+   miner cooldown — all already correct for this environment.
+5. **run-loop.sh footgun (found same morning):** the wrapper does NOT
+   pass `--daemon` and `flop-loop.sh` defaults `MODE="once"`, so `bash
+   run-loop.sh` alone runs ONE cycle and exits. Correct start: `bash
+   run-loop.sh --daemon`. See MISTAKES.md #20.
