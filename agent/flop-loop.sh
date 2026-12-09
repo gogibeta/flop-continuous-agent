@@ -653,7 +653,7 @@ status = {
   "spending_wallet_verified": read("../state/spending_wallet_verified", "no"),
   "cheapest_offers": readj("../state/cheapest.json", {}),
   "dry_run": "$DRY_RUN",
-  "explorer": "https://testnet.flopscan.io/accounts/$AGENT",
+  "explorer": "https://testnet.flopscan.io/account/$AGENT",
   "altare_server": "wowo (id c0bf1385-8adf-4e8c-ae83-41648beae922, shortId 3442e13a) — started 2026-12-08T18:30:01Z via API power start; API list has no live status field, verify via SSH/Tailscale/console",
 }
 json.dump(status, open(sys.argv[1], "w"), indent=2)
@@ -669,7 +669,7 @@ PY
     echo "- Next faucet window: $next_faucet"
     echo "- Last spend decision: $(state_get last_spend_decision)"
     echo "- Cheapest offers <= ${SPEND_MAX_ESCROW_FLOP} FLOP: $(cat "$STATE_DIR/cheapest.json" 2>/dev/null | head -c 500)"
-    echo "- Explorer: https://testnet.flopscan.io/accounts/$AGENT"
+    echo "- Explorer: https://testnet.flopscan.io/account/$AGENT"
     echo "- Altare server: wowo — verify running via SSH/Tailscale/console (API list has no live status)"
   } > "$DAILY_FILE"
   python3 "$BASE_DIR/dashboard.py" "$STATUS_FILE" "$DASH_DIR/index.html" "$LOG_FILE" 2>/dev/null \
