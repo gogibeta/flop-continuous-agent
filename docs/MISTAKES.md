@@ -169,3 +169,37 @@ loop still refuses to open if the quoted open fee is above 1.0 FLOP, and
 the balance must cover escrow + fee + a 1.2 FLOP reserve. The 9 Dec
 session cost 3.509 total on a 3.5 escrow — cheap because the live-pick
 quoted fee was 0.05.
+
+## 20. `run-loop.sh` without `--daemon` runs ONE cycle and exits
+**What happened:** 9 Dec 11:21 IST, `tmux ls` had no `flop-loop` and no
+loop process was running. The wrapper `run-loop.sh` does NOT pass
+`--daemon`, and `flop-loop.sh` defaults `MODE="once"` — so `bash
+run-loop.sh` alone runs a single cycle, exits cleanly, and the tmux
+session closes. It looked like a crash; it was a silent clean exit.
+**Rule:** the correct start is `bash run-loop.sh --daemon`. After any
+restart, verify the loop is actually alive (`tmux ls` shows `flop-loop`
+and the log gains a cycle every ~2 min), don't just check that the
+start command returned 0. Restarted with `--daemon` 9 Dec 11:21 IST,
+verified 4 cycles in the log.
+
+## 21. The reclaim gap is closed — but a settle tx hash is not a channel id
+**What happened:** until 9 Dec 11:21 IST the loop only logged the
+timeout action for stuck channels; it never submitted one, because the
+exact `computeChannel.timeout` call was unverified. Linh's
+flop-labs/network#3209 (comment 7541465500) plus chain metadata verified
+it: `computeChannel.timeout(channelId: H256)`, exactly one arg,
+permissionless once head > openedAt + sla.maxDuration. The loop now
+auto-submits it via `agent/reclaim-timeout.mjs` (default dry-run;
+`--live` submits), with guards: channel must exist on-chain, agent must
+be ours, state must be Open, head must be past openedAt + maxDuration
+(read per-channel, never assumed), quoted fee must fit free balance,
+max 3 timeouts per run. Dry-run and live-run both submitted 0 on 9 Dec
+11:21–11:24 IST — correct: our settled channel
+`0x48bf0650…` was skipped (state Closed), and the settle-tx hash
+`0xce29d6a7…` — which the wrapper's 64-hex scan had recorded as a
+"channel" — was dropped as not-a-channel. **Rule:** a 64-hex value is
+not a channel id until the chain says it is; always check
+`computeChannel.channels` before submitting. And keep the known-channel
+list clean: `known_channels.json` was pruned to 1 entry after the false
+positive was found. `finalize` on an Open channel is still forbidden
+(`BadState` + fee burn).
