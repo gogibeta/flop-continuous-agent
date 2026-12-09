@@ -590,6 +590,25 @@ PY
     state_put last_spend_decision "refused: no probed offer"
     return 0
   fi
+  # Balance + reserve pre-check (offer path): without it the loop
+  # probes + invokes the wrapper every cycle while the balance cannot
+  # cover escrow + the wrapper's ~0.77 fee + the reserve — 89 futile
+  # attempts on 9 Dec 2026, each failing the wrapper's pre-flight
+  # check and each wrongly cooling a healthy miner 45 min until no
+  # cheapest offer was left uncooled. Refuse here instead: no probe,
+  # no wrapper call, no cooldown. Mirrors the force path
+  # (bal >= esc + fee + reserve) and is stricter than the wrapper's
+  # own (bal >= esc + fee), so a pass here always passes there.
+  # "unknown" balance refuses the same way — never spend blind.
+  local bal_now offer_fee covered
+  bal_now="$(state_get balance)"
+  offer_fee="${FEE_ESTIMATE:-0.77}"
+  covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$bal_now" "$esc" "$offer_fee" "$MIN_FREE_RESERVE_FLOP" 2>/dev/null || echo 0)"
+  if [ "$covered" != "1" ]; then
+    log INFO "spend: REFUSED — balance ${bal_now} FLOP does not cover escrow ${esc} + ~${offer_fee} fee + ${MIN_FREE_RESERVE_FLOP} reserve — no probe, no spend this cycle"
+    state_put last_spend_decision "refused: balance does not cover escrow+fee+reserve"
+    return 0
+  fi
   if ! probe_miner "$ENDPOINT"; then
     log WARN "spend: offer miner $MINER not ready on /session/info-proof — cooling off 45 min, no spend this cycle"
     cool_miner "$MINER" 45
