@@ -233,3 +233,19 @@ endpoint returned the exact same username/password as the file).
 Lesson: when a whole list fails identically, check the test harness
 (line endings, parallelism) before declaring the list dead, and check
 activation/propagation timing before declaring the credentials dead.
+
+## 24. Per-address 429 rate-limit vs per-IP 429 cooldown (9 Dec 2026)
+**What happened:** Rotating through 100 proxies at a 4–6 s cadence (~9 s/shot)
+triggered HTTP 429 responses on 22 of 60 shots with an empty `reason` and
+`retry_after_seconds` counting down `33 -> 25 -> 15 -> 4` across four
+different proxy IPs. The faucet enforces a per-address rate limit (~25–35 s)
+in addition to the 24 h per-IP `ip_cooldown`. Treating short 429s as IP locks
+falsely cooled 12 healthy proxies for 1800 s and burned shots into the
+per-address throttle.
+**Fix:** `agent/faucet-loop.sh` now splits 429 handling: only `ip_cooldown` /
+`retry_after >= 300` cools a proxy IP and rotates immediately; short 429s
+(`retry_after < 300`, non-`ip_cooldown`) sleep `retry_after + 2` without
+cooling the proxy. On `503 faucet_busy`, it honours `retry_after_seconds`
+(20–60 s) + 1–3 s jitter. Also added a live `/api/logs` endpoint in
+`serve-dashboard-auth.py` and a real-time human-readable log viewer with tabs,
+filters, and proxy telemetry in `dashboard.py`.
