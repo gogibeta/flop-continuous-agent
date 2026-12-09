@@ -138,6 +138,30 @@ FLOP groups wallets under common control as one participant, and
 manufactured activity forfeits everything. One wallet, one agent, real
 jobs only. No feeder funding, no multi-wallet farming.
 
+## 19. The faucet shot lived in a 2-minute cycle — 4x slower than the faucet's own pace
+**What happened:** 9 Dec 11:09 IST, after ~9–10 hours with no grant, the
+user asked to find the bug. The loop's cycle took ~2 minutes (flopscan
+calls, offer scan, live-pick probes), and the faucet shot was one step
+inside it — so we knocked ~30 times/hour. But the faucet's own
+`retry_after_seconds` is 26–34 s, and the browser tool that got a grant
+polls every 8–14 s. We were 4x slower than the faucet's own pace, so the
+queue's brief openings were grabbed by faster claimants. The shot count
+proved it: only ~89 CLI shots in the whole morning, 83×503, 2×429, 0 grants.
+**Rule:** the faucet shot is now a dedicated loop
+(`agent/faucet-loop.sh`, tmux `flop-faucet`) firing every ~30 s and
+honouring `retry_after`. The main loop skips its own CLI shot while the
+dedicated loop is alive (`state/faucet_loop_active` < 120 s old) and
+resumes shooting if it dies. Method (a) 2-step still runs in the main
+loop every 30 min. Verified live 9 Dec 11:12 IST: 4 shots in ~2 min,
+~28 s cadence, main loop logging "CLI shot skipped this cycle".
+**Open question, not a bug yet:** the spend gate (`403
+agent_spend_missing`) was evaluated only ONCE after the 3.5 FLOP settle
+(01:46 UTC) and failed that once — a sample of one, and the settle IS
+on-chain under our own address (`forceOpen` from `5GFHAReP...`). More
+shots will give more gate samples; if 403s keep coming after the queue
+opens, dig into the spend attribution then. Do not "fix" the gate by
+guessing.
+
 ## 18. Check the fee before you open a channel
 A failed channel open still burns its fee. Fees spiked to 8–22 FLOP on
 4–7 Dec 2026 and are capped/normal again since runtime 1014049, but the
