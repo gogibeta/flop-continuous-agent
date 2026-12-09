@@ -203,3 +203,17 @@ not a channel id until the chain says it is; always check
 list clean: `known_channels.json` was pruned to 1 entry after the false
 positive was found. `finalize` on an Open channel is still forbidden
 (`BadState` + fee burn).
+
+## 22. A 429 must honour the faucet's own retry_after, not a fixed 30 min
+The faucet's IP lock ("This IP funded recently") has a FIXED expiry and
+repeated hits do NOT extend it. Proof, 9 Dec 2026: three 429s gave
+retry_after 1229 -> 1136 -> 990 min, all pointing at the same ~22:31 UTC
+lift. Both loops used to sleep a fixed 30 min and re-shoot, burning ~32
+useless 429s until the lock lifted. Fix: on 429, parse
+`retry_after_seconds` from the response and set `faucet_blocked_until`
+to now + retry_after (floor 1800 s, cap 86400 s); the faucet loop idles
+in <=60 s chunks while blocked and both loops resume full polling the
+moment the lock lifts. The lock itself comes from the shared Altare
+egress IP being funded recently by someone else — our agent's last grant
+was 25 Nov, so the lock is not ours. Never "fix" a 429 by shooting
+faster; honour the number the faucet gives you.
