@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""serve-dashboard-auth.py — password-protected dashboard server with live /api/logs.
+"""serve-dashboard-auth.py — password-protected dashboard server.
 Stdlib only. Basic Auth, user "flop", password hash in
 /opt/flop-agent/.dashboard_pw_hash (format: salt$sha256(salt+password)).
 The plaintext password is never stored here or in any file.
@@ -8,23 +8,16 @@ Usage: serve-dashboard-auth.py <port> <bind> <dashboard_dir>
 import base64
 import hashlib
 import hmac
-import json
 import os
-import re
 import sys
 import time
-from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from functools import partial
 
 PORT = int(sys.argv[1])
 BIND = sys.argv[2]
 DIRECTORY = sys.argv[3]
-BASE_DIR = "/opt/flop-agent"
-LOG_DIR = os.path.join(BASE_DIR, "logs")
-STATE_DIR = os.path.join(BASE_DIR, "state")
-PROXY_FILE = os.path.join(BASE_DIR, "proxies.txt")
-HASH_FILE = os.path.join(BASE_DIR, ".dashboard_pw_hash")
+HASH_FILE = "/opt/flop-agent/.dashboard_pw_hash"
 USER = "flop"
 
 
@@ -42,128 +35,91 @@ if not SALT:
     sys.exit(1)
 
 
-def read_tail(path, max_lines=120):
+
+import json as _json, re as _re
+
+def _tail_lines(path, n=150):
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-        return lines[-max_lines:]
+        with open(path, "r", errors="replace") as f:
+            return [ln.rstrip("\r\n") for ln in f.readlines()[-n:]]
     except Exception:
         return []
 
-
-def read_state(name, default=""):
+def _read_text(path):
     try:
-        return open(os.path.join(STATE_DIR, name), "r", encoding="utf-8", errors="replace").read().strip()
+        return open(path, "r", errors="replace").read().strip()
     except Exception:
-        return default
+        return ""
 
-
-def count_proxies():
+def _build_logs_payload():
+    now = int(time.time())
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    base = "/opt/flop-agent"
+    fl_path = f"{base}/logs/faucet-loop-{day}.log"
+    stats = {"total_shots": 0, "grants_200": 0, "busy_503": 0, "ip_lock_429": 0, "addr_rate_429": 0, "spend_403": 0, "timeouts": 0}
     try:
-        with open(PROXY_FILE, "r", encoding="utf-8", errors="ignore") as f:
-            return sum(1 for ln in f if ln.strip())
-    except Exception:
-        return 0
-
-
-def build_logs_payload(limit=120):
-    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    now_s = int(time.time())
-
-    faucet_path = os.path.join(LOG_DIR, f"faucet-loop-{day}.log")
-    loop_path = os.path.join(LOG_DIR, f"loop-{day}.log")
-    raw_path = os.path.join(LOG_DIR, f"faucet-raw-{day}.log")
-    reclaim_path = os.path.join(LOG_DIR, f"reclaim-{day}.log")
-
-    faucet_all = read_tail(faucet_path, 5000)
-    faucet_tail = faucet_all[-limit:]
-    loop_tail = read_tail(loop_path, limit)
-    raw_tail = read_tail(raw_path, limit)
-    reclaim_tail = read_tail(reclaim_path, limit)
-
-    # Compute today's faucet shot stats
-    stats = {
-        "total_shots": 0,
-        "grants_200": 0,
-        "busy_503": 0,
-        "ip_lock_429": 0,
-        "addr_rate_429": 0,
-        "spend_403": 0,
-        "timeouts": 0,
-    }
-    for ln in faucet_all:
-        if "faucet-loop: shot [" in ln:
-            stats["total_shots"] += 1
-            if "ok=true" in ln.lower() or "ok= true" in ln.lower():
-                stats["grants_200"] += 1
-            elif "status=503" in ln or "status= 503" in ln:
-                stats["busy_503"] += 1
-            elif "status=429" in ln or "status= 429" in ln:
-                if "ip_cooldown" in ln:
-                    stats["ip_lock_429"] += 1
-                else:
-                    stats["addr_rate_429"] += 1
-            elif "status=403" in ln or "status= 403" in ln:
-                stats["spend_403"] += 1
-            elif "status=None" in ln or "status= None" in ln or "status= " in ln or "status= reason=" in ln:
-                stats["timeouts"] += 1
-
-    # Proxy cooldowns (never expose credentials — only ip:port)
-    total_proxies = count_proxies()
-    cooled_list = []
-    try:
-        cd = json.load(open(os.path.join(STATE_DIR, "proxy_cooldowns.json"), "r", encoding="utf-8"))
-        if isinstance(cd, dict):
-            for host, val in cd.items():
-                until = int(val.get("until", 0)) if isinstance(val, dict) else (int(val) if isinstance(val, (int, float)) else 0)
-                reason = val.get("reason", "cooldown") if isinstance(val, dict) else "cooldown"
-                if until > now_s:
-                    # Sanitize host just in case
-                    safe_host = host.split("@", 1)[-1]
-                    cooled_list.append({
-                        "host": safe_host,
-                        "reason": reason,
-                        "remaining_secs": until - now_s,
-                    })
+        with open(fl_path, "r", errors="replace") as f:
+            for ln in f:
+                low = ln.lower()
+                if "faucet-loop: shot " in ln:
+                    stats["total_shots"] += 1
+                    if "status=200" in ln and "ok=true" in ln:
+                        stats["grants_200"] += 1
+                    elif "status=503" in ln:
+                        stats["busy_503"] += 1
+                    elif "status=429" in ln:
+                        m = _re.search(r"retry_after=(\d+)", ln)
+                        ra = int(m.group(1)) if m else 0
+                        if "ip_cooldown" in low or "ip funded" in low or "ip_funded" in low or ra >= 300:
+                            stats["ip_lock_429"] += 1
+                        else:
+                            stats["addr_rate_429"] += 1
+                    elif "status=403" in ln:
+                        stats["spend_403"] += 1
+                    elif "status=0" in ln or "timeout" in low:
+                        stats["timeouts"] += 1
+                elif "timeout/no-json" in low or "timed out/failed" in low:
+                    stats["timeouts"] += 1
     except Exception:
         pass
-    cooled_list.sort(key=lambda x: x["remaining_secs"], reverse=True)
-
-    direct_blocked = read_state("faucet_direct_blocked_until", "0")
+    dbu = _read_text(f"{base}/state/faucet_direct_blocked_until")
     try:
-        direct_rem = max(0, int(direct_blocked) - now_s)
+        direct_rem = max(0, int(dbu) - now) if dbu else 0
     except Exception:
         direct_rem = 0
-
+    cooldowns = []
+    try:
+        cd_raw = _json.load(open(f"{base}/state/proxy_cooldowns.json"))
+        for k, v in cd_raw.items():
+            ip_port = str(k).split("@")[-1]
+            until = int(v.get("until", 0)) if isinstance(v, dict) else int(v)
+            reason = str(v.get("reason", "cooldown")) if isinstance(v, dict) else "cooldown"
+            rem = max(0, until - now)
+            if rem > 0:
+                cooldowns.append({"ip_port": ip_port, "reason": reason, "remaining_secs": rem})
+        cooldowns.sort(key=lambda x: x["remaining_secs"], reverse=True)
+    except Exception:
+        pass
     return {
-        "ts_utc": datetime.now(timezone.utc).isoformat(),
-        "day": day,
+        "ts": now,
+        "date": day,
         "stats": stats,
         "state": {
-            "balance": read_state("balance", "unknown"),
-            "vouchers": read_state("vouchers", "unknown"),
-            "last_faucet_result": read_state("last_faucet_result", ""),
-            "last_spend_decision": read_state("last_spend_decision", ""),
-            "last_grant": read_state("last_grant", ""),
+            "balance": _read_text(f"{base}/state/balance"),
+            "vouchers": _read_text(f"{base}/state/vouchers"),
+            "last_faucet_result": _read_text(f"{base}/state/last_faucet_result"),
+            "last_spend_decision": _read_text(f"{base}/state/last_spend_decision"),
             "direct_lock_remaining_secs": direct_rem,
-            "proxy_index": read_state("proxy_index", "0"),
-            "last_faucet_nonce": read_state("last_faucet_nonce", ""),
-            "faucet_loop_active": read_state("faucet_loop_active", ""),
         },
-        "proxies": {
-            "total": total_proxies,
-            "cooled": len(cooled_list),
-            "healthy": max(0, total_proxies - len(cooled_list)),
-            "cooled_list": cooled_list[:100],
-        },
+        "proxy_cooldowns": cooldowns,
+        "proxy_cooldown_count": len(cooldowns),
         "logs": {
-            "faucet_loop": faucet_tail,
-            "main_loop": loop_tail,
-            "faucet_raw": raw_tail,
-            "reclaim": reclaim_tail,
+            "faucet_loop": _tail_lines(fl_path, 150),
+            "loop": _tail_lines(f"{base}/logs/loop-{day}.log", 150),
+            "faucet_raw": _tail_lines(f"{base}/logs/faucet-raw-{day}.log", 150),
+            "reclaim": _tail_lines(f"{base}/logs/reclaim-{day}.log", 150),
         },
     }
-
 
 class AuthHandler(SimpleHTTPRequestHandler):
     def _authed(self):
@@ -189,14 +145,8 @@ class AuthHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if not self._authed():
             return self._challenge()
-        parsed = urlparse(self.path)
-        if parsed.path == "/api/logs":
-            qs = parse_qs(parsed.query)
-            try:
-                limit = max(20, min(400, int(qs.get("lines", ["120"])[0])))
-            except Exception:
-                limit = 120
-            body = json.dumps(build_logs_payload(limit=limit)).encode("utf-8")
+        if self.path.split("?", 1)[0] == "/api/logs":
+            body = _json.dumps(_build_logs_payload()).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
