@@ -153,8 +153,17 @@ verify_identities() {
 
 # --- 2/3. balance + vouchers (read-only; unknown != 0) ---
 fetch_json() { curl -fsS --max-time 30 "$1" 2>/dev/null || echo ""; }
+cli_balance() { # prints free FLOP with 6dp from the CLI, or "unknown"
+  # CLI prints raw planck integers ("free  1126703168506379445"), no
+  # decimal point — a grep for [0-9]+\.[0-9]+ never matched (found 9 Dec
+  # 07:08 IST, while flopscan was down). Parse the free line instead.
+  "$CLI" --network testnet balance "$AGENT" 2>/dev/null | python3 -c 'import sys,re
+s=sys.stdin.read()
+m=re.search(r"free\s+(\d+)", s)
+print(f"{int(m.group(1))/1e18:.6f}" if m else "unknown")' 2>/dev/null || echo unknown
+}
 balance_check() {
-  local raw bal="unknown"
+  local raw bal="unknown" cli_bal=""
   raw="$(fetch_json "https://testnet.flopscan.io/api/accounts/$AGENT")"
   if [ -n "$raw" ]; then
     bal="$(echo "$raw" | python3 -c 'import json,sys
@@ -164,8 +173,17 @@ try:
 except Exception: print("unknown")' 2>/dev/null)"
   fi
   if [ "$bal" = "unknown" ] && [ -x "$CLI" ]; then
-    bal="$("$CLI" --network testnet balance "$AGENT" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1 || echo unknown)"
+    bal="$(cli_balance)"
     [ -n "$bal" ] || bal="unknown"
+  elif [ "$bal" = "0.000000" ] && [ -x "$CLI" ]; then
+    # flopscan's Era-T reader flaps: it returned a zero balance for this
+    # funded account on 9 Dec 07:10 IST while the CLI still read
+    # 1.126703. A zero is only trusted if the CLI agrees with it;
+    # otherwise the read is unknown — never a shown-as-zero balance.
+    cli_bal="$(cli_balance)"
+    if [ "$cli_bal" = "0.000000" ]; then bal="0.000000"
+    elif [ -n "$cli_bal" ] && [ "$cli_bal" != "unknown" ]; then bal="$cli_bal"
+    else bal="unknown"; fi
   fi
   state_put balance "$bal"
   log INFO "balance: free=$bal FLOP (source: flopscan, CLI fallback; unknown means unread, not zero)"
@@ -183,16 +201,19 @@ voucher_check() {
     v="$(echo "$raw" | python3 -c 'import json,sys
 try:
  d=json.load(sys.stdin)
- def units(e):
-  for k in ("totalUnits","amount","units","value"):
-   if k in e:
-    v=e[k]
-    try: return int(v)
-    except Exception: pass
-  return 0
- tot=sum(units(e) for e in d.get("streams",[]))
- if not d.get("streams"): tot=sum(units(e) for e in d.get("recent",[]))
- print(len(d.get("streams",[])), len(d.get("recent",[])), tot/1e18)
+ if "error" in d or ("streams" not in d and "recent" not in d):
+  print("unknown unknown unknown")
+ else:
+  def units(e):
+   for k in ("totalUnits","amount","units","value"):
+    if k in e:
+     v=e[k]
+     try: return int(v)
+     except Exception: pass
+   return 0
+  tot=sum(units(e) for e in d.get("streams",[]))
+  if not d.get("streams"): tot=sum(units(e) for e in d.get("recent",[]))
+  print(len(d.get("streams",[])), len(d.get("recent",[])), tot/1e18)
 except Exception: print("unknown unknown unknown")' 2>/dev/null)"
     # Save the full stream detail for the dashboard: instrument, mints,
     # first/last block and totalUnits per stream, so the human page can
@@ -200,6 +221,7 @@ except Exception: print("unknown unknown unknown")' 2>/dev/null)"
     echo "$raw" | python3 -c 'import json,sys
 try:
  d=json.load(sys.stdin)
+ if "error" in d: raise SystemExit(0) # Era-T flap: keep last good detail, do not overwrite with empty
  out=[{"instrument": s.get("instrument",""), "source": s.get("source",""),
        "mints": s.get("mints",0), "firstBlock": s.get("firstBlock"),
        "lastBlock": s.get("lastBlock"),
@@ -638,6 +660,13 @@ PY
 }
 
 cycle() {
+  # Recompute the UTC date every cycle: the daemon runs for days, and a
+  # date fixed at startup keeps writing to yesterday's log file after
+  # UTC midnight (found 9 Dec 07:05 IST — live lines were still landing
+  # in flop-loop-2026-12-08.jsonl, so a check for today's file found nothing).
+  TODAY="$(date -u +%Y-%m-%d)"
+  LOG_FILE="$LOG_DIR/flop-loop-$TODAY.jsonl"
+  DAILY_FILE="$LOG_DIR/status-$TODAY.md"
   log INFO "cycle start (mode=$MODE dry_run=$DRY_RUN interval=${LOOP_INTERVAL_SECS}s, continuous faucet shot every cycle)"
   verify_identities || log WARN "cycle: identity verification had warnings — continuing read-only steps"
   balance_check >/dev/null
