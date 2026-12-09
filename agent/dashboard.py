@@ -6,6 +6,7 @@ balances and decisions. Pure stdlib, no network.
 """
 import html
 import json
+import os
 import sys
 from datetime import datetime, timezone
 
@@ -16,13 +17,34 @@ try:
 except Exception as e:
     st = {"error": f"status.json unreadable: {e}"}
 
+def esc(v):
+    return html.escape(str(v))
+
+# Every FLOP X post the user shared, with the learning taken from it.
+# Built by build-x-posts.py from the raw scans + tricks doc; deployed next
+# to index.html as x-posts.json. Missing file = section hidden, not an error.
+try:
+    xp = json.load(open(os.path.join(os.path.dirname(out_path), "x-posts.json")))
+    xposts = xp.get("posts") or []
+except Exception:
+    xposts = []
+
+xpost_rows = ""
+for p in xposts:
+    learn = p.get("learning", "")
+    learn_html = f"<br><span class=\"muted\">Learning: {esc(learn)}</span>" if learn else ""
+    xpost_rows += (
+        f"<tr><td>{esc(p.get('date', '')[:16])}</td>"
+        f"<td><a href=\"{esc(p.get('url', ''))}\">@{esc(p.get('author', ''))}</a></td>"
+        f"<td>{esc(p.get('text', '')[:280])}{learn_html}</td></tr>"
+    )
+if not xpost_rows:
+    xpost_rows = "<tr><td colspan='3'>No X posts file yet — run build-x-posts.py.</td></tr>"
+
 try:
     lines = open(log_path).read().strip().splitlines()[-40:]
 except Exception:
     lines = ["(no log lines yet)"]
-
-def esc(v):
-    return html.escape(str(v))
 
 cheap = st.get("cheapest_offers") or {}
 cheap_rows = ""
@@ -158,6 +180,10 @@ Verified on-chain this install: <b>{esc(st.get('spending_wallet_verified', 'no')
 <p>{esc(st.get('altare_server', ''))}</p>
 <p>Public dashboard: <a href="https://flop.go.altare.global/">https://flop.go.altare.global/</a> (password protected, port 27117) · SSH: wowo.go.tryaltare.ai:25339 · Tailnet: 100.124.32.17</p>
 <p class="muted">Loop runs in tmux on wowo, 30-second continuous cycles. Checked every 2 hours from Muse; fixes are deployed back to wowo automatically.</p></div>
+
+<div class="card"><h2>X posts shared — all {len(xposts)} with learnings</h2>
+<p class="muted">Every FLOP post the user shared (25 Nov – 9 Dec 2026), with the trick or learning taken from each. Full notes live in the repo: docs/FLOP-latest-tricks-2026-12-08.md and docs/repo-tricks-full-read-2026-12-09.md.</p>
+<table><tr><th>Date</th><th>Author</th><th>Post + learning</th></tr>{xpost_rows}</table></div>
 
 <div class="card"><h2>Loop log (last 40 lines)</h2>
 <div class="log">{log_html}</div></div>
