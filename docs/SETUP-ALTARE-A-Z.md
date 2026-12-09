@@ -179,13 +179,13 @@ tar czf /tmp/flop-agent.tar.gz -C /path/to/this/repo agent
 scp /tmp/flop-agent.tar.gz root@100.124.32.17:/opt/
 # on the box:
 cd /opt/flop-agent && tar xzf /tmp/flop-agent.tar.gz
-# the claim script needs its polkadot deps ON THE BOX (it hardcodes the
-# builder's paths otherwise — see MISTAKES.md #8):
+# the claim script needs its polkadot deps ON THE BOX:
 cd /opt/flop-agent/claim-deps && npm init -y
 npm install @polkadot/keyring @polkadot/util-crypto
-# edit claim-agent-faucet.mjs: point its require/import paths at
-# /opt/flop-agent/claim-deps/node_modules and the keystore at
-# /opt/flop-agent/keys/agent-01.json (keep the original as .orig-muse-paths)
+# agent/claim-agent-faucet.mjs in this repo already points at the box paths
+# (/opt/flop-agent/claim-deps/node_modules, /opt/flop-agent/keys/...) — it is
+# the exact file running on wowo. The builder-machine original is kept as
+# agent/claim-agent-faucet.mjs.orig-muse-paths (see MISTAKES.md #8).
 ```
 
 Then set the wrapper env (this is `agent/run-loop-wowo.sh` — read it, it
