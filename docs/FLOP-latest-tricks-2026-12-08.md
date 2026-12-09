@@ -984,3 +984,47 @@ folder (`thread-2130531659124797912.json`).
    pass `--daemon` and `flop-loop.sh` defaults `MODE="once"`, so `bash
    run-loop.sh` alone runs ONE cycle and exits. Correct start: `bash
    run-loop.sh --daemon`. See MISTAKES.md #20.
+
+### 2026-12-09 11:58 IST addendum — the 429 IP lock and the retry_after fix
+
+Deep debug of the live system, 9 Dec 11:55 IST (user: "deep debugging
+anything else which is causing issues faucet or voucher earning"):
+
+- **Faucet is IP-locked until ~22:31 UTC 9 Dec (04:01 IST 10 Dec).**
+  The dedicated loop's shots went 503 `faucet_busy` all morning, then
+  429 `ip_cooldown` at 06:01:40 UTC with `retry_after=59382` s and the
+  message "This IP funded recently; retry in 16 h 30 min". Two earlier
+  429s the same day gave 1229 min and 1136 min — the countdown falls,
+  so the lock has a fixed expiry and repeated hits do NOT extend it.
+  All three point at the same ~22:31 UTC lift. The lock is the shared
+  Altare egress IP (23.109.214.191) being funded recently by someone
+  else: our agent's last grant was 25 Nov. The faucet itself is open
+  and funded (balance 72,729,942 FLOP, daily cap 55M, used 1.6M,
+  remaining ~53.4M) — the cap is not the blocker.
+- **Bug fixed:** both loops slept a fixed 30 min on 429 and re-shot,
+  burning useless 429s until the lock lifted. Now both parse
+  `retry_after_seconds` from the 429 response and set
+  `faucet_blocked_until` to now + retry_after (floor 1800 s, cap
+  86400 s). `faucet_blocked_until` was set to the lock expiry
+  (epoch 1796855482 = 22:31:22 UTC) and both loops restarted; they idle
+  until then and resume full 30 s polling automatically. Method (a)
+  2-step also pauses during the block (it goes through `faucet_due()`),
+  which is correct — its POST would hit the same IP lock.
+- **Voucher earning is blocked on the faucet, not on code.** Balance
+  1.126703 FLOP; cheapest routable offer 3.49 FLOP, none at or under the
+  2.5 cap; even the cheapest possible session (0.5 escrow + fee) needs
+  escrow + fee + 1.2 reserve = ~1.75, above the balance. No loop change
+  fixes that without the user lowering the reserve (not done — needs
+  their explicit yes). After the lock lifts and a 10 FLOP grant lands
+  (balance ~11.1), sessions are affordable again. The xiaoyan-01 lead
+  (0.8 FLOP min) does not unblock it either: 0.8 + 0.05 + 1.2 = 2.05 >
+  1.126703.
+- **Everything else verified healthy:** runtime still 1014049 (CLI
+  0.11.1 current), fee multiplier 1.0, flopscan 200 with balance
+  1.1267031685 FLOP (one transient empty response earlier — the CLI
+  fallback covers it), reclaim running every cycle and correctly
+  skipping the closed channel, no ERROR/WARN in the loop log, all five
+  tmux sessions alive, 4 Dec channel confirmed CLOSED (not a reclaim
+  candidate). FxEmbed search was HTTP 500 on both bases at check time,
+  so no new-post scan was possible then; last full scan was the morning
+  of 9 Dec.
