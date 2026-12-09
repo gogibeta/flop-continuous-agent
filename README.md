@@ -22,6 +22,8 @@ Built 8–9 Dec 2026. Live status when this was committed (9 Dec 11:24 IST):
 | `agent/run-settled-session.sh` | One settled-inference session, capture-safe (CLI output to a file, on-chain verification even if the CLI hangs). This is what spends. |
 | `agent/claim-agent-faucet.mjs` | The 2-step faucet claim (signed room request + private POST). |
 | `agent/dashboard.py` | Renders the human dashboard from `status.json`. |
+| `agent/dashboard/x-posts.json` | Every FLOP X post the user shared (33 posts, 25 Nov–9 Dec 2026) with the learning taken from each; rendered as a dashboard section. Built by `agent/build-x-posts.py` from the raw scans + tricks doc. |
+| `agent/build-x-posts.py` | Builds `agent/dashboard/x-posts.json` from the raw FxEmbed scans and the per-post notes in `docs/FLOP-latest-tricks-2026-12-08.md`. Re-run it whenever new posts are shared, then re-deploy `dashboard.py` + `x-posts.json` to the box. |
 | `agent/serve-dashboard-auth.py` | Password-protected dashboard server (Basic Auth, salted SHA-256 hash only, no plaintext anywhere). |
 | `agent/reclaim-timeout.mjs` | Submits `computeChannel.timeout` for stuck Open channels (dry-run by default, `--live` submits). Guards: channel must exist on-chain, agent must be ours, state Open, head past openedAt + maxDuration (read per-channel), quoted fee must fit free balance, max 3 per run. |
 | `agent/run-loop-wowo.sh` | Wrapper that sets the wowo paths + full-auto env and starts the loop. Start it with `--daemon` — without it the loop runs ONE cycle and exits (see `docs/MISTAKES.md` #20). |
