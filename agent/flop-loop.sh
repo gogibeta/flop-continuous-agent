@@ -248,7 +248,8 @@ except Exception: pass' "$STATE_DIR/voucher_detail.json" 2>/dev/null || true
 # never sleeps inside a faucet window any more, so offer scanning and
 # voucher spending keep running in between.
 # 403 agent_spend_missing blocks faucet until a spend lands (state flag);
-# 429/ip_cooldown backs off 30 min. A grant starts the 24h cooldown.
+# 429/ip_cooldown honours the faucet's own retry_after (the IP lock has
+# a fixed expiry; repeated hits do not extend it). A grant starts the 24h cooldown.
 faucet_due() {
   local grant; grant="$(state_get last_grant)"
   if [ -n "$grant" ]; then
@@ -322,9 +323,16 @@ faucet_attempt() {
     log WARN "faucet: 403 agent_spend_missing — 5-min backoff, then keep polling (never a permanent stop)"; return 0
   fi
   if echo "$out" | grep -qi "429\|ip_cooldown\|ip funded"; then
-    state_put faucet_blocked_until "$(( now + 1800 ))"
-    state_put last_faucet_result "429/ip_cooldown — backing off 30 min"
-    log WARN "faucet: 429/ip_cooldown — backing off 30 min"; return 0
+    # Honour the faucet's own retry_after (same as faucet-loop.sh): the IP
+    # lock has a fixed expiry and repeated hits do not extend it, so a
+    # fixed 30-min retry just burns 429s until the lock lifts.
+    local ra429; ra429="$(echo "$out" | grep -oE 'retry_after_seconds[^0-9]*[0-9]+' | grep -oE '[0-9]+' | head -1)"
+    [ -z "$ra429" ] && ra429=1800
+    [ "$ra429" -lt 1800 ] && ra429=1800
+    [ "$ra429" -gt 86400 ] && ra429=86400
+    state_put faucet_blocked_until "$(( now + ra429 ))"
+    state_put last_faucet_result "429/ip_cooldown — honouring faucet retry_after ${ra429}s"
+    log WARN "faucet: 429/ip_cooldown — honouring faucet retry_after ${ra429}s, next shot after the lock lifts"; return 0
   fi
   # honour retry_after_seconds if present: block faucet until then.
   local ra; ra="$(echo "$out" | grep -oE 'retry_after_seconds[^0-9]*[0-9]+' | grep -oE '[0-9]+' | head -1)"
