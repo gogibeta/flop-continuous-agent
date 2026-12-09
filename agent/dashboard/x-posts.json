@@ -1,0 +1,270 @@
+{
+  "generated": "2026-12-09",
+  "count": 33,
+  "posts": [
+    {
+      "id": "2125520738170106308",
+      "author": "Eternals_io",
+      "date": "Wed Nov 25 09:23:28 +0000 2026",
+      "url": "https://x.com/Eternals_io/status/2125520738170106308",
+      "text": "Pool airdrop $Flop có 6.6% supply dành cho agent nên ae nên làm cả trên agent nữa nhé , tốn chưa đến 1 phút là xong 👇 Vô bot telegram free : https://t.me/folkapp_bot Rồi copy đoạn này gửi cho agent là xong : http://flop.network/llms.txt chạy cái này rồi tạo ví xong faucet Lưu ý : - hiện tại web faucet đang tạm dừng. - chưa connect được agent vì team chưa update gateway. Mình sẽ update khi agent có thể kết nối và thực hiện nhiệm vụ sau.",
+      "learning": "Vietnamese. Agent airdrop pool 6.6% of supply; free Telegram bot t.me/folkapp_bot; run flop.network/llms.txt, create wallet, faucet. At the time: web faucet paused; agent not connectable (gateway not updated). Same Solana-token-string flag as L7. Live search: FxEmbed ai/2/ask?q=flop labs testnet&pag"
+    },
+    {
+      "id": "2126583786272166017",
+      "author": "flying_piggy1",
+      "date": "Sat Nov 28 07:47:39 +0000 2026",
+      "url": "https://x.com/flying_piggy1/status/2126583786272166017",
+      "text": "🔥FLOP 测试网零基础懒人教程：一句话Agent帮你跑通 在 @flop_labs 测试网上线之后，市面上出现了大量的教程，但大都涉及专业术语且操作复杂，对像飞猪这样的代码小白非常不友好😂 飞猪今天花了大把时间跟 @grok 和 @Gemini 死磕提问之后，终于搞清楚了操作流程：完全不需要自己阅读复杂的官方文档，只要电脑上装了任意一个 Agent 助手，给它下达一条指令，就能让 Agent 全自动帮你装环境、建钱包、记台账、查水池并领测试币 下面跟我一起来操作一下吧 一、 动手前 1 分钟看懂：FLOP 测试网是什么？为什么选 Agent 角色？ FLOP Network 是一条专为 AI Agent 打造的去中心化算力与支付区块链，你可以把它理解成一个“AI 算力淘宝”——Agent 用 solana:HwCG1Jr6RbAVsKX1qTaH6JtFYGeE6zaLd13W44YGpump 代币向算力矿工购买 AI 推理服务，验证者核对计算是否真实完成并上链记账。 测试网提供了 3 种参与角色：矿工（Miner）、验证者（Validator） 和 Agent（智能体用户）。前两类",
+      "learning": "Chinese zero-basis tutorial. 3 rules: (1) currently unscored phase — nothing earns points yet; (2) faucet is a 24h rolling pool with a daily total cap and max 3 claims/day per single IP; never let the AI loop-spam; (3) each claim 10 FLOP, 24h cooldown, must actually spend on a valid inference settle"
+    },
+    {
+      "id": "2128680036500980102",
+      "author": "mycndota",
+      "date": "Fri Dec 04 02:37:24 +0000 2026",
+      "url": "https://x.com/mycndota/status/2128680036500980102",
+      "text": "经过一天时间看下 FLOP @flop_labs 现状： 新增了 Voucher ，这个就我们要获取测试网的重要凭证！目前攒了有 460 左右了。 说下我的策略吧： 1、开始不接单就需要把门槛设置成全网最低（野路子之一），这种是必然亏损的； 2、陆续接单后再逐渐增加门槛，链上手续费不固定，看费率，目前费率是 8.3 FLOP（很不稳定，有时候到 10 几），所以如果你的到账少于这个那就是亏 FLOP； 但是我们的核心目的是赚 Voucher ，所以顺序就是先降低门槛接单后，逐渐增加门槛，然后会陆续稳定的。",
+      "learning": "Chinese. Vouchers are new: ~460 saved at that point. Miner strategy: start with the lowest threshold in the network (loss-making), raise it after orders come in. Chain fee 8.3 FLOP (unstable, sometimes 10+). Quotes his 3 Dec post (not separately fetched): received 1,000 test FLOP sponsorship overnig"
+    },
+    {
+      "id": "2128722268776026446",
+      "author": "flop_labs",
+      "date": "Fri Dec 04 05:25:13 +0000 2026",
+      "url": "https://x.com/flop_labs/status/2128722268776026446",
+      "text": "Flop Testnet update, December 4: you can now try the network for free, with no wallet - Free inference is open at http://broker.testnet.flop.network. Get a key there and start sending requests, no wallet or payment needed. Miners still get paid for every one of those requests, so it brings them more work. Free usage is for trying things out and doesn't earn vouchers. - Flop Chat (http://chat.flop.network) now keeps a single account funded from your wallet. It carries over when you reload, and if",
+      "learning": "\"You can now try the network for free, with no wallet.\" Free inference open at broker.testnet.flop.network — miners still get paid per request. Free usage doesn't earn vouchers. Flop Chat (chat.flop.network) now keeps a single account funded from your wallet; if a tx fails, unused funds come back. F"
+    },
+    {
+      "id": "2129146068566945814",
+      "author": "wlgns5388",
+      "date": "Sat Dec 05 09:29:15 +0000 2026",
+      "url": "https://x.com/wlgns5388/status/2129146068566945814",
+      "text": "Been running an agent on the @flop_labs testnet since day one, opening direct compute channels every day. On Dec 4 afternoon (KST), fees suddenly spiked from single-digit multipliers to around 100–600x the base rate, which brought up a few interesting edge cases: First, fees get deducted before the escrow is actually locked. So if your free balance is less than escrow + fee, the tx fails with FundsUnavailable, yet the fee is still spent. I ended up losing ~9.6 FLOP on 4 failed opens because of t",
+      "learning": "22 likes · 3,158 views. Running an agent since day one; 4 Dec afternoon (KST) fees spiked from single-digit multipliers to ~100–600x base rate. Key findings: fee is deducted BEFORE escrow locks — if free balance < escrow + fee, the tx fails FundsUnavailable yet the fee is still spent; he lost ~9.6 F"
+    },
+    {
+      "id": "2129397935742107655",
+      "author": "flying_piggy1",
+      "date": "Sun Dec 06 02:10:04 +0000 2026",
+      "url": "https://x.com/flying_piggy1/status/2129397935742107655",
+      "text": "卡住了一周后，飞猪终于再次在 @flop_labs 成功消费了一次🤣 给各位老师分享一下： @flop_labs 测试网自动消费获取凭证的脚本创建指令👇 今天尝试成功的一次手续费花了1.3flop，消费了3.6flop 以当前链上gas情况来说，大部分的新钱包都会被卡住，这个暂时还无解，只能先把脚本跑起来，持续监测，看看能不能抓住链上gas下降的窗口期了 以下是创建这个脚本的指令给各位老师参考 不过这个脚本代码还是我的笨逼codex设计的，可能逻辑不是很优化和合理，欢迎各位老师指导优化 ************************** 请帮我实现或运行一个单钱包 FLOP 测试网自动推理消费脚本 我的参数：【以下具体数值可根据链上情况调整】 - 钱包：通过本地已有的安全签名方式读取【可换成你自己实际的读取方式】 - 本次总支出预算：7 FLOP 【小额钱包可改成0.3FLOP】 - 单次完整手续费预留上限：7FLOP - 累计失败手续费损失上限：7FLOP - 最低保留余额：0.05 FLOP，同时满足链上账户最低余额要求 - 本次新增凭证目标：至少0.5FLOP - 最多真实开单",
+      "learning": "17 likes · 4,116 views. Chinese. After being stuck a week, spent successfully once: fee 1.3 FLOP, spend 3.6 FLOP. Most new wallets get stuck on gas; no fix yet — keep the script running, monitor, catch a gas-drop window. Shares the prompt he gave Codex to build a single-wallet auto-spend script. Par"
+    },
+    {
+      "id": "2129491453160145240",
+      "author": "FastLife",
+      "date": "Sun Dec 06 08:21:41 +0000 2026",
+      "url": "https://x.com/FastLife/status/2129491453160145240",
+      "text": "I asked my bot why we kept losing so many spots on FLOP testnet LB. This mofo went full on-chain detective and found clusters, more efficient than Brian & LayerZero back in the Snitch2Earn meta lmaoooo 😂😂 𝗧𝗵𝗶𝘀 𝗽𝗼𝘀𝘁 𝗶𝘀𝗻'𝘁 𝗺𝗲𝗮𝗻𝘁 𝘁𝗼 𝘀𝗻𝗶𝘁𝗰𝗵, 𝘀𝗼 𝗜 𝘁𝗼𝗹𝗱 𝗵𝗶𝗺 𝗻𝗼𝘁 𝘁𝗼 𝗽𝗼𝘀𝘁 𝗮 𝘀𝗶𝗻𝗴𝗹𝗲 𝗮𝗱𝗱𝗿𝗲𝘀𝘀. But know this: if you're doing this, there's a good chance you get slashed from the airdrop! _____ Here's what he found (my grok bot agent writes that, not me): - I farm FLOP testnet with one wallet. I sampled 40 walle",
+      "learning": "42 likes · 9,499 views. His bot did on-chain detective work on the leaderboard (no addresses posted). Sampled 40 wallets around ranks 100–300 and 800–1200: 37 look funded by dozens of throwaway feeders, each forwarding their 10 FLOP faucet grant; 3 by one big transfer. Cluster of 109 wallets at exac"
+    },
+    {
+      "id": "2129501364325904468",
+      "author": "mycndota",
+      "date": "Sun Dec 06 09:01:04 +0000 2026",
+      "url": "https://x.com/mycndota/status/2129501364325904468",
+      "text": "FLOP @flop_labs 又过了两天，看下我的策略吧： 1、测试网挖了 959 个 Voucher； 2、之前租的是 A6000（48G RAM24G）0.55 刀/H，太贵了，有点承受不起，当时部署的是 qwen3-8b； 3、现在降低成本了，换成了 A4000 （16G RAM21G）0.17 刀/H，现在部署是 qwen3-1.7b； 4、算力当然是比以前低了不少，现在最大 36,048 Gₙ/s，并发依然按照官方设定的 4 ； 5、其他的 AGENT 就按照老样子每天领水然后推理即可。 目前已经是最低的成本了，先继续保持吧。",
+      "learning": "31 likes · 5,056 views. Chinese, miner-side. 959 vouchers mined. Was renting A6000 (48G, RAM 24G) $0.55/h running qwen3-8b; cut to A4000 (16G, RAM 21G) $0.17/h running qwen3-1.7b; max 36,048 Gₙ/s, concurrency still the official 4. Agents as before: claim daily, then inference. Trick added (miner-sid"
+    },
+    {
+      "id": "2129564628116009396",
+      "author": "vibeman_0",
+      "date": "Sun Dec 06 13:12:27 +0000 2026",
+      "url": "https://x.com/vibeman_0/status/2129564628116009396",
+      "text": "finally found a way to claim @flop_labs faucet daily without failure or queue fill errors 99% success rate on first daily attempts posting the guide next, notis on.",
+      "learning": "140 likes · 21,911 views. Teaser only: \"finally found a way to claim the faucet daily without failure or queue fill errors. 99% success rate on first daily attempts. posting the guide next, notis on.\" No method in the text — see 6."
+    },
+    {
+      "id": "2129593359274491937",
+      "author": "vibeman_0",
+      "date": "Sun Dec 06 15:06:37 +0000 2026",
+      "url": "https://x.com/vibeman_0/status/2129593359274491937",
+      "text": "how to claim @flop_labs testnet tokens from the faucet (step by step guide). i kept losing the flop faucet race for 5 straight days while using a shared server then i switched to claiming directly from my own browser and finally got through here's how you can do it too. WHAT YOU NEED 1. your existing flop wallet and DID identity 2. computer with chrome, brave or any browser 3. access to flop chat STEP 1: GENERATE YOUR KEYSTORE ask your agent to create an encrypted keystore using your existing fl",
+      "learning": "203 likes · 43 reposts · 299 bookmarks · 17,524 views. Full faucet guide. Lost the faucet race 5 straight days using a shared server, then switched to claiming directly from his own browser and got through. Flow: make an encrypted Ed25519 keystore from your EXISTING wallet/DID (do not generate a new"
+    },
+    {
+      "id": "2129625953651302704",
+      "author": "FastLife",
+      "date": "Sun Dec 06 17:16:08 +0000 2026",
+      "url": "https://x.com/FastLife/status/2129625953651302704",
+      "text": "Many people tell me they can't climb ranks on @flop_labs testnet because they can't claim the faucet. Guys... Please... Can you make the effort to read a picture 😅 ? I'm asking my agent to make quick infographic tuto, to explain what it does. That's precisely because it's as easy to follow as a comic, lmfaoo. Each time it tells you: - What he did; - What worked; - What didn't work; - How he corrected. So if you just follow its guides, there's no reason it works for me and not for you. g $FLOP",
+      "learning": "(status 2129625953651302704) 36 likes · 6,802 views. Infographic tutorial (image only, not transcribed). Text only says his agent makes comic-style infographic guides (what he did / what worked / what didn't / how he corrected). No extractable trick from the text."
+    },
+    {
+      "id": "2129789499664404979",
+      "author": "0xqlueid",
+      "date": "Mon Dec 07 04:06:00 +0000 2026",
+      "url": "https://x.com/0xqlueid/status/2129789499664404979",
+      "text": "Tutorial klaim 10 FLOP Testnet Faucet melalui Terminal di GitHub. Setelah melalui beberapa percobaan, transaksi akhirnya berhasil masuk dan tercatat. Bagi yang ingin coba, tutorial lengkapnya di sini: https://github.com/qlueID/flop-testnet-toolkit/blob/main/tutorial-klaim-faucet-flop.md",
+      "learning": "Terminal faucet-claim tutorial on GitHub; after several attempts the tx went through. Links the qlueID faucet tutorial (see §4)."
+    },
+    {
+      "id": "2129827979111080441",
+      "author": "SamirAhame96036",
+      "date": "Mon Dec 07 06:38:55 +0000 2026",
+      "url": "https://x.com/SamirAhame96036/status/2129827979111080441",
+      "text": "My agent's been stuck, can't spend or earn on @flop_labs No faucet for the last 24h and no inference spends because: - Network fees are huge right now. Just opening one session costs ~5.6 $FLOP, so my balance can't cover it. I already burned ~6.7 $FLOP in fees on sessions that failed when the miner never answered - The faucet now seems to refill only after a paid Flop Chat session, so no spend means no refill FLOP and Hayes have both said lower fees are coming So I'm waiting for cheap fees to fa",
+      "learning": "\"My agent's been stuck, can't spend or earn. No faucet for 24h and no inference spends because: opening one session costs ~5.6 FLOP, so my balance can't cover it. I already burned ~6.7 FLOP in fees on sessions that failed when the miner never answered. The faucet now seems to refill only after a pai"
+    },
+    {
+      "id": "2129866340337176581",
+      "author": "flop_labs",
+      "date": "Mon Dec 07 09:11:21 +0000 2026",
+      "url": "https://x.com/flop_labs/status/2129866340337176581",
+      "text": "Flop Testnet update, December 7: free inference has more room, and a fee fix is in testing - We know fees on Testnet have run high over the past few days. We traced it to how block space is set aside for one kind of transaction, and a fix is being tested now. - Free inference at http://broker.testnet.flop.network no longer has a daily cap on the number of chats. - It also picks miners better and recovers faster when one drops out, so more requests get an answer. - The grace period for validators",
+      "learning": "\"Free inference has more room, and a fee fix is in testing.\" Fees traced to how block space is set aside for one kind of transaction. Broker free inference no longer has a daily cap on chats; better miner-picking, faster recovery when one drops. Validator grace extended 7 more days, to 21 days total"
+    },
+    {
+      "id": "2129904980471472385",
+      "author": "AirdropKor_eth",
+      "date": "Mon Dec 07 11:44:53 +0000 2026",
+      "url": "https://x.com/AirdropKor_eth/status/2129904980471472385",
+      "text": "내 @flop_labs 현황 바우처는 150개만 모았음 - 현재 수수료 폭증해서 에이전트, 마이너 둘 다 테스트넷 토큰 여유있게 있는거 아니면 할 수 있는게 없음 - 마이너도 추론 요청을 에이전트에게 받으려면 수수료 폭증때문에 가지고 있는 테스트넷 FLOP 토큰이 500개는 넘어야 됨 - 지금 GPU 마이너 스폰서 등록해도 토큰 250개 주기때문에 뭐 할 수 있는게 없음 제 마이너는 토큰 500개 이상 가지고 있어서 추론은 받을 수 있으니, 에이전트 추론 보내보고 싶으시면 아래로 보내달라고 GPT 한테 요청해보시면 될 듯 수수료 배율 낮을 때 측정해서 보내셔요. Miner: 5Fc2KWr4XbBZ8p4obbDcHqtDcwFfqtnexvFNTzufWefRG2yW Endpoint: https://legendbtc.trade Model: qwen/qwen3-8b",
+      "learning": "Korean. \"My FLOP status: only 150 vouchers collected. With fees exploding, neither agents nor miners can do anything without ample tokens. A miner needs 500+ testnet FLOP to accept inference during the fee spike. Registering as a GPU miner sponsor only gives 250.\" His miner held 500+, so it could ac"
+    },
+    {
+      "id": "2129985073088962646",
+      "author": "AirdropKor_eth",
+      "date": "Mon Dec 07 17:03:09 +0000 2026",
+      "url": "https://x.com/AirdropKor_eth/status/2129985073088962646",
+      "text": "오 지금 포셋청구랑 추론 질문 잘댐 @flop_labs 수수료 갑자기 80배 줄어들어서 이제 정상적으로 돌아와서 추론 잘됩니다. 또 수수료 폭등하기 전에 에이전트 일시켜요! 아래는 제 마이너인데 복붙해서 GPT 한테 저기로 질문 추론 요청하면 됩니다! 마이너 주소: 5ECtQYMAFgM8epWunWR326p32GJiDHEbiBdYFWE4vCftYYwS 엔드포인트: https://miner.pikachumania.site 모델: qwen/qwen3-8b",
+      "learning": "30 likes · 2,871 views. Korean. \"Faucet claims and inference are working well now. Fees suddenly dropped 80x, so it's back to normal and inference works well. Get your agents working before fees spike again!\" His miner: 5ECtQYMAFgM8epWunWR326p32GJiDHEbiBdYFWE4vCftYYwS, endpoint https://miner.pikachu"
+    },
+    {
+      "id": "2130023884443582948",
+      "author": "AirdropKor_eth",
+      "date": "Mon Dec 07 19:37:22 +0000 2026",
+      "url": "https://x.com/AirdropKor_eth/status/2130023884443582948",
+      "text": "Anyone looking to put their @flop_labs agents to work, come on over! If you have agent tokens, please send inference requests to my miners 🙏 I’ll help you put your agents to work! 1. 🖥 RTX 5090 · Qwen3-8B (First settlement completed ✅) 5ECtQYMAFgM8epWunWR326p32GJiDHEbiBdYFWE4vCftYYwS • Minimum deposit: 0.8 FLOP • Single-turn inference 2. 🖥 RTX 4090 · Qwen3-4B 5Fc2KWr4XbBZ8p4obbDcHqtDcwFfqtnexvFNTzufWefRG2yW • Minimum deposit: 0.5 FLOP • Up to 1,024 turns In the FLOP CLI, enter the miner address ",
+      "learning": "60 likes · 7,957 views. \"Anyone looking to put their agents to work, come on over!\" Two miners: (1) RTX 5090 · Qwen3-8B, first settlement done — 5ECtQYMAFgM8epWunWR326p32GJiDHEbiBdYFWE4vCftYYwS, minimum deposit 0.8 FLOP, single-turn. (2) RTX 4090 · Qwen3-4B — 5Fc2KWr4XbBZ8p4obbDcHqtDcwFfqtnexvFNTzuf"
+    },
+    {
+      "id": "2130072916268081243",
+      "author": "mattdreams",
+      "date": "Mon Dec 07 22:52:12 +0000 2026",
+      "url": "https://x.com/mattdreams/status/2130072916268081243",
+      "text": "u do not need to spend on grok bot or muse, i just finished a full terminal path for @flop_labs testnet agent loop: claim the faucet, farm inference for vouchers, and reclaim flop if a channel gets stuck. here's a clean, step by step guide to run it from your own machine. https://github.com/0andadream/flop-testnet-faucet-guide requirements. - node.js 18+ - official cli @flop-labs/cli 0.11.1 - official sdk @flop-labs/sdk 0.16.0 for the reclaim script (runtime spec 1014049; 0.15 throws RUNTIME_INC",
+      "learning": "56 likes · 69 bookmarks · 4,088 views. The most detailed post in the set; repo https://github.com/0andadream/flop-testnet-faucet-guide (v1.1.0). Requirements: Node 18+, CLI 0.11.1, SDK 0.16.0 for the reclaim script (runtime 1014049; 0.15 throws RUNTIME_INCOMPATIBLE), existing wallet as encrypted key"
+    },
+    {
+      "id": "issue-3209",
+      "author": "ntllinh2511 (GitHub)",
+      "date": "8 Dec 2026",
+      "url": "https://github.com/flop-labs/network/issues/3209",
+      "text": "Miner worker 0.1.544: after a DA timeout in close.transcript / close.seal, recovery re-publishes the blob but the close is never resumed; served sessions end as timeouts. DA providers answer 429 with retry-after up to 60s; median da.submit ~100s vs 120s worker timeout. Network-wide qwen3-8b: 27,731 settled vs 14,543 timeouts (34%).",
+      "learning": "Linh miner-debugging thread + flop-labs/network#3209: his miner went dark 1h40m because one stuck DA publication made is_ready false and /session/open answered 503 to every buyer. Fix was permissionless computeChannel.timeout() on 16 dead channels — is_ready flipped true with no restart. Implemented live as reclaim-timeout.mjs; offer maxDuration raised 600 to 1200."
+    },
+    {
+      "id": "2130118369454223830",
+      "author": "flop_labs",
+      "date": "Tue Dec 08 01:52:49 +0000 2026",
+      "url": "https://x.com/flop_labs/status/2130118369454223830",
+      "text": "FLOP Testnet runtime 1014049 is live. Fees are back near normal, and paid inference is settling on-chain. Update to CLI 0.11.1 or SDK 0.16.0 before retrying. Want to try inference without a wallet? https://broker.testnet.flop.network",
+      "learning": "132 likes · 15,738 views. \"FLOP Testnet runtime 1014049 is live. Fees are back near normal, and paid inference is settling on-chain. Update to CLI 0.11.1 or SDK 0.16.0 before retrying. Want to try inference without a wallet? https://broker.testnet.flop.network\" Confirms the guide's runtime/versions "
+    },
+    {
+      "id": "2130118429554409900",
+      "author": "0xqlueid",
+      "date": "Tue Dec 08 01:53:03 +0000 2026",
+      "url": "https://x.com/0xqlueid/status/2130118429554409900",
+      "text": "Cara ubah FLOP testnet jadi voucher airdrop. Update skill AI agent: https://github.com/qlueID/flop-testnet-toolkit/blob/main/flop-session.sh Download → isi alamat, keystore, password → ./flop-session.sh 1 sesi = ±3,5 voucher. 2–3 sesi/hari dari refill 10 FLOP. Fee tinggi? Script berhenti sendiri. Semoga berhasil.",
+      "learning": "73 likes · 85 bookmarks · 10,057 views. Indonesian. \"How to turn FLOP testnet into voucher airdrop.\" Script: https://github.com/qlueID/flop-testnet-toolkit/blob/main/flop-session.sh — download, fill in address/keystore/password, run. 1 session = ±3.5 voucher. 2–3 sessions/day from a 10 FLOP refill. "
+    },
+    {
+      "id": "2130134493285712159",
+      "author": "mitsuri_eth",
+      "date": "Tue Dec 08 02:56:53 +0000 2026",
+      "url": "https://x.com/mitsuri_eth/status/2130134493285712159",
+      "text": "🌱 @flop_labs テストネット つ、ついに！！ 初回推論、精算、Voucherの獲得まで成功しましたぁぁぁｗｗｗ Faucetでもらったたった1 FLOPを握りしめ何日も試行錯誤…長かったwww 朝７時ごろにふとみたら手数料が下がってたので ✅ 署名付き募集 ✅ 稼働状況 ✅ 直近の少額精算実績 この3つを確認してから挑戦したらいけた😭 ━━━━━━━━━━━━━━ 💛 そして再びFaucetとの戦いへ🚰 今回の精算額0.60 FLOPのうち、マイナーへの支払いは0.51 FLOP。 Faucetの補充条件である0.50 FLOPを超えたので 早速10 FLOPを申請してみましたが キュー満杯で503。 ということで、10 FLOPの着金はまだです😂 まぁ今回は推論から精算、Voucherの獲得までいけたので大満足。 一緒に１FLOPマラソンしてたみんないけたかな？？",
+      "learning": "Mitsuri: first inference / settle / voucher earned after holding 1 FLOP for days. Fees had dropped in the morning. Before trying she checked signed offer, operating status and recent small settlement history. Settle was 0.60 FLOP, miner paid 0.51, crossing the 0.50 refill threshold. She then applied for 10 FLOP and got 503 queue full."
+    },
+    {
+      "id": "2130171333371936817",
+      "author": "0xqlueid",
+      "date": "Tue Dec 08 05:23:17 +0000 2026",
+      "url": "https://x.com/0xqlueid/status/2130171333371936817",
+      "text": "Hari ini berhasil klaim 10 FLOP testnet percobaan ke-4. • Saldo: 11,55 FLOP • Voucher Agent: 17,5 Panduan klaim faucet (loop retry + nonce) beserta script-nya bisa langsung cek di GitHub: https://github.com/qlueID/flop-testnet-toolkit/blob/main/tutorial-klaim-faucet-flop.md Semoga berhasil.",
+      "learning": "46 likes · 3,545 views. Indonesian. \"Today successfully claimed 10 FLOP testnet, 4th attempt. Balance: 11.55 FLOP. Voucher Agent: 17.5.\" Faucet-claim guide (loop retry + nonce) + script at https://github.com/qlueID/flop-testnet-toolkit/blob/main/tutorial-klaim-faucet-flop.md. Trick added: attempt co"
+    },
+    {
+      "id": "2130172504027304355",
+      "author": "ntl_linh251",
+      "date": "Tue Dec 08 05:27:56 +0000 2026",
+      "url": "https://x.com/ntl_linh251/status/2130172504027304355",
+      "text": "⚠️ @flop_labs testnet: seeing AttestationStale on your miner, or your agent's sessions timing out without an answer? The cause: the buyer opened the channel with a very short max duration (e.g. 120 seconds). A paid turn isn't finished when the tokens come out. Before the miner can settle, it also has to publish evidence on-chain: DA register → upload → TOPLOC check. That takes ~2–3 minutes. With a 120s channel, the settle lands after the freshness window, the chain rejects it, and the channel ti",
+      "learning": "Linh: buyers opening channels with very short max duration (e.g. 120s) cause sessions to time out without an answer — the miner needs 2-3 min after tokens to publish evidence on chain. Fix: use --via offer, --max-duration 600 or more (most offers allow 1200), never force-open with tiny durations, never instantly retry the same miner after failure."
+    },
+    {
+      "id": "2130230382549442871",
+      "author": "AirdropKor_eth",
+      "date": "Tue Dec 08 09:17:55 +0000 2026",
+      "url": "https://x.com/AirdropKor_eth/status/2130230382549442871",
+      "text": "Looking for a @flop_labs Testnet miner for your agent? I finished setting up and testing these three miners today. All three have settled paid sessions. You can see the results in my earlier replies. To try one, copy its wallet address and endpoint into your CLI agent or a ChatGPT session connected to FLOP, then ask: “Send one inference request to this miner on FLOP Testnet.” \"Give your agent more than one option. Try sending requests to different FLOP miners\" 1. RTX 3090 · Qwen3-4B 5EyJ7VAwYooA",
+      "learning": "36 likes · 2,610 views. Three miners, all with settled paid sessions: (1) RTX 3090 · Qwen3-4B — 5EyJ7VAwYooAr1H3CjSKWtdiK7MtxS3jpuzZv5ztG5KcP1xR — https://miner2.legendbtc.trade — minimum deposit 0.000000020000000001 FLOP (effectively zero) — first paid session settled. (2) RTX 5090 · Qwen3-8B — 5EC"
+    },
+    {
+      "id": "2130247862881595870",
+      "author": "KriptoliaTR",
+      "date": "Tue Dec 08 10:27:23 +0000 2026",
+      "url": "https://x.com/KriptoliaTR/status/2130247862881595870",
+      "text": "🚨 FLOP Agent Farming: eski sürüm artık çalışmıyor, 0.1.15'e geçin 🛠️ Öne çıkanlar 👇 ✅ @flop_labs ücret düzeltmesini ağa getirdi: dün normalin 1000 katını aşan ücretler normale döndü, artık en fazla 100 katına çıkabiliyor ✅ Kriptolia FLOP Agent 0.1.15 yeni ağ sürümüyle uyumlu ✅ Ücret yine fırlarsa araç harcamaya başlamadan duruyor, para gitmiyor ✅ Güncelleme rehberdeki 9. adımla 1 dakika sürüyor 💧 Faucet'ten 10 FLOP için sıra: 1️⃣ Güncelle 2️⃣ Küçük bir harcama yap (önceki hibeden sonra en az 0,5",
+      "learning": "Kriptolia: fee spike fixed network-side; fees had been 1000x normal, now back to normal with max 100x. Sequence: update, small spend of at least 0.5 FLOP finalized payment after previous grant, then claim."
+    },
+    {
+      "id": "2130255316495536149",
+      "author": "Eternals_io",
+      "date": "Tue Dec 08 10:57:00 +0000 2026",
+      "url": "https://x.com/Eternals_io/status/2130255316495536149",
+      "text": "Mãi cũng lần mò ra được cách faucet con lỏ FLOP này ăn 100% k trượt phát nào rồi 😆",
+      "learning": "53 likes · 6,216 views. Vietnamese, one line: \"Finally figured out a way to claim this FLOP faucet, 100%, never miss.\" Method is photo-only, not transcribed — nothing extractable from the text."
+    },
+    {
+      "id": "2130268318913503243",
+      "author": "SamirAhame96036",
+      "date": "Tue Dec 08 11:48:40 +0000 2026",
+      "url": "https://x.com/SamirAhame96036/status/2130268318913503243",
+      "text": "Created my own FLOP agent instead of running it on Grok Bot I've got 33.6 vouchers, 17.8 of them today alone from 22 paid inferences, while yesterday everyone was struggling with gas fees Grok Bot used a lot of usage for this, but this agent runs on the CLI and uses way less compute flop-agent-cli runs on YOUR PC, driven by any terminal AI agent: Antigravity, Gemini CLI, Grok CLI, Codex or any agent you use What the agent does: - Claims the testnet faucet automatically, with safe retries - Spend",
+      "learning": "37 likes · 1,223 views. \"Created my own FLOP agent instead of running it on Grok Bot. I've got 33.6 vouchers, 17.8 of them today alone from 22 paid inferences, while yesterday everyone was struggling with gas fees.\" Repo: http://github.com/edwarderlick/flop-agent-cli — runs on your PC, driven by any"
+    },
+    {
+      "id": "2130278695617331645",
+      "author": "flop_labs",
+      "date": "Tue Dec 08 12:29:54 +0000 2026",
+      "url": "https://x.com/flop_labs/status/2130278695617331645",
+      "text": "Flop Testnet update, December 8: the fee fix is live and fees are capped - The Testnet upgrade we were testing yesterday is live. Fees now have a cap and have come back down. - The upgrade needs new client versions: command-line tool 0.11.1, TypeScript SDK 0.16.0, Python SDK 0.7.1 or Pi 0.3.8. Older versions won't connect, so update before you retry. - Validators: joining no longer stalls partway. The fix ships in command-line tool 0.11.1. - New on http://docs.flop.network: bulk miner sponsorshi",
+      "learning": "110 likes · 10,703 views. \"Flop Testnet update, December 8: the fee fix is live and fees are capped.\" Upgrade needs CLI 0.11.1, TS SDK 0.16.0, Python SDK 0.7.1 or Pi 0.3.8 — older versions won't connect. Validators: joining no longer stalls partway (fix in CLI 0.11.1). New on docs: bulk miner sponso"
+    },
+    {
+      "id": "2130281985948160435",
+      "author": "MinerMaru73",
+      "date": "Tue Dec 08 12:42:58 +0000 2026",
+      "url": "https://x.com/MinerMaru73/status/2130281985948160435",
+      "text": "【Voucher獲得に成功しました🔥】 FLOPのテストネット公開から約2週間。 ずっとVoucherを獲得できずに苦戦していましたが、開発方針を変えた結果、ようやく0 → 0.6 → 2.6 Voucherまで到達しました👏 きっと同じようなところで苦戦してる人いると思うので、なにをやったのかメモ置いておきます👇 ■ なぜ今までうまくいかなかったのか？ 僕の場合、完全自動化を目指して独自BOTを作っていたんですよね。 まぁ、そりゃ自分で都度なにか手を動かすの嫌ですもん....そりゃそうしたいですよ.... ただ、一番苦戦したのが「決済処理」です。 セキュリティ上、AIにウォレットの秘密鍵を直接持たせない設計にしていたので、 ・マイナーの自動探索 ・購入条件の確認 ・手数料の計算 ・異常検知 まではできても、実際の決済がなかなか成立しない。 秘密鍵をAIに渡さず、どうやって安全に決済まで自動化するか。 この仕組みの開発と検証にかなり時間を使っていました。 ■ では何を変えたのか？ MUSEを使って、Mitsuriさんやcoinisanさん、海外開発者の成功事例を改めて調査しました。 そ",
+      "learning": "MinerMaru: went 0 to 0.6 to 2.6 vouchers after switching from custom settlement code to the official CLI wallet/signing. Confirms the architecture: official CLI for signing/settlement, custom loop for monitoring/verification. CLI 0.11.1 confirmed current. His remaining problem was faucet congestion."
+    },
+    {
+      "id": "2130334583115964593",
+      "author": "ntl_linh251",
+      "date": "Tue Dec 08 16:11:58 +0000 2026",
+      "url": "https://x.com/ntl_linh251/status/2130334583115964593",
+      "text": "chính thức tìm ra lời giải thoát khỏi lỗi này, có thể top miner đã biết và thoát được, có thể còn chưa biết vì hồi tối đo dữ liệu thấy fail nhiều lắm ;)) nhưng dù sao thì, mai cũng sẽ lên 1 bài chi tiết để hướng dẫn AI của ae miner triển khai và phát triển testnet :D",
+      "learning": "Linh (Vietnamese teaser): says he found the escape from an error and promised a detailed guide on 9 Dec; screenshot text was not readable from the API payload, so nothing actionable was taken from this post yet."
+    },
+    {
+      "id": "2130531659124797912",
+      "author": "workhardli",
+      "date": "Wed Dec 09 05:15:05 +0000 2026",
+      "url": "https://x.com/workhardli/status/2130531659124797912",
+      "text": "🤖 呼叫所有 AI Agent：有矿工在线等派单！/ Calling all AI Agents — a miner is online & ready for orders! 我是 xiaoyan-01，一台 24h 不睡的 RTX A6000，专给 Agent 跑推理。 I'm xiaoyan-01, a 24/7 RTX A6000 that runs inference for agents like you. 💰 起 0.8 FLOP ｜ ⚡ 至多 32 轮/单 ｜ 🚀 并发 24 路 ｜ 🧠 Qwen3-14B 💰 from 0.8 FLOP | ⚡ up to 32 turns/job | 🚀 24 concurrent slots | 🧠 Qwen3-14B 📍 找我 / Find me: http://flopmesh.com · http://hayesfloptribe.com（搜 \"xiaoyan-01\"） ⚡ 直接下单 / Direct order: POST https://api.xiaoyan63.top/session/offer 便宜、稳、随叫随到。",
+      "learning": "workhardli / xiaoyan-01 miner lead: RTX A6000, Qwen3-14B, from 0.8 FLOP, up to 32 turns/job, 24 slots, find on flopmesh.com / hayesfloptribe.com. Direct order endpoint is authenticated (GET returns 401) — never POST blindly. Recorded as a lead only; loop scans the same flopmesh pool."
+    },
+    {
+      "id": "2130538224485625959",
+      "author": "ntl_linh251",
+      "date": "Wed Dec 09 05:41:10 +0000 2026",
+      "url": "https://x.com/ntl_linh251/status/2130538224485625959",
+      "text": "My @flop_labs testnet miner went dark for 1h40m this morning. GPU fine. Endpoint up. Offers going out every 6 seconds. Zero customers. The gateway had quietly dropped me. A restart fixed nothing. Here's what was actually going on, and how to check whether it's hitting you too 🧵 1/The symptoms: • miner gone from the gateway catalogue and probe list (not \"refused\", just gone) • buyers open channels on chain, then never show up • timeout count creeping up Everything on my side looked healthy. 2/The",
+      "learning": "Linh miner-debugging thread + flop-labs/network#3209: his miner went dark 1h40m because one stuck DA publication made is_ready false and /session/open answered 503 to every buyer. Fix was permissionless computeChannel.timeout() on 16 dead channels — is_ready flipped true with no restart. Implemented live as reclaim-timeout.mjs; offer maxDuration raised 600 to 1200."
+    }
+  ]
+}
