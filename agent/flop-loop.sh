@@ -238,12 +238,15 @@ except Exception: pass' "$STATE_DIR/voucher_detail.json" 2>/dev/null || true
 }
 
 # --- 4. faucet — CONTINUOUS scanning, not windows ---
-# Every cycle (default 2 min) the loop takes ONE faucet shot, then moves on.
+# CLI shots are owned by the dedicated faucet-loop.sh (tmux flop-faucet,
+# ~30 s cadence, honouring the faucet's retry_after). This loop's ~2-min
+# cycle was 4x slower than the faucet's own pace (9 Dec rate bug), so
+# method (b) below is skipped while faucet-loop is alive; if it dies,
+# its state file goes stale and this loop resumes shooting.
 # Method (a) 2-step room+POST runs at most once per 30 min (room posts are
-# not free spam); method (b) is a single CLI request per cycle, >=60s apart
-# by construction since the cycle itself is >=120s. 503 busy just means
-# "try again next cycle" — the loop never sleeps inside a faucet window
-# any more, so offer scanning and voucher spending keep running in between.
+# not free spam). 503 busy just means "try again next cycle" — the loop
+# never sleeps inside a faucet window any more, so offer scanning and
+# voucher spending keep running in between.
 # 403 agent_spend_missing blocks faucet until a spend lands (state flag);
 # 429/ip_cooldown backs off 30 min. A grant starts the 24h cooldown.
 faucet_due() {
@@ -288,6 +291,16 @@ faucet_attempt() {
     fi
   fi
   # (b) ONE CLI request this cycle, honouring retry_after / 429 / 403.
+  # The dedicated faucet-loop.sh (tmux flop-faucet) owns CLI shots now —
+  # it shoots every ~30 s, because this loop's ~2-min cycle was 4x slower
+  # than the faucet's own retry pace (9 Dec rate bug). Skip the CLI shot
+  # here while it is alive, so two shooters never fire at once. If it
+  # dies, its state file goes stale and this loop resumes shooting.
+  local fla; fla="$(state_get faucet_loop_active)"
+  if [ -n "$fla" ] && [ $(( now - fla )) -lt 120 ]; then
+    log INFO "faucet: dedicated faucet-loop alive (last shot $(( now - fla ))s ago) — CLI shot skipped this cycle, method (a) still runs"
+    return 0
+  fi
   [ -f "$PASSWORD_FILE" ] || { log ERROR "faucet: password file missing — cannot run CLI claim"; return 0; }
   local pw; pw="$(cat "$PASSWORD_FILE")"
   local out
