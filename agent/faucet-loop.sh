@@ -16,6 +16,7 @@ PROXY_COOLDOWN_FILE="$STATE_DIR/proxy_cooldowns.json"
 PW="$(cat "$BASE_DIR/keys/.password")"
 ADDR="5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ"
 CLI="$BASE_DIR/cli/node_modules/.bin/flop"
+ASYNC_SCRIPT="$BASE_DIR/claim-async-faucet.mjs"
 GRANT_COOLDOWN=86400
 PROXY_PACE_SECS=4
 DIRECT_PACE_SECS=30
