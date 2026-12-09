@@ -24,8 +24,10 @@
 #     (a) the existing 2-step room+POST flow (claim-agent-faucet.mjs),
 #         at most once per 30 min (room posts are not free spam),
 #     (b) ONE CLI faucet request per cycle, >=60s apart by construction,
-#         honouring retry_after_seconds, stopping on 429 / ip_cooldown
-#         (30-min backoff) / 403 agent_spend_missing (blocked until a
+#         honouring retry_after_seconds; on a direct 429 / ip_cooldown the
+#         claim switches to ProxyScrape proxies in round-robin (claim-only,
+#         lock-only — proxies.txt is box-only, mode 600, never in the repo)
+#         until the direct lock lifts; 403 agent_spend_missing (blocked until a
 #         voucher session settles >=0.5 FLOP, which the spend step then
 #         tries to do),
 #     (c) the browser-console polling tool is MANUAL only (vibeman post):
@@ -124,6 +126,23 @@ jitter() { # $1=max seconds -> 0..max
 now_epoch() { date -u +%s; }
 state_get() { cat "$STATE_DIR/$1" 2>/dev/null || echo ""; }
 state_put() { printf '%s' "$2" > "$STATE_DIR/$1"; }
+
+# proxy_next: next ProxyScrape proxy from $BASE_DIR/proxies.txt, round-robin
+# via state/proxy_index. Prints "user:pass@ip:port" or nothing when the
+# file is missing/empty. The file is box-only (mode 600, holds the proxy
+# password) and NEVER goes in the repo. Proxies are claim-only and only
+# while the direct egress IP is 429-locked — see faucet_attempt.
+proxy_next() {
+  local pf="$BASE_DIR/proxies.txt"
+  [ -s "$pf" ] || return 1
+  local count; count="$(wc -l < "$pf")"
+  [ "$count" -gt 0 ] || return 1
+  local idx; idx="$(state_get proxy_index)"
+  [ -z "$idx" ] && idx=0
+  idx=$(( idx % count ))
+  state_put proxy_index "$(( idx + 1 ))"
+  sed -n "$(( idx + 1 ))p" "$pf" | tr -d '\r'
+}
 
 # --- 1. identity verification (imported, never created) ---
 verify_identities() {
@@ -276,9 +295,16 @@ faucet_attempt() {
     state_put last_faucet_result "dry-run: skipped (would attempt)"
     return 0
   fi
-  # (a) 2-step flow, at most once per 30 min.
+  # Direct-IP lock state (written by faucet-loop.sh / this function on a
+  # direct 429). While it is active, method (a) — direct-only — pauses,
+  # and method (b) shoots through the next proxy in rotation instead.
+  local dblocked; dblocked="$(state_get faucet_direct_blocked_until)"
+  local direct_locked=0
+  if [ -n "$dblocked" ] && [ "$now" -lt "$dblocked" ]; then direct_locked=1; fi
+  # (a) 2-step flow, at most once per 30 min. Direct-only: it posts
+  # straight to the faucet, so it pauses while the direct IP is locked.
   local last_a; last_a="$(state_get last_method_a_try)"
-  if [ -z "$last_a" ] || [ $(( now - last_a )) -ge 1800 ]; then
+  if [ "$direct_locked" = "0" ] && { [ -z "$last_a" ] || [ $(( now - last_a )) -ge 1800 ]; }; then
     state_put last_method_a_try "$now"
     log INFO "faucet: method (a) 2-step room+POST flow via claim-agent-faucet.mjs"
     local out
@@ -304,11 +330,24 @@ faucet_attempt() {
   fi
   [ -f "$PASSWORD_FILE" ] || { log ERROR "faucet: password file missing — cannot run CLI claim"; return 0; }
   local pw; pw="$(cat "$PASSWORD_FILE")"
-  local out
-  out="$(FLOP_PW="$pw" "$CLI" --network testnet --keystore "$KEYSTORE" --password-env FLOP_PW faucet request --json "$AGENT" 2>&1 | head -20)"
+  local out via="direct" proxy=""
+  if [ "$direct_locked" = "1" ]; then
+    # Direct IP locked: the claim goes through the next proxy in rotation
+    # (claim-only, lock-only). If no proxy pool exists, wait out the lock.
+    proxy="$(proxy_next || true)"
+    if [ -z "$proxy" ]; then
+      unset pw
+      log INFO "faucet: direct IP locked and no proxy pool — waiting out the lock"
+      return 0
+    fi
+    via="proxy $(echo "$proxy" | cut -d@ -f2)"
+    out="$(FLOP_PW="$pw" env HTTPS_PROXY="http://$proxy" HTTP_PROXY="http://$proxy" "$CLI" --network testnet --keystore "$KEYSTORE" --password-env FLOP_PW faucet request --json "$AGENT" 2>&1 | head -20)"
+  else
+    out="$(FLOP_PW="$pw" "$CLI" --network testnet --keystore "$KEYSTORE" --password-env FLOP_PW faucet request --json "$AGENT" 2>&1 | head -20)"
+  fi
   unset pw
-  echo "cycle shot: $out" >> "$LOG_DIR/faucet-raw-$TODAY.log"
-  log INFO "faucet: CLI shot result: $(echo "$out" | tr '\n' ' ' | head -c 250) | nonce=$(echo "$out" | grep -oE '"nonce": *"[^"]*"' | head -1)"
+  echo "cycle shot [$via]: $out" >> "$LOG_DIR/faucet-raw-$TODAY.log"
+  log INFO "faucet: CLI shot [$via] result: $(echo "$out" | tr '\n' ' ' | head -c 250) | nonce=$(echo "$out" | grep -oE '"nonce": *"[^"]*"' | head -1)"
   # Grant check strictly: ok:true AND a 200 status. Error bodies mention
   # "grant" (e.g. "Previous agent grant has insufficient..."), so a loose
   # grep on "grant" falsely reported a grant on 9 Dec 03:01 when the real
@@ -324,15 +363,20 @@ faucet_attempt() {
   fi
   if echo "$out" | grep -qi "429\|ip_cooldown\|ip funded"; then
     # Honour the faucet's own retry_after (same as faucet-loop.sh): the IP
-    # lock has a fixed expiry and repeated hits do not extend it, so a
-    # fixed 30-min retry just burns 429s until the lock lifts.
+    # lock has a fixed expiry and repeated hits do not extend it. A direct
+    # 429 records the direct lock and switches to proxy rotation; a proxy
+    # 429 just moves to the next proxy — it never extends the direct lock.
     local ra429; ra429="$(echo "$out" | grep -oE 'retry_after_seconds[^0-9]*[0-9]+' | grep -oE '[0-9]+' | head -1)"
     [ -z "$ra429" ] && ra429=1800
     [ "$ra429" -lt 1800 ] && ra429=1800
     [ "$ra429" -gt 86400 ] && ra429=86400
-    state_put faucet_blocked_until "$(( now + ra429 ))"
-    state_put last_faucet_result "429/ip_cooldown — honouring faucet retry_after ${ra429}s"
-    log WARN "faucet: 429/ip_cooldown — honouring faucet retry_after ${ra429}s, next shot after the lock lifts"; return 0
+    if [ "$via" = "direct" ]; then
+      state_put faucet_direct_blocked_until "$(( now + ra429 ))"
+      state_put last_faucet_result "429/ip_cooldown — honouring faucet retry_after ${ra429}s, switching to proxy rotation"
+      log WARN "faucet: 429/ip_cooldown — honouring faucet retry_after ${ra429}s, switching to proxy rotation"; return 0
+    fi
+    state_put last_faucet_result "429/ip_cooldown via $via — trying the next proxy"
+    log WARN "faucet: 429/ip_cooldown via $via — trying the next proxy"; return 0
   fi
   # honour retry_after_seconds if present: block faucet until then.
   local ra; ra="$(echo "$out" | grep -oE 'retry_after_seconds[^0-9]*[0-9]+' | grep -oE '[0-9]+' | head -1)"
