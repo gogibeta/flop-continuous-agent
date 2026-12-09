@@ -16,13 +16,13 @@ const ROOM = 'flop-testnet-faucet';
 const BOT_DID = 'did:key:z6MktjwdcBkwC6xo9wi4KY4ckWvn1GQHdQ1qzkaZtWqHAoxs';
 const FAUCET = 'https://faucet.flop.network';
 
-const modPath = '/home/hatch/.npm/_npx/f4a307bdb6762785/node_modules';
+const modPath = '/opt/flop-agent/claim-deps/node_modules';
 const { Keyring } = await import(modPath + '/@polkadot/keyring/index.js');
 const { cryptoWaitReady } = await import(modPath + '/@polkadot/util-crypto/index.js');
 await cryptoWaitReady();
 
-const password = fs.readFileSync('/home/hatch/workspace/flop-testnet/keys/.password', 'utf8').trim();
-const json = JSON.parse(fs.readFileSync('/home/hatch/workspace/flop-testnet/keys/agent-01.json', 'utf8'));
+const password = fs.readFileSync('/opt/flop-agent/keys/.password', 'utf8').trim();
+const json = JSON.parse(fs.readFileSync('/opt/flop-agent/keys/agent-01.json', 'utf8'));
 const pair = new Keyring({ type: 'ed25519' }).addFromJson(json);
 pair.decodePkcs8(password);
 console.log('signer address:', pair.address);
