@@ -13,7 +13,8 @@
 # shot while this loop is alive (state/faucet_loop_active < 120 s old).
 # Method (a) 2-step room+POST still runs in flop-loop.sh every 30 min.
 #
-# Safety: stops on 429/IP-cooldown (30-min sleep), 403 backs off 5 min,
+# Safety: on 429/IP-cooldown it honours the faucet's own retry_after
+# (the IP lock has a fixed expiry; repeated hits do not extend it),
 # a grant records state/last_grant and sleeps 24 h (the grant cooldown),
 # then resumes. Never shoots during a recorded grant cooldown or a
 # faucet_blocked_until written by the main loop.
@@ -81,9 +82,18 @@ while true; do
   fi
 
   if echo "$OUT" | grep -qiE '429|ip_cooldown|ip funded'; then
-    state_put faucet_blocked_until "$(( NOW + 1800 ))"
-    log "faucet-loop: 429/ip_cooldown — sleeping 30 min"
-    sleep 1800; continue
+    # Honour the faucet's own retry_after: the IP lock has a FIXED expiry
+    # and repeated hits do NOT extend it — 9 Dec the countdown fell
+    # 1229 -> 1136 -> 990 min across three 429s, all pointing at the same
+    # ~22:31 UTC lift. A fixed 30-min retry just burns 429s until then.
+    # The top-of-loop check idles in <=60s chunks while blocked, so no
+    # long sleep is needed here; just set the block and continue.
+    RA429="$(echo "$OUT" | python3 -c "import json,sys; print(json.load(sys.stdin).get('retry_after_seconds') or 0)" 2>/dev/null || echo 0)"
+    [ "$RA429" -lt 1800 ] && RA429=1800
+    [ "$RA429" -gt 86400 ] && RA429=86400
+    state_put faucet_blocked_until "$(( NOW + RA429 ))"
+    log "faucet-loop: 429/ip_cooldown — honouring faucet retry_after ${RA429}s, next shot after the lock lifts"
+    continue
   fi
 
   if echo "$OUT" | grep -qi 'agent_spend_missing\|"status": *403'; then
