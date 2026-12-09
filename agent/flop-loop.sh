@@ -544,7 +544,12 @@ PY
     state_put last_spend_decision "refused: offer miner not ready"
     return 0
   fi
-  CONFIRM_SPEND=yes MAX_DURATION=600 MINER="$MINER" MODEL="$MODEL" ENDPOINT="$ENDPOINT" MAX_FLOP="$esc" \
+  # maxDuration 1200 (was 600): Linh #3209 proved DA close steps take
+  # ~60-120s each and a close needs several (flush, transcript, seal,
+  # publish, settle); 600-block windows starve the miner's close and end
+  # in AttestationStale or a stuck Open channel. Standing offers allow
+  # 1200. Escrow is unchanged; the window only gives the close time.
+  CONFIRM_SPEND=yes MAX_DURATION=1200 MINER="$MINER" MODEL="$MODEL" ENDPOINT="$ENDPOINT" MAX_FLOP="$esc" \
     PROMPT="$PROMPT_TEXT" "$SETTLED_WRAPPER"
   local rc=$?
   state_put last_spend_decision "executed via wrapper, exit=$rc (verify on explorer)"
@@ -552,22 +557,24 @@ PY
   log INFO "spend: wrapper exit=$rc — verify settlement on explorer, do not trust stdout alone"
 }
 
-# --- 7. stuck channels: per-channel reclaim tracking ---
+# --- 7. stuck channels: timeout reclaim (live) ---
 # The CLI has no `timeout` subcommand (only list/finalize), and `channel
 # list` times out / returns empty, so the loop tracks known channel ids
 # (written by run-settled-session.sh into state/known_channels.json) and
-# checks each one individually via flopscan + the chain's finalized head.
-# If a channel is Open past its own sla.maxDuration (1200 blocks per
-# mattdreams, 3600 per qlue — read per-channel, never assumed), the loop
-# logs RECLAIM DUE with the channel id and the exact action
-# (computeChannel.timeout — full escrow refund, never `finalize` on an
-# Open channel: BadState + fee burn). The timeout tx itself is NOT
-# submitted by the loop yet: it needs the polkadot.js call format from
-# the repo reclaim script, and submitting a guessed pallet call could
-# burn fees. A stuck channel is reported, not silently left.
+# reclaim-timeout.mjs checks each one directly against the chain.
+# Call verified live 9 Dec 2026: computeChannel.timeout(channelId: H256),
+# permissionless once head > openedAt + sla.maxDuration (read per-channel,
+# never assumed). Field proof in flop-labs/network#3209: Linh timed out 16
+# dead channels and the miner recovered in minutes; 0xadrien9 had 12 Open
+# (101.68 FLOP). The script's guards: channel must exist on-chain (a
+# 64-hex settle-tx hash recorded by mistake is dropped, not submitted),
+# agent must be ours, state must be Open, head must be past the timeout
+# block, quoted fee must fit the free balance, max 3 per run. Never
+# `finalize` on an Open channel (BadState + fee burn). In DRY-RUN the loop
+# does not reclaim; the script itself defaults to dry-run without --live.
 reclaim_check() {
   if [ "$DRY_RUN" = "1" ]; then
-    log INFO "reclaim: DRY-RUN — would check known_channels.json per-channel (no finalize, no timeout tx)"
+    log INFO "reclaim: DRY-RUN — would run reclaim-timeout.mjs (no finalize, no timeout tx)"
     return 0
   fi
   local kc="$STATE_DIR/known_channels.json"
@@ -575,15 +582,13 @@ reclaim_check() {
     log INFO "reclaim: no known channels tracked yet — nothing stuck to reclaim"
     return 0
   fi
-  local head
-  head="$(curl -fsS --max-time 20 "https://testnet.flopscan.io/api/accounts/$AGENT/vouchers" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("finalizedBlock","unknown"))' 2>/dev/null || echo unknown)"
-  log INFO "reclaim: tracking $(python3 -c 'import json; print(len(json.load(open("'"$kc"'")))' 2>/dev/null || echo ?) known channel(s); finalized head=$head"
-  # Channel list is unreliable; try it once with a hard timeout and log
-  # whatever it returns, then rely on the tracked ids.
+  if [ ! -f "$BASE_DIR/reclaim-timeout.mjs" ]; then
+    log WARN "reclaim: reclaim-timeout.mjs missing — tracked channels are reported only, not reclaimed"
+    return 0
+  fi
   local out
-  out="$(timeout 60 "$CLI" --network testnet channel list --json 2>&1 | head -30 || echo unavailable)"
-  log INFO "reclaim: channel list (read-only, may time out): $(echo "$out" | tr '\n' ' ' | head -c 400)"
-  log INFO "reclaim: if a tracked channel is Open past its sla.maxDuration, action is computeChannel.timeout (NOT finalize) — see README; timeout fee comes from free balance first, do not submit if fee > free balance"
+  out="$(cd "$BASE_DIR" && node reclaim-timeout.mjs --live 2>&1 | tail -6)"
+  log INFO "reclaim: $out"
 }
 
 # --- 8. status + dashboard ---
