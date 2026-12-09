@@ -217,3 +217,19 @@ moment the lock lifts. The lock itself comes from the shared Altare
 egress IP being funded recently by someone else — our agent's last grant
 was 25 Nov, so the lock is not ours. Never "fix" a 429 by shooting
 faster; honour the number the faucet gives you.
+
+## 23. A proxy sweep can lie to you twice: CRLF and activation lag
+9 Dec 2026, ProxyScrape premium trial (100 proxies, user:pass auth):
+(1) The file the user uploaded had CRLF line endings. Every sweep read
+`...3129\r` as the proxy URL, so all 100 "failed" — the bug was in my
+test harness, not the proxies. Always `tr -d '\r'` a user-supplied proxy
+list before testing it, and verify one line with `od -c` first.
+(2) The first real 407s were genuine but temporary: the trial was
+activated ~06:49 UTC and the credentials only started authenticating
+~45 min later (propagation). A 407 right after activation is not proof
+the credentials are wrong — re-test after a wait, and confirm the
+credentials against the provider's own account API (here: the overview
+endpoint returned the exact same username/password as the file).
+Lesson: when a whole list fails identically, check the test harness
+(line endings, parallelism) before declaring the list dead, and check
+activation/propagation timing before declaring the credentials dead.
