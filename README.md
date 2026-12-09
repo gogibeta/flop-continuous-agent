@@ -109,5 +109,5 @@ tmux new-session -d -s flop-dash "cd /opt/flop-agent && python3 serve-dashboard-
 
 - FLOP docs: https://docs.flop.network
 - Faucet: https://faucet.flop.network
-- Explorer (this agent): https://testnet.flopscan.io/accounts/5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ
+- Explorer (this agent): https://testnet.flopscan.io/account/5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ
 - Altare console: https://console.altare.gg
