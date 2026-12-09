@@ -249,3 +249,16 @@ cooling the proxy. On `503 faucet_busy`, it honours `retry_after_seconds`
 (20–60 s) + 1–3 s jitter. Also added a live `/api/logs` endpoint in
 `serve-dashboard-auth.py` and a real-time human-readable log viewer with tabs,
 filters, and proxy telemetry in `dashboard.py`.
+
+## 25. Dec 9 Async Faucet Queue (`"async": true`) vs Sync CLI `503` (9 Dec 2026)
+**What happened:** On 9 Dec 2026 FLOP Labs launched the new async faucet queue
+(`/chain` advertises `"asyncClaims": true`, `/limits` showed `queue.waiting: 0 / 2800`
+and `accepting: true`). However, `@flop-labs/cli@0.11.1` sends synchronous
+requests without `"async": true`, hitting the congested sync lane (`503 faucet_busy`)
+while the async receipt lane was wide open.
+**Fix:** Added `agent/claim-async-faucet.mjs` following `https://flop.network/llms.txt`:
+signs `flop-faucet-agent/v1|<genesis>|<address>|<nonce>`, sends
+`POST /v1/testnet/agent-claims` with `"async": true`, and on HTTP `202` polls
+`GET /v1/testnet/agent-claims/status` with `Authorization: Bearer <receipt>`
+(never logging the receipt) until `200` (`included`/`finalized`). Updated
+`agent/faucet-loop.sh` to invoke `claim-async-faucet.mjs` first.
