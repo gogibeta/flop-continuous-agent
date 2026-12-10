@@ -123,3 +123,26 @@ by replacing placeholders with their own keys, and update all guides.
   occupancy ≥12, 120-min settle cooling, reclaim --scan, dashboard
   economics, voucher formula + provisional 6.77, async faucet lane +
   proxy rotation claim-only, timeout 120/180, WS-stall note).
+
+## RPC fix — 10 Dec 2026 18:25 UTC (MISTAKES #31)
+- Root cause: `wss://testnet.flop.network` 429s ("Too many connections")
+  from wowo's shared Altare egress IP 23.109.214.191 (verified: raw `ws`
+  handshake 429 in 0.55s x3; HTTPS JSON-RPC POST also 429; plain GET
+  returns 404 fast). The SDK retries a 429 forever, so calls hung.
+- Fix: `FLOP_RPC_URL` (default `wss://flop-testnet-rpc.publicnode.com`,
+  WS open 0.11s, 27 peers) — CLI `--rpc` on balance/faucet/session,
+  wrapper `RPC` default, reclaim + find-channel read the env var,
+  `run-loop-wowo.sh` exports it (live entry `run-loop.sh` is a copy).
+- Verified same evening: CLI balance 4.710802 in ~7s; reclaim dry-run
+  head 1242060; reclaim log updating again (first time since 16:04Z);
+  `--scan` recovered 4 channel ids (incl. the 17:49 force-open
+  0x9a7cc2… and the 18:03 force-open 0x24f06a20…); 17:49 channel
+  reclaimed (+0.886 net, balance → 5.596558 on flopscan), 0x07791c32…
+  reclaimed by the loop shortly after (+0.866 → 6.462480). 18:03
+  channel still Open, timeout block 1242581 — loop reclaim takes it.
+- `--scan` now also matches `forceOpen` txs (reads the id from
+  ForceOpenRequested) — it previously only matched `openChannel`.
+- Loop restarted 18:30:40Z with the new code (#30 voucher fix live:
+  "keeping last good total 6.77" in the log). Sessions after the fix
+  fail on stale signed offers ("no live signed offer matches..."),
+  no channel, nothing spent — a stale-offer race, not the RPC.
