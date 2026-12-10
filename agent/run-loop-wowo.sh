@@ -29,5 +29,11 @@ export MAX_SPENDS_PER_DAY=12
 export SPEND_METHOD=offer
 export FEE_MAX_FLOP=1.0
 export MIN_FREE_RESERVE_FLOP=1.2
+# Chain RPC: the network's own wss://testnet.flop.network 429s
+# ("Too many connections") from wowo's shared Altare egress IP —
+# verified 10 Dec 2026. PublicNode's public testnet RPC works from
+# wowo (WS open 0.11s, 27 peers). All chain reads (CLI --rpc,
+# reclaim-timeout.mjs, find-channel-by-tx.mjs) use this.
+export FLOP_RPC_URL=wss://flop-testnet-rpc.publicnode.com
 cd /opt/flop-agent || exit 1
 exec ./flop-loop.sh "$@"
