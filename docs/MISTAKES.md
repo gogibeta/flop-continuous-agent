@@ -378,3 +378,26 @@ timeout, no exceptions — a read that can hang forever will, and the
 daemon has no other way to recover. "Last log line 4 minutes ago" is
 already a stall; check `ps` for the cycle's current child before
 believing the loop is cycling.
+
+## 30. A failed voucher read wiped the recorded total — the dashboard said NONE YET with 6.77 in the table
+10 Dec 2026: the dashboard header read "Vouchers earned: units / NONE
+YET" while the stream table directly below it showed Agent 6.77 units,
+5 mints. Two bugs, one cause. (1) flop-loop.sh voucher_check: on a
+failed flopscan fetch, v stays "unknown" (one word); awk '{print $3}'
+on a one-word string yields "" — so state_put wrote an EMPTY
+voucher_units, wiping the recorded 6.77. On an error-JSON read it
+wrote the literal "unknown". Either way the header lied. (2)
+dashboard.py trusted that state value with no fallback, while the
+stream table read voucher_detail.json — which is only overwritten on a
+good read, so it kept the last good 6.77.
+Fix: loop only overwrites voucher_units/vouchers when the parsed
+total is numeric, keeping last good on a failed read (same pattern
+the detail file already used); dashboard falls back to summing the
+last-good streams when the state value is not a number, and shows an
+UNKNOWN pill instead of NONE YET when the total genuinely cannot be
+read. Repaired the live state to 6.77 from voucher_detail.json and
+regenerated the dashboard — header now reads 6.77 EARNED.
+Lesson: a failed read is "unknown", never "none" and never empty —
+never let a read failure overwrite a good recorded value, and never
+let a display trust a single fallible field when a last-good copy
+exists in the same state.
