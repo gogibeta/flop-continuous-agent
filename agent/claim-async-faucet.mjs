@@ -17,7 +17,8 @@ import { execFileSync } from 'node:child_process';
 const BASE = process.env.FLOP_DIR || '/opt/flop-agent';
 const KEYSTORE = process.env.KEYSTORE || `${BASE}/keys/agent-01.json`;
 const PASSWORD_FILE = process.env.PASSWORD_FILE || `${BASE}/keys/.password`;
-const ADDR = process.env.FLOP_ADDR || '5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ';
+const ksJson = JSON.parse(fs.readFileSync(KEYSTORE, 'utf8'));
+const ADDR = process.env.FLOP_ADDR || ksJson.address || '';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
 const FAUCET = 'https://faucet.flop.network';
 const PROXY = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
@@ -60,7 +61,6 @@ const { cryptoWaitReady } = await import(`${modPath}/@polkadot/util-crypto/index
 await cryptoWaitReady();
 
 const password = (process.env.FLOP_PW || fs.readFileSync(PASSWORD_FILE, 'utf8')).trim();
-const ksJson = JSON.parse(fs.readFileSync(KEYSTORE, 'utf8'));
 const pair = new Keyring({ type: 'ed25519', ss58Format: 42 }).addFromJson(ksJson);
 pair.decodePkcs8(password);
 if (pair.address !== ADDR) {

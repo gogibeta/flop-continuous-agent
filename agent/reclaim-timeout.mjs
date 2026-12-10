@@ -37,7 +37,8 @@
 // keystore password is read from keys/.password at runtime, never printed.
 import fs from 'node:fs';
 
-const ADDR = '5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ';
+const KEYSTORE = process.env.KEYSTORE || `${BASE}/keys/agent-01.json`;
+const ADDR = process.env.FLOP_ADDR || JSON.parse(fs.readFileSync(KEYSTORE, 'utf8')).address;
 const BASE = '/opt/flop-agent';
 const LIVE = process.argv.includes('--live');
 const MAX_PER_RUN = 3;

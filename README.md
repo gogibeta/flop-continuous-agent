@@ -113,3 +113,17 @@ tmux new-session -d -s flop-dash "cd /opt/flop-agent && python3 serve-dashboard-
 - Faucet: https://faucet.flop.network
 - Explorer (this agent): https://testnet.flopscan.io/account/5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ
 - Altare console: https://console.altare.gg
+
+## Quick Setup & Update on Altare (for You or Your Muse Agent)
+
+All runtime scripts (`flop-loop.sh`, `faucet-loop.sh`, `claim-async-faucet.mjs`, `run-settled-session.sh`, `reclaim-timeout.mjs`) auto-detect your wallet SS58 address from `keys/agent-01.json` (no hardcoded personal address edits required).
+
+1. **First-time setup** on an Altare container:
+   - Place your encrypted keystore at `/opt/flop-agent/keys/agent-01.json` and password at `/opt/flop-agent/keys/.password` (`chmod 600`).
+   - *(Optional)* Add HTTP proxies (`user:pass@ip:port`, one per line) at `/opt/flop-agent/proxies.txt` (`chmod 600`) for direct-IP `429` rotation.
+2. **Install or update** (preserves `keys/`, `state/`, `logs/`, `proxies.txt`, and `.dashboard_pw_hash`):
+   ```bash
+   git clone https://github.com/gogibeta/flop-continuous-agent.git /tmp/flop-repo
+   cd /tmp/flop-repo/agent && bash deploy-altare.sh --live
+   ```
+   To update an existing installation later, `git -C /tmp/flop-repo pull && cd /tmp/flop-repo/agent && bash deploy-altare.sh --live`.
