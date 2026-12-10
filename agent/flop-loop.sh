@@ -97,9 +97,17 @@ SPEND_MAX_ESCROW_FLOP="${SPEND_MAX_ESCROW_FLOP:-2.5}"
 SPEND_METHOD="${SPEND_METHOD:-offer}"
 FEE_MAX_FLOP="${FEE_MAX_FLOP:-1.0}"
 MIN_FREE_RESERVE_FLOP="${MIN_FREE_RESERVE_FLOP:-1.2}"
+# Daily voucher-session guard: standing cap is TWO per UTC day. The box
+# was found running 12 on 10 Dec 2026 (unsynced edit, no recorded
+# authorisation); restored to 2 here. Raise only with the user's yes.
+MAX_SPENDS_PER_DAY="${MAX_SPENDS_PER_DAY:-2}"
 DRY_RUN="${DRY_RUN:-0}"
 CONFIRM_SPEND="${CONFIRM_SPEND:-no}"
-PROMPT_TEXT="${PROMPT_TEXT:-Summarise in two sentences: what is photosynthesis?}"
+PROMPT_POOL=(
+  "Write a comprehensive ~1400-word technical analysis of state-channel settlement and off-chain payment-channel architectures in decentralized inference networks. Cover cryptographic commitment schemes, HTLC and voucher-based metering, dispute-resolution windows, on-chain finality vs. off-chain throughput trade-offs, griefing and liveness attack vectors, and concrete mitigation strategies."
+  "Write a comprehensive ~1400-word technical analysis of verifiable compute and deterministic inference metering in peer-to-peer GPU and LLM networks. Cover token-level accounting, cryptographic attestation vs. optimistic verification, latency and overhead trade-offs, Sybil and collusive-miner defenses, dynamic fee markets, and incentive alignment."
+  "Write a comprehensive ~1400-word technical analysis of decentralized peer-to-peer mesh routing, NAT traversal, and adaptive congestion control for high-throughput AI inference workloads. Cover DHT and gossip discovery, multi-hop relay economics, backpressure and circuit-breaker mechanisms, tail-latency optimization, and fault-tolerant failover."
+)
 
 MODE="once"
 for a in "$@"; do case "$a" in
@@ -504,22 +512,11 @@ spend_plan() {
   local spent_today=0
   if [ "$(state_get last_spend_date)" = "$today" ]; then spent_today="$(state_get spend_count_today)"; fi
   [ -z "$spent_today" ] && spent_today=0
-  local max_spends="${MAX_SPENDS_PER_DAY:-12}"
-  if [ "$spent_today" -ge "$max_spends" ]; then
-    log INFO "spend: REFUSED — already ran $spent_today voucher sessions today ($today, max $max_spends)"
-    state_put last_spend_decision "refused: already spent ${spent_today}x today (max ${max_spends})"
+  if [ "$spent_today" -ge "$MAX_SPENDS_PER_DAY" ]; then
+    log INFO "spend: REFUSED — already ran $spent_today voucher sessions today ($today, max $MAX_SPENDS_PER_DAY)"
+    state_put last_spend_decision "refused: already spent ${spent_today}x today"
     return 0
   fi
-  # Dec 9 G_n voucher formula (min(escrow, G_n * fixed_price)): use rich, substantial
-  # analytical prompts + MAX_TOKENS=2048 so each paid session delivers maximum real compute.
-  local _prompts=(
-    "Write a comprehensive, deeply technical engineering analysis comparing Substrate/Polkadot consensus (BABE/GRANDPA and AlephBFT) with Tendermint/CometBFT. Cover finality guarantees, fork-choice rules, validator slashing mechanics, state-proof verification overhead, block-time vs throughput trade-offs, and concrete failure modes under network partitions. Include structured sections, concrete numerical examples, and an implementation checklist of at least 1400 words."
-    "Produce a detailed technical architecture guide for running verifiable decentralized LLM inference across heterogeneous GPU clusters (H100, A100, RTX 4090). Analyze KV-cache memory pressure, continuous batching, speculative decoding, deterministic logprob verification, state-channel escrow settlement timing, and fault-tolerant failover strategies. Provide concrete formulas, latency budgets, and a production runbook of at least 1400 words."
-    "Author an in-depth cryptographic and systems design specification for off-chain compute payment channels with on-chain dispute resolution and data-availability proofs. Detail channel opening, cooperative settlement, timeout refund guards, fee-spike mitigation, replay protection via monotonic nonces, and Sybil-resistant compute metering (G_n). Structure with clear headings, state transition tables, and edge-case analyses of at least 1400 words."
-  )
-  local _pidx=$(( $(date -u +%s) % ${#_prompts[@]} ))
-  local HIGH_COMPUTE_PROMPT="${PROMPT_OVERRIDE:-${_prompts[$_pidx]}}"
-  local SESS_MAX_TOKENS="${MAX_TOKENS:-2048}" 
   # Force path first: live-pick session (reported to earn 1.0 voucher
   # each when escrow is 1 FLOP). Miner/endpoint/RPC are re-picked fresh
   # every cycle — only use it if its min escrow fits the cap and the
@@ -548,8 +545,10 @@ spend_plan() {
       cool_miner "$pick_miner" 45
     else
     log INFO "spend: CONFIRMED, live-pick force session $pick_escrow FLOP (miner $pick_miner, $pick_model, info-proof ready) — executing via run-settled-session.sh"
-    CONFIRM_SPEND=yes VIA=force MAX_TOKENS="$SESS_MAX_TOKENS" RPC="$pick_rpc" MINER="$pick_miner" MODEL="$pick_model" ENDPOINT="$pick_endpoint" MAX_FLOP="$pick_escrow" \
-      PROMPT="$HIGH_COMPUTE_PROMPT" "$SETTLED_WRAPPER"
+    # PROMPT_TEXT may be unset (pool is the default source); the wrapper
+    # fails on an empty PROMPT, so fall back to the first pool prompt here.
+    CONFIRM_SPEND=yes VIA=force RPC="$pick_rpc" MINER="$pick_miner" MODEL="$pick_model" ENDPOINT="$pick_endpoint" MAX_FLOP="$pick_escrow" \
+      PROMPT="${PROMPT_TEXT:-${PROMPT_POOL[0]}}" "$SETTLED_WRAPPER"
     local rc=$?
     state_put last_spend_decision "force session exit=$rc (verify on explorer)"
     if [ "$rc" = "0" ]; then state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else cool_miner "$pick_miner" 45; fi
@@ -613,7 +612,7 @@ PY
   # "unknown" balance refuses the same way — never spend blind.
   local bal_now offer_fee covered
   bal_now="$(state_get balance)"
-  offer_fee="${FEE_ESTIMATE:-0.77}"
+  offer_fee="${FEE_ESTIMATE:-0.15}"
   covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$bal_now" "$esc" "$offer_fee" "$MIN_FREE_RESERVE_FLOP" 2>/dev/null || echo 0)"
   if [ "$covered" != "1" ]; then
     log INFO "spend: REFUSED — balance ${bal_now} FLOP does not cover escrow ${esc} + ~${offer_fee} fee + ${MIN_FREE_RESERVE_FLOP} reserve — no probe, no spend this cycle"
@@ -631,15 +630,10 @@ PY
   # publish, settle); 600-block windows starve the miner's close and end
   # in AttestationStale or a stuck Open channel. Standing offers allow
   # 1200. Escrow is unchanged; the window only gives the close time.
-  local offer_bal_ok
-  offer_bal_ok="$(python3 -c 'import sys; esc=float(sys.argv[1]); bal=float(sys.argv[2]) if sys.argv[2] not in ("", "unknown") else 0; res=float(sys.argv[3]); print(1 if bal >= esc + 0.15 + res else 0)' "$esc" "$(state_get balance)" "${MIN_FREE_RESERVE_FLOP:-1.2}" 2>/dev/null || echo 0)"
-  if [ "$offer_bal_ok" != "1" ]; then
-    log INFO "spend: REFUSED — balance $(state_get balance) FLOP below offer escrow $esc + 0.15 fee + ${MIN_FREE_RESERVE_FLOP:-1.2} reserve"
-    state_put last_spend_decision "refused: balance below offer escrow + reserve"
-    return 0
-  fi
-  CONFIRM_SPEND=yes MAX_DURATION=1200 MAX_TOKENS="$SESS_MAX_TOKENS" MINER="$MINER" MODEL="$MODEL" ENDPOINT="$ENDPOINT" MAX_FLOP="$esc" \
-    PROMPT="$HIGH_COMPUTE_PROMPT" "$SETTLED_WRAPPER"
+  local prompt_idx=$(( spent_today % ${#PROMPT_POOL[@]} ))
+  local session_prompt="${PROMPT_TEXT:-${PROMPT_POOL[$prompt_idx]}}"
+  CONFIRM_SPEND=yes MAX_DURATION=1200 MAX_TOKENS=2048 MINER="$MINER" MODEL="$MODEL" ENDPOINT="$ENDPOINT" MAX_FLOP="$esc" \
+    PROMPT="$session_prompt" "$SETTLED_WRAPPER"
   local rc=$?
   state_put last_spend_decision "executed via wrapper, exit=$rc (verify on explorer)"
   if [ "$rc" = "0" ]; then state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else cool_miner "$MINER" 45; fi
