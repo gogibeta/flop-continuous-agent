@@ -4,11 +4,19 @@ keys/
 *.password
 .password
 .dashboard_pw_hash
+proxies.txt
 config.env
+.env
 state/
 logs/
 sessions/
-dashboard/
+dashboard/index.html
+dashboard/status.json
 __pycache__/
 *.log
 *.jsonl
+# Installed on the box, never in the repo:
+cli/
+cli-0.11.1-bak/
+claim-deps/
+node_modules/
