@@ -37,8 +37,7 @@
 // keystore password is read from keys/.password at runtime, never printed.
 import fs from 'node:fs';
 
-const KEYSTORE = process.env.KEYSTORE || `${BASE}/keys/agent-01.json`;
-const ADDR = process.env.FLOP_ADDR || JSON.parse(fs.readFileSync(KEYSTORE, 'utf8')).address;
+const ADDR = '5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ';
 const BASE = '/opt/flop-agent';
 const LIVE = process.argv.includes('--live');
 const MAX_PER_RUN = 3;
@@ -64,7 +63,14 @@ let known = [];
 try { known = JSON.parse(fs.readFileSync(`${BASE}/state/known_channels.json`, 'utf8')); } catch { known = []; }
 if (!Array.isArray(known) || known.length === 0) { console.log('reclaim: no known channels tracked'); process.exit(0); }
 
-const api = await ApiPromise.create({ provider: new WsProvider('wss://testnet.flop.network') });
+// Chain RPC: the network's own wss://testnet.flop.network 429s
+// ("Too many connections") from wowo's shared Altare egress IP
+// 23.109.214.191 — verified 10 Dec 2026, and the SDK retries a 429
+// forever, so the call hangs instead of failing (that is what wedged
+// reclaim for hours). PublicNode's public testnet RPC works from wowo
+// (WS open 0.11s, 27 peers). Override with FLOP_RPC_URL.
+const RPC_URL = process.env.FLOP_RPC_URL || 'wss://flop-testnet-rpc.publicnode.com';
+const api = await ApiPromise.create({ provider: new WsProvider(RPC_URL) });
 const head = (await api.rpc.chain.getHeader()).number.toNumber();
 let mult = 'unknown';
 try { mult = (await api.query.transactionPayment.nextFeeMultiplier()).toString(); } catch {}
