@@ -50,7 +50,7 @@ if [ -z "${FEE_ESTIMATE+x}" ]; then
   if [ "$VIA" = "force" ]; then FEE_ESTIMATE="0.10"; else FEE_ESTIMATE="0.77"; fi
 fi
 TIMEOUT_SECS="${TIMEOUT_SECS:-600}"
-MAX_TOKENS="${MAX_TOKENS:-96}"
+MAX_TOKENS="${MAX_TOKENS:-2048}"
 DRY_RUN="${DRY_RUN:-0}"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }

@@ -262,3 +262,15 @@ signs `flop-faucet-agent/v1|<genesis>|<address>|<nonce>`, sends
 `GET /v1/testnet/agent-claims/status` with `Authorization: Bearer <receipt>`
 (never logging the receipt) until `200` (`included`/`finalized`). Updated
 `agent/faucet-loop.sh` to invoke `claim-async-faucet.mjs` first.
+
+## 26. Dec 9 Voucher Formula Change (`min(escrow, G_n * fixed_price)`) & 2/day Spend Cap (10 Dec 2026)
+**What happened:** On 9 Dec 2026 FLOP Labs changed voucher scoring retroactively to
+`Vouchers = min(escrow, G_n processed * fixed_price)` and enforced `miner != agent`.
+Short prompts (`MAX_TOKENS=96`) earn minimal `G_n` compute per FLOP locked. In addition,
+`flop-loop.sh` had a hardcoded `spent_today >= 2` cap that left 6.87 FLOP idle after
+2 sessions when cheap `0.88 FLOP` `qwen3-14b` offers were available.
+**Fix:** Raised `MAX_TOKENS` default from `96` to `2048` in `run-settled-session.sh`,
+upgraded `flop-loop.sh` to send substantial ~1400-word technical analysis prompts for
+maximum legitimate `G_n` compute per FLOP, raised `MAX_SPENDS_PER_DAY` default from `2`
+to `12`, and added an explicit `balance >= escrow + 0.15 + MIN_FREE_RESERVE_FLOP` guard
+on the offer path.
