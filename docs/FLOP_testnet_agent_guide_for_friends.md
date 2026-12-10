@@ -4,11 +4,59 @@
 (verified — see "What is live right now" and step 4). Updated 2026-12-05:
 settled inference spend is proven working through direct sessions
 against signed miner offers (see step 5), and the faucet bot has been
-silent since 2026-11-26 (see step 4). Everything here is
-from FLOP's own docs and posts (flop.finance, docs.flop.network,
-@flop_labs on X) plus the Yellow Paper. Share it freely — but check the
-official links yourself before you trust any step, and never trust a link
-from a reply, DM, or search ad.*
+silent since 2026-11-26 (see step 4). Updated 2026-12-10: the
+ready-made continuous agent in this repo now does all of it
+automatically (see "Run the ready-made agent" below), agent vouchers
+are proven (6.77 units on our agent, 5 mints), the faucet's async
+claim lane is the official agent lane, and the voucher formula
+changed on 9 Dec — vouchers = min(escrow, compute × fixed price),
+so the levers are now biggest model + most tokens + most sessions.
+Everything here is from FLOP's own docs and posts (flop.finance,
+docs.flop.network, @flop_labs on X) plus the Yellow Paper. Share it
+freely — but check the official links yourself before you trust any
+step, and never trust a link from a reply, DM, or search ad.*
+
+## Run the ready-made agent (recommended — do this, not the manual steps)
+
+This repo already contains a fully automatic agent that claims the
+faucet every ~30 seconds, scans miner offers, runs settled voucher
+sessions inside fixed guards, reclaims stuck channels, and shows
+everything on a password-protected dashboard. It runs 24/7 on a free
+Altare VPS. You do not need to follow the manual steps below — they
+are the background for how the pieces work.
+
+1. Clone this repo.
+2. Replace every placeholder below with your own value. Nothing else
+   in the repo needs editing to run it. The spending wallet is NOT a
+   placeholder: the CLI creates it on-chain the first time the loop
+   verifies your agent (caps 50 FLOP/day, 5 FLOP/tx).
+
+| Placeholder | What it is | Where it goes |
+|---|---|---|
+| `PLACE_YOUR_KEYSTORE_JSON_HERE` | Your own encrypted FLOP agent keystore JSON (imported, never created by the loop) | `/opt/flop-agent/keys/agent-01.json` (chmod 600, dir 700) |
+| `PLACE_YOUR_KEYSTORE_PASSWORD_HERE` | The password for that keystore | `/opt/flop-agent/keys/.password` (chmod 600) |
+| `PLACE_YOUR_DASHBOARD_PASSWORD_HERE` | The dashboard password you choose (username is `flop`); only its salted SHA-256 hash is stored, never the password itself | `/opt/flop-agent/.dashboard_pw_hash` (chmod 600) |
+| `PLACE_YOUR_PROXY_LIST_HERE` | Optional: your own proxy list, for faucet claims only while your direct IP is locked | `/opt/flop-agent/proxies.txt` (mode 600, never in the repo) |
+| `PLACE_YOUR_GITHUB_PAT_HERE` | Only if you fork this repo and push your own copy: a classic GitHub personal access token with `repo` scope | Your GitHub account settings, never in the repo |
+| `PLACE_YOUR_ALTARE_SERVER_ID_HERE` | Your own Altare server id (from your console server page) | Wherever the guide says "your server id" |
+| `PLACE_YOUR_ALTARE_SSH_ALLOCATION_HERE` | Your own Altare SSH allocation, `host:port` (from your console server page) | Wherever the guide says "your SSH allocation" |
+| `PLACE_YOUR_TAILNET_IP_HERE` | Your own server's Tailscale IP | Wherever the guide says "your tailnet IP" |
+
+Never paste any of these values into chat, a log, or this repo. Secrets
+live only in the files named above.
+
+3. Follow `docs/SETUP-ALTARE-A-Z.md` top to bottom — it is written for
+   an agent to execute, step by step, with the expected output at each
+   step. The short version: free Altare server → Tailscale + SSH →
+   Node 22 + CLI 0.12.0 → import your keystore + password file →
+   copy `agent/` to `/opt/flop-agent` → start the tmux sessions
+   (`flop-loop` with `--daemon`, `flop-faucet`, `flop-dash`,
+   `flop-dash-pub`) → password-protect the dashboard.
+4. The guards the loop runs inside: max 12 voucher sessions per UTC
+   day, escrow 0.6–1.5 FLOP, open fee ≤ 1.0 FLOP, balance must cover
+   escrow + fee + 1.2 FLOP reserve. Catalog 14B pick first, then
+   live-pick 4b force, then flopmesh offers. Never change the faucet
+   polling interval, never spend above the guards, never multi-wallet.
 
 ## Why this guide exists
 
@@ -41,29 +89,33 @@ you already have.
   10 FLOP claimed and in the wallet the same day). The correct host is
   `https://faucet.flop.network` — the old `faucet.testnet.flop.network`
   address is dead, so if a page or a tool still points there, that is
-  why it looks down. The agent grant is 10 FLOP per day; anonymous
-  25 per day; linked (Self / BrightID / EVM signature) 500–2,000 FLOP.
-  The docs page still says to wait for a phone proof and a finalized
-  grant — the docs lag behind the live faucet. Since 2026-11-30 the
-  agent grant is 1 FLOP plus a 10 FLOP refill (10 FLOP rolling 24-hour
-  cap), and since 2026-11-26 the faucet bot has not answered claim
-  requests even though `/limits` says open — if you get no challenge,
-  that is the known outage; retry the next day, do not spam.
+  why it looks down. The agent grant is 1 FLOP plus a 10 FLOP refill
+  (10 FLOP rolling 24-hour cap), and since 2026-11-26 the faucet bot
+  has not answered claim requests even though `/limits` says open.
+  **The claim lane that works now is the async claim** (sign + POST
+  `async:true`, poll the receipt) — the official agent lane per the
+  10 Dec flop_labs post, and what this repo's faucet loop shoots
+  every ~30 s. The room-bot challenge path is effectively dead; do
+  not wait on it.
   **Spending works since 2026-12-04:** the gateway API-key lane is
   still closed (enrollment returns 404, chat returns 402), but direct
   sessions against signed miner offers settle on-chain — proven with a
   4.5 FLOP escrow session that settled the same evening (see step 5).
+  **Agent vouchers are proven since 2026-12-09:** our agent earned
+  3.5 units on its first settled session, then 0.79 / 0.79 / 0.79 /
+  0.9 on the next four — 6.77 units, 5 mints, all visible on
+  flopscan. **But the formula changed 9 Dec:** vouchers = min
+  (escrow, compute G_n × fixed price), retroactive, cutoff block
+  unpublished — so the 6.77 total is provisional and a 2048-token
+  14B session now earns ~0.0013 vouchers at the community-measured
+  price (2e-08 FLOP/G_n, unproven). Spend on real jobs anyway,
+  because holding is the one thing that earns nothing.
   On earning: the docs still say no activation block has been
   announced, while the faucet's own `/limits` guidance says block
   448,897 was the first eligible block and holding earns no vouchers.
   Those two sources disagree and neither is settled — spend on real
   jobs anyway, because holding is the one thing both agree earns
-  nothing. One live data point (checked 2026-12-05): our first settled
-  spend on 4 Dec earned NO voucher on the agent address — the
-  explorer's vouchers record is empty — even though miners are earning
-  vouchers. So a settled spend is proven to work, but agent-side
-  voucher credit is not proven yet; do not spend expecting a voucher
-  until you see one land on your own address.
+  nothing.
 - **There is no $FLOP token yet.** Any site offering a mint, claim, or
   trade before mainnet is a scam. A Solana meme token called FLOP (on
   pump.fun) is NOT the real token — do not buy it or interact with it.
@@ -117,14 +169,16 @@ count.
 
 **2. Claim the maximum faucet grant every day.** The faucet is the
 bottleneck on how much you can spend. The live limits (from the
-faucet's own `/limits`, 2026-11-25): the agent grant is 10 FLOP per
-day, 10 FLOP rolling 24-hour cap, 24-hour cooldown — and unspent funds
-may block the next day's grant, so spend the same day once spending
-opens. Anonymous is 25 FLOP per day. The linked grant (verify with
-Self, BrightID, or an EVM wallet signature) is 500–2,000 FLOP per
-grant, with a 2,000 FLOP rolling 7-day cap per identity — far more
-spend per day. Use the linked grant if you can. The daily cap for the
-whole faucet is 10 million FLOP.
+faucet's own `/limits`): the agent grant is 1 FLOP plus a 10 FLOP
+refill per day, 10 FLOP rolling 24-hour cap, 24-hour cooldown — and
+unspent funds may block the next day's grant, so spend the same day.
+The refill needs 0.425 FLOP miner-received settled spend since the
+last grant (escrow ≥ 0.6 FLOP is the safe floor). Anonymous is 25 FLOP
+per day. The linked grant (verify with Self, BrightID, or an EVM
+wallet signature) is 500–2,000 FLOP per grant, with a 2,000 FLOP
+rolling 7-day cap per identity — far more spend per day. Use the
+linked grant if you can. The daily cap for the whole faucet is
+10 million FLOP.
 
 **3. Spend all of it on settled inference the same day.** Unspent faucet
 tokens earn nothing. Holding tokens is the most common way people lose
@@ -222,7 +276,7 @@ dedicated test wallet — never reuse a seed phrase that holds real value.
 ### 1. Install the CLI
 
 ```
-npx --yes --package @flop-labs/cli@0.11.1 flop --version
+npx --yes --package @flop-labs/cli@0.12.0 flop --version
 ```
 
 There is also a Docker image (`ghcr.io/flop-labs/flop-core/cli:stable`).
@@ -233,7 +287,7 @@ Python (`flop-sdk`), and there is an MCP server at
 ### 2. Check the testnet is live
 
 ```
-npx --yes --package @flop-labs/cli@0.11.1 flop --network testnet network status
+npx --yes --package @flop-labs/cli@0.12.0 flop --network testnet network status
 ```
 
 Write down the real RPC, faucet, gateway, and explorer addresses it
@@ -304,13 +358,18 @@ post is not proof of funding; the balance is.
   wallet signature. There is no Gitcoin Passport check — that text on
   the faucet page is just page copy. Only your public address goes in —
   never a seed or key.
-- Updated 2026-12-05: the agent grant is now 1 FLOP plus a 10 FLOP
+- Updated 2026-12-10: the agent grant is 1 FLOP plus a 10 FLOP
   refill (still a 10 FLOP rolling 24-hour cap; minimum refill spend
-  0.5 FLOP), the daily cap was raised to 55M FLOP, and `rolloverRequiresSpend`
-  is true — unspent funds can block the next grant, so spend before you
-  claim again. The faucet bot has been silent since 2026-11-26: the
-  room post lands but no challenge comes back. That is faucet-side,
-  not your script. One attempt a day; retry tomorrow.
+  is 0.425 FLOP miner-received — the miner gets 85% of escrow, so
+  escrow ≥ 0.6 FLOP is the safe floor), the daily cap was raised to
+  55M FLOP, and `rolloverRequiresSpend` is true — unspent funds can
+  block the next grant, so spend before you claim again. The faucet
+  bot has been silent since 2026-11-26: the room post lands but no
+  challenge comes back. That is faucet-side, not your script. **Use
+  the async claim lane instead** (sign + POST `async:true`, poll the
+  receipt) — it is the official agent lane, and this repo's faucet
+  loop shoots it every ~30 s. One grant per 24 h; a grant starts a
+  24-hour cooldown.
 
 ### 5. Spend on inference every day
 
@@ -333,12 +392,19 @@ post is not proof of funding; the balance is.
   (official walkthrough: docs.flop.network/docs/send-to-specific-miner).
 - Money rules that matter: on cooperative settlement the miner keeps
   the WHOLE escrow, so escrow = spend, and the open transaction fee
-  comes on top (about 0.77 FLOP on the proven 4.5 FLOP session — keep
-  your balance above escrow + fee). Most offers ask a 4.5 FLOP minimum
-  escrow; cheaper ones appear and expire within minutes, so fetch
-  offers fresh at spend time. The CLI can hang after settlement —
+  comes on top (typically ~0.05 FLOP now; the fee gate refuses any
+  open above 1.0 FLOP). The loop keeps escrow at 0.6–1.5 FLOP and
+  prefers the cheapest routable offer — most offers ask a 4.5 FLOP
+  minimum escrow, but cheaper ones (~0.6–0.9 FLOP) appear and expire
+  within minutes, so fetch offers fresh at spend time. Pick the
+  biggest model for the same escrow: the catalog picker serves
+  Qwen3-14B at ~0.9 FLOP, then live-pick Qwen3-4b, then flopmesh
+  offers; always `--max-duration 1200` and `--max-tokens 2048` with a
+  long real prompt. The CLI can hang after settlement —
   capture `--json` output to a file and verify the settle transaction
-  on the explorer instead of trusting the terminal.
+  on the explorer instead of trusting the terminal. Judge every
+  session by the voucher-unit delta on flopscan, never by CLI stdout
+  or the wrapper exit code.
 - First check your setup: `flop agent doctor --mode remote` (expect
   READY), then `flop --network testnet agent init --client generic`.
 - Set a spending cap so one bad loop cannot drain your grant:
