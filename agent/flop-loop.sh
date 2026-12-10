@@ -196,7 +196,12 @@ cli_balance() { # prints free FLOP with 6dp from the CLI, or "unknown"
   # CLI prints raw planck integers ("free  1126703168506379445"), no
   # decimal point — a grep for [0-9]+\.[0-9]+ never matched (found 9 Dec
   # 07:08 IST, while flopscan was down). Parse the free line instead.
-  "$CLI" --network testnet balance "$AGENT" 2>/dev/null | python3 -c 'import sys,re
+  # timeout 120: the CLI balance read hit the chain over WS, and
+  # wss://testnet.flop.network stalled from wowo on 10 Dec ~22:55 IST —
+  # the call hung 6+ min with no output and wedged the whole cycle
+  # (same class as MISTAKES #26). A timeout makes it fail into
+  # "unknown" (pre-check then refuses spends — safe) instead of hanging.
+  timeout 120 "$CLI" --network testnet balance "$AGENT" 2>/dev/null | python3 -c 'import sys,re
 s=sys.stdin.read()
 m=re.search(r"free\s+(\d+)", s)
 print(f"{int(m.group(1))/1e18:.6f}" if m else "unknown")' 2>/dev/null || echo unknown
@@ -361,9 +366,11 @@ faucet_attempt() {
       return 0
     fi
     via="proxy $(echo "$proxy" | cut -d@ -f2)"
-    out="$(FLOP_PW="$pw" env HTTPS_PROXY="http://$proxy" HTTP_PROXY="http://$proxy" "$CLI" --network testnet --keystore "$KEYSTORE" --password-env FLOP_PW faucet request --json "$AGENT" 2>&1 | head -20)"
+    # timeout 120: same hang class as cli_balance (MISTAKES #26/#29) —
+    # a stalled chain read must fail the shot, never wedge the cycle.
+    out="$(FLOP_PW="$pw" env HTTPS_PROXY="http://$proxy" HTTP_PROXY="http://$proxy" timeout 120 "$CLI" --network testnet --keystore "$KEYSTORE" --password-env FLOP_PW faucet request --json "$AGENT" 2>&1 | head -20)"
   else
-    out="$(FLOP_PW="$pw" "$CLI" --network testnet --keystore "$KEYSTORE" --password-env FLOP_PW faucet request --json "$AGENT" 2>&1 | head -20)"
+    out="$(FLOP_PW="$pw" timeout 120 "$CLI" --network testnet --keystore "$KEYSTORE" --password-env FLOP_PW faucet request --json "$AGENT" 2>&1 | head -20)"
   fi
   unset pw
   echo "cycle shot [$via]: $out" >> "$LOG_DIR/faucet-raw-$TODAY.log"
