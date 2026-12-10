@@ -39,7 +39,7 @@ FLOP_DIR="${FLOP_DIR:-$HOME/workspace/flop-testnet}"
 CLI="${CLI:-$FLOP_DIR/cli/node_modules/.bin/flop}"
 KEYSTORE="${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}"
 PASSWORD_FILE="${PASSWORD_FILE:-$FLOP_DIR/keys/.password}"
-AGENT="${AGENT:-${FLOP_ADDR:-$(python3 -c "import json; print(json.load(open('$KEYSTORE')).get('address',''))" 2>/dev/null || echo '')}}"
+AGENT="5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ"
 VIA="${VIA:-offer}"
 RPC="${RPC:-}"
 MAX_DURATION="${MAX_DURATION:-1200}"
@@ -55,6 +55,14 @@ TIMEOUT_SECS="${TIMEOUT_SECS:-600}"
 # (box had been running 2048 since an unsynced 12:11 IST edit that day).
 MAX_TOKENS="${MAX_TOKENS:-2048}"
 DRY_RUN="${DRY_RUN:-0}"
+# Chain RPC for the CLI's channel open/settle reads. The network's own
+# wss://testnet.flop.network 429s ("Too many connections") from wowo's
+# shared Altare egress IP 23.109.214.191 — verified 10 Dec 2026, and the
+# SDK retries a 429 forever, so the call hangs instead of failing.
+# PublicNode's public testnet RPC works from wowo (WS open 0.11s,
+# 27 peers). Callers (flop-loop.sh) pass RPC= explicitly; this default
+# covers manual runs. The live-pick force path passes its own RPC.
+RPC="${RPC:-wss://flop-testnet-rpc.publicnode.com}"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
