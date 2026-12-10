@@ -518,3 +518,60 @@ Lesson: a second source that agrees with the first is worth more
 than a third retry of a flapping one — and a community doc's
 "recommended size" is only as current as the formula it was written
 under, so read the numbers, not the headline.
+
+## 34. The wrapper only recorded channel ids the CLI printed — five channels stranded 4.22 FLOP with no id on record
+11 Dec 2026 (user: "also many previous we lost man go and find recovery"):
+the balance kept dropping while no vouchers came in, and the loop refused
+every spend (2.146 FLOP vs the 2.15 floor). Audit of all 276 session dirs
+(8-10 Dec) + the full flopscan tx history found 15 escrow-moving sessions.
+Five of their channels were never recorded in state/known_channels.json —
+the wrapper (run-settled-session.sh) records ids ONLY by regex-scanning the
+CLI's stdout JSON (session.json), and the CLI dies or hangs before printing
+JSON (empty session.json, wrapper exit 124/1) on exactly the sessions that
+strand escrow. The loop's reclaim only processes ids in known_channels.json,
+so those five were invisible to it; --scan could not save them either (it
+depends on flopscan's tx-list endpoint, which was returning
+{"error":"Era-T reader unavailable"} that evening). Recovered by reading the
+open tx + blockHash out of each session's flopscan-txs-after.json and the
+channel id out of the ChannelOpened / ForceOpenRequested event in that block
+(find-channel-by-tx.mjs single-tx mode), then verifying each channel on-chain
+(state, agent, escrow, openedAt + sla.maxDuration):
+- 18:36 catalog 14B 0xb4870114... (0.8) — Open, past timeout 1243605 —
+  reclaimed 20:50:56 UTC, tx 0xae68faa4..., fee 0.01403
+- 18:59 0xe87ae097... (0.96, maxDuration 1800) — Open, past timeout 1244958 —
+  reclaimed 20:52:05, tx 0xe18f3538..., fee 0.01403
+- 19:14 0x4683c7ac... (0.98) — Open, past timeout 1244829 —
+  reclaimed 20:53:22, tx 0xbd15ca3b..., fee 0.01428
+- 19:51 0x5018f0d8... (1.48) — Open, past timeout 1246051 —
+  reclaimed 20:54:46, tx 0xd9075df4..., fee 0.01434
+- 20:18 force 0xc384596f... (0.9) — Open, NOT yet past timeout (timeoutAt
+  1246852, head 1246653 at audit) — recorded in known_channels.json; the loop
+  takes it when due (~21:07 UTC).
+Total recovered this audit: 4.22 FLOP escrow (0.8+0.96+0.98+1.48) minus
+~0.057 fees; balance 2.146137 -> 5.511056 FLOP and the loop resumed spending
+the same cycle (two catalog 14B sessions confirmed 20:55-20:56 UTC). The
+audit also closed the books on the rest: 5 channels settled cooperatively
+(3.5 + 3x0.79 + 0.9 = 6.77 vouchers — that escrow is gone by design, it
+bought the vouchers); 4 reclaimed earlier by the loop; 2 more reclaimed
+outside the loop's record (00:52 channel 0x3c696dd0... via a 09:32 UTC
+timeout tx 0x7e519d71...; 19:33 channel 0xd99b703e... via a 20:13:51 UTC
+utility.batch of 25 timeouts — origin unattributed: no wowo script builds a
+batch, the loop's reclaim submits singles, the CLI has batch primitives but
+no channel-timeout sweep was found; the batch also timed out 24 other
+agents' channels and refunded our 0.98).
+Fix: run-settled-session.sh now has a fallback — when session.json holds no
+64-hex id, it takes the newest our-agent openChannel/forceOpen success tx
+from flopscan-txs-after.json and recovers the id from that tx's block events
+(find-channel-by-tx.mjs single-tx mode, read-only, timeout 90), appending it
+to known_channels.json. Verified live on the 19:51 session's files against a
+temp copy ("fallback: recovered channel 0x5018f0d8... from open-tx event").
+The first version of the fallback piped the node output into a heredoc-fed
+python — the heredoc replaced stdin, so the parser read nothing; fixed by
+writing the events to a temp file first. Lesson: a channel id must be
+recovered from the chain (or the open tx), never trusted to the CLI's stdout
+— the sessions that fail are exactly the ones whose ids you need.
+FOLLOW-UP (not fixed here): the reclaim submits timeouts back-to-back with
+the same on-chain nonce, so only the first lands per run and the rest fail
+with RpcError 1014 "Priority is too low" until later runs retry them (this
+audit took 4 runs / ~4 min for 4 channels). Fix candidate: wait for
+inclusion (or the account nonce to advance) between submissions.
