@@ -486,3 +486,35 @@ persisted, and a status poll against a bogus receipt returned 404
 `receipt_unknown` — proving the /status + Bearer endpoint is real.
 Lesson: a queue is a place you HOLD, not a door you keep knocking
 on — persist the receipt, poll it, and let one claim wait its turn.
+
+## 33. flopscan flaps took the balance/voucher read down with it — MintFleet lookup is the second source
+11 Dec 2026: flopscan's "Era-T reader unavailable" flap kept knocking
+out the balance and voucher reads (a live check that evening returned
+balance 0.0 for this funded account), and the #30 fix (keep last-good
+on failure) only stopped the bleeding — a long flap still left the
+loop flying blind on stale numbers. The user shared
+https://flop.mintfleet.app/llms.txt; its lookup endpoint
+`GET /api/lookup?address=<ss58>` returns freeFlop, agentVoucher,
+refillUnlocked and nextAction, and agreed with flopscan live
+(freeFlop 2.1461 vs flopscan 2.146137, agentVoucher 6.77). Fix:
+`agent/mintfleet-lookup.sh` (lookup + --miner modes, 10s timeout)
+is called once per cycle by `mintfleet_check()`; when the flopscan
+balance/voucher read fails (and the CLI fallback also fails), the
+loop uses the lookup values and logs the source; when both sources
+work they are cross-checked and a mismatch is a WARN with flopscan
+staying authoritative — a good flopscan read is never overwritten.
+`refillUnlocked` + `nextAction` surface in status.json and on the
+dashboard ("Faucet refill" line). `/api/miners` is read at most once
+per cycle and only logs whether a picked miner is in MintFleet's
+ready fleet — informational only, never blocks or changes a pick.
+STALE-CLAIM NOTE, do not act on it: MintFleet's llms.txt says "5.0
+FLOP mints 5.0 Agent vouchers" and recommends 5.0 FLOP escrow with a
+4.5 minimum. That is OLD-formula framing (vouchers ~= escrow); under
+the 9 Dec 2026 formula (vouchers = min(escrow, G_n x 2e-8)) a 5 FLOP
+session earns ~0.0013 vouchers. The escrow cap stays 1.5 FLOP, /pick
+is not a spend path, FLOP_INDEXER_URL stays flopmesh.com, and the
+starter lane is not used (lookup: eligible false, openNow false).
+Lesson: a second source that agrees with the first is worth more
+than a third retry of a flapping one — and a community doc's
+"recommended size" is only as current as the formula it was written
+under, so read the numbers, not the headline.
