@@ -321,3 +321,34 @@ not a one-off: ask the user directly, and keep restoring the guard
 until they say otherwise. When the dashboard 502s after a restart,
 check the exact command that started it — the typo may not be in any
 file.
+
+## 28. The live-pick 8b force path died silently — and escrow above compute value is wasted
+10 Dec 2026: the loop's force path had been picking qwen/qwen3-8b from
+live-pick for days. On 10 Dec the live-pick endpoint stopped serving
+8b at flop=1 — it now returns a help doc / "smallest escrow served for
+this model right now is 3.5 FLOP" instead of a miner, so the force path
+could never be usable and every cycle fell through to the offer path
+with no error that said so. The loop logs just said "force not usable
+now" and nobody noticed the model itself was dead. Fix (max-earn
+package, 10 Dec): live-pick model switched to qwen/qwen3-4b (live at
+0.9 escrow, miner 5FEQkKrD @ m14) and flop-catalog added as the first
+picker for 14B (mailbox offer taken live before opening).
+Same day, flop_labs changed the voucher formula (9 Dec post):
+vouchers = min(escrow, G_n processed × fixed price) — community
+measured 2e-08 FLOP per G_n, retroactive, cutoff block unpublished at
+the time. Under the old formula 1 FLOP escrow ≈ 1 voucher unit, so
+bigger escrow meant more vouchers; under the new formula escrow above
+a session's compute value buys nothing — a 2048-token 14B session is
+~65,640 G_n ≈ 0.0013 vouchers at 2e-8, vs the 0.79–0.9 our recent
+sessions earned under the old formula. Fix: escrow cap lowered
+2.5 → 1.5 FLOP, offers preferred at escrow ≥ 0.6 (the refill safe
+floor: miner receives 85% of escrow, gate is 0.425–0.5 miner-received),
+MAX_TOKENS kept at 2048, biggest model + most tokens + most sessions
+is now the lever. The 6.77 voucher units banked before the change are
+provisional — a recalculation down once the cutoff block is published
+is expected, not an error.
+Lesson: a picker that returns "not usable" every cycle is a dead
+picker, not a busy market — check the picker's live response by hand
+when a path stops firing. And when the payout formula changes, the
+escrow sizing that was optimal yesterday is waste today: re-derive
+the cap from the new formula, don't keep the old number.
