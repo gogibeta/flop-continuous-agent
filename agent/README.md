@@ -183,13 +183,22 @@ burns the fee). The timeout fee comes out of free balance first, so
 check the quote before submitting. The loop calls
 `reclaim-timeout.mjs --live` every cycle under `timeout 180`. If a
 channel id was never recorded, `find-channel-by-tx.mjs --scan`
-recovers it from the ChannelOpened event. NOTE 10 Dec:
-`wss://testnet.flop.network` stalls from the box, so reclaim is
-effectively paused until the endpoint connects again — the loop
-survives the stall (timeout 180) but no timeout tx can land while the
-WS is down. CLI balance and faucet-request reads run under
-`timeout 120` for the same reason (a hung chain read wedged the
-daemon twice on 10 Dec — see `../docs/MISTAKES.md` #26 and #29).
+recovers it from the ChannelOpened event (and from
+ForceOpenRequested for force-open sessions — a force-open emits
+that event in its own block; ChannelOpened only lands when the
+miner accepts). NOTE 10 Dec: the network's own
+`wss://testnet.flop.network` 429s ("Too many connections") from
+wowo's shared Altare egress IP, and the SDK retries a 429 forever,
+so chain reads hung instead of failing — that is what paused
+reclaim until 18:25 UTC on 10 Dec. FIXED the same day: every chain
+read now uses `FLOP_RPC_URL` (default
+`wss://flop-testnet-rpc.publicnode.com`, verified live from wowo:
+WS open 0.11s, 27 peers) — CLI `--rpc` on balance/faucet/session
+calls, `reclaim-timeout.mjs` and `find-channel-by-tx.mjs` read the
+same env var. CLI balance and faucet-request reads run under
+`timeout 120` and reclaim under `timeout 180` as backstops (a hung
+chain read wedged the daemon twice on 10 Dec — see
+`../docs/MISTAKES.md` #26, #29 and #31).
 
 ## Dashboard — how the user sees it
 
