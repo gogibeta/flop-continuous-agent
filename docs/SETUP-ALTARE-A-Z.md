@@ -393,10 +393,20 @@ This is console-only (the API token cannot do it) and it costs bolts.
 - **Timeouts on every chain call:** CLI balance and faucet-request
   reads run under `timeout 120`, reclaim under `timeout 180` — a hung
   chain read wedged the daemon twice on 10 Dec (MISTAKES.md #26, #29).
-  NOTE 10 Dec: `wss://testnet.flop.network` stalls from the box, so
-  timeout reclaim is effectively paused until the endpoint connects
-  again; the loop survives the stall but no timeout tx can land while
-  the WS is down.
+  **Chain RPC (fixed 10 Dec 18:25 UTC):** the network's own
+  `wss://testnet.flop.network` 429s ("Too many connections") from
+  wowo's shared Altare egress IP, and the SDK retries a 429 forever,
+  so chain reads hung instead of failing — that paused reclaim and
+  failed the 17:31 UTC 14B session ("RPC unreachable"). Every chain
+  read now uses `FLOP_RPC_URL` (default
+  `wss://flop-testnet-rpc.publicnode.com`, verified live from wowo:
+  WS open 0.11s, 27 peers, not syncing): the CLI gets `--rpc` on
+  balance/faucet/session calls, `reclaim-timeout.mjs` and
+  `find-channel-by-tx.mjs` read the same env var, and
+  `run-loop-wowo.sh` exports it. Override it in the environment if
+  PublicNode ever 429s too. The 17:49 UTC stranded channel was
+  recovered with `--scan` and reclaimed the same evening (+0.886 FLOP
+  net of fee).
 - **Reclaim:** every cycle the loop runs `reclaim-timeout.mjs --live`.
   It submits `computeChannel.timeout()` only for OUR channels that are
   still Open past `openedAt + sla.maxDuration`, with the quoted fee
