@@ -291,3 +291,33 @@ Lesson: every external call inside a cycle (node, CLI, curl) needs a
 `timeout` — one hung child wedges the daemon silently. And before
 killing "duplicate" loop processes, check PPIDs: subshells of the same
 daemon are not duplicates.
+
+## 27. Second unsynced cap raise in one day — and exit 124 can still settle
+10 Dec 2026, ~21:00 IST: the box was edited again (author not
+established, second time today after 12:11 IST) — MAX_SPENDS_PER_DAY
+2 → 12, the balance+reserve pre-check REMOVED from the offer path, and
+offer-pick rewritten multi-try (max 4) with a broken skip check
+(`bal_now` unset → "skip offer ... > balance=0" lines, then it executed
+anyway next cycle). The cap-12 loop started a live-pick force session
+at 21:09 IST (miner 5FhWcieM, qwen3-8b, escrow 0.9); the wrapper hit
+exit 124 (600s timeout) and the miner was cooled 45 min — but the
+session SETTLED on-chain anyway: vouchers 5.87 → 6.77 (+0.9, 5 mints),
+balance 7.437831 → 6.528831, txCount 41 → 42. The loop's
+spend_count_today stayed 2 (exit != 0), so it counts 2 sessions though
+3 succeeded — the guard still refuses more spends, which is the safe
+side of the error. Same restart also recreated flop-dash with the old
+2711 typo command (process died → public dashboard 502); no 2711 typo
+exists in any script file on the box, so the typo lives in whatever
+restart command was typed, not in the code.
+Fix: master flop-loop.sh (cap 2, pre-check intact) restored, loop
+restarted, REFUSED verified; dashboards recreated on 8080/27117 (401);
+the box's new async faucet method (claim-async-faucet.mjs: sign + POST
+async:true, poll receipt up to 45×3s) was judged sound and adopted into
+master + faucet-loop.sh. Box copy kept as flop-loop.sh.bak-20261210-21cap.
+Lesson: exit 124 does NOT mean no voucher — judge every session by the
+voucher-unit delta on flopscan, never by the wrapper exit code. And a
+cap raise that happens twice with no established author is a pattern,
+not a one-off: ask the user directly, and keep restoring the guard
+until they say otherwise. When the dashboard 502s after a restart,
+check the exact command that started it — the typo may not be in any
+file.
