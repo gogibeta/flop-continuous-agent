@@ -401,3 +401,56 @@ Lesson: a failed read is "unknown", never "none" and never empty —
 never let a read failure overwrite a good recorded value, and never
 let a display trust a single fallible field when a last-good copy
 exists in the same state.
+
+## 31. The chain RPC 429s the shared egress IP — and the SDK retries a 429 forever, so it hangs
+10 Dec 2026: from 16:04Z every chain read over `wss://testnet.flop.network`
+stalled from wowo — CLI balance hung 6+ min and wedged the loop (#29),
+`--scan` hung 21+ min, reclaim log froze, the 17:31 14B session failed
+"RPC unreachable", and two more sessions died the same way. It looked
+like the endpoint was down. It was not: the endpoint is behind
+Cloudflare and returns **HTTP 429 "Too many connections"** from wowo's
+shared Altare egress IP 23.109.214.191 — verified with a raw `ws`
+handshake test (429 in 0.55s, three times; the HTTPS JSON-RPC POST
+429s too, while a plain GET to / returns 404 fast). The shared IP's
+connection budget is spent by other Altare users as well as us. The
+hang is the SDK's fault, not the network's: @polkadot/api's WsProvider
+treats a 429 unexpected-response as a retryable disconnect and
+reconnects forever, so `ApiPromise.create` never resolves and never
+rejects. A raw `ws` client fails fast in half a second — the hang was
+invisible to anything that only watched the SDK.
+Fix (10 Dec 18:25 UTC): every chain read now uses `FLOP_RPC_URL`
+(default `wss://flop-testnet-rpc.publicnode.com`, verified live from
+wowo — WS open 0.11s, 27 peers, not syncing; HTTPS 200 in 0.09s):
+the CLI gets `--rpc` on balance/faucet/session calls, the wrapper
+defaults `RPC` to it, `reclaim-timeout.mjs` and
+`find-channel-by-tx.mjs` read the same env var, `run-loop-wowo.sh`
+exports it. Verified the same evening: CLI balance returned
+4.710802 in ~7s, reclaim dry-run connected and read head 1242060,
+the reclaim log updated for the first time since 16:04Z, and
+`--scan` recovered 4 missing channel ids. The 17:49 stranded
+channel (0x9a7cc2…) was reclaimed the same evening (+0.886 FLOP
+net of fee; balance 4.710802 → 5.596558, verified on flopscan), and
+a second stranded channel (0x07791c32…) was reclaimed by the loop
+shortly after (+0.866; balance → 6.462480). The 18:03 channel
+(0x24f06a20…) is still Open and not past its timeout block
+1242581 — the loop's reclaim will take it when due.
+Two related lessons. (a) A force-open emits **ForceOpenRequested**,
+not ChannelOpened, in its own block — ChannelOpened only lands when
+the miner accepts, possibly a later block. The single-tx recovery
+tool printed 161 events from the block and found exactly one match
+for our agent, the ForceOpenRequested carrying the channel id
+(first field). `--scan` only matched `openChannel` txs, so it
+missed every force-open; it now matches `forceOpen` too and reads
+the id from ForceOpenRequested (still confirmed on-chain before
+recording). (b) The two sessions run after the RPC fix both failed
+with "no live signed offer matches the miner, model, escrow and
+duration" — no channel submitted, nothing spent. That is a
+stale-offer race (the catalog/mailbox offer changed between pick
+and session run), not the RPC; the loop retries with a fresh pick
+every cycle. It is the next thing to watch, not something to
+guess-fix here.
+Lesson: when a chain read hangs, test the endpoint with a raw
+socket first — an HTTP status (429 here) is the diagnosis, and the
+SDK's retry loop is what turns a fast rejection into an endless
+hang. Never assume the endpoint is down; check what it actually
+answers, from the box, with the smallest possible client.
