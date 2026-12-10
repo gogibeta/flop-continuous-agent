@@ -14,7 +14,7 @@
 #
 #   CONFIRM_SPEND=yes \
 #   MINER=<ss58> MODEL=<slug> ENDPOINT=<https-origin> \
-#   MAX_FLOP=<escrow> PROMPT='<real job>' [MAX_TOKENS=96] \
+#   MAX_FLOP=<escrow> PROMPT='<real job>' [MAX_TOKENS=2048] \
 #   ~/workspace/flop-testnet/run-settled-session.sh
 #
 # Dry run (prints the exact command, reads no password, spends nothing):
@@ -50,6 +50,9 @@ if [ -z "${FEE_ESTIMATE+x}" ]; then
   if [ "$VIA" = "force" ]; then FEE_ESTIMATE="0.10"; else FEE_ESTIMATE="0.77"; fi
 fi
 TIMEOUT_SECS="${TIMEOUT_SECS:-600}"
+# Default 2048 (was 96): the loop's long prompt-pool jobs need the full
+# window; 96 truncated replies to "length". Synced from the box 10 Dec 2026
+# (box had been running 2048 since an unsynced 12:11 IST edit that day).
 MAX_TOKENS="${MAX_TOKENS:-2048}"
 DRY_RUN="${DRY_RUN:-0}"
 
