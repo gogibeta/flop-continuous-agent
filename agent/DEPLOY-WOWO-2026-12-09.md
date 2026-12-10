@@ -146,3 +146,29 @@ by replacing placeholders with their own keys, and update all guides.
   "keeping last good total 6.77" in the log). Sessions after the fix
   fail on stale signed offers ("no live signed offer matches..."),
   no channel, nothing spent — a stale-offer race, not the RPC.
+
+## Persistent async claim (P1–P4), 10 Dec 19:45–19:48 UTC
+- Old pattern signed a FRESH claim with a fresh nonce every ~30s and
+  polled 135s, then shot again — likely holding multiple queue
+  positions. The old script also never read the `receipt` field from
+  a 202 body, so an admitted claim would never have been polled.
+- New: one claim pending at a time. `state/faucet_claim.json` holds
+  nonce + receipt + status + nextAt (mode 600). The loop polls the
+  receipt (GET .../status, Bearer) across cycles, reuses the nonce on
+  a queue-busy refusal, mints fresh only on a definitive refusal, and
+  waits until nextEligibleAt/nextFreeAt when a refusal carries one.
+  Poll shape verified live: a status read with a bogus receipt
+  returned 404 `receipt_unknown` (the endpoint + Bearer auth is
+  real). Live submit test: 503 faucet_busy, reusable=true, same
+  nonce accepted twice. Deployed 19:45 UTC, flop-faucet restarted
+  (flop-loop untouched — a session was running); log shows the same
+  nonce across 7+ consecutive shots, proxies still rotating.
+- The async lane has still never landed a grant (9 Dec grant was the
+  CLI path). Next window ~22:54 UTC 10 Dec is its first real test.
+  A 202 admission (receipt shape) is still unverified live — the
+  atoms shape (receipt + /status + Bearer) is implemented from the
+  SDK 0.17 pattern.
+- Balance at deploy: loop's own read 3.567357 FLOP, vouchers 6.77
+  (flopscan API flapping Era-T at verification time; loop reads
+  agree). No guard changes, no polling-rate change, proxies
+  claim-only as before.
