@@ -26,21 +26,34 @@ const { ApiPromise, WsProvider } = await import(modPath + '/@polkadot/api/index.
 // loop's reclaim call for 73 min on 10 Dec 2026) — fail fast after 60s
 // instead of hanging with no output. The loop wraps its reclaim call in
 // `timeout 180` for the same reason; this tool has no caller timeout.
+// Chain RPC: the network's own wss://testnet.flop.network 429s
+// ("Too many connections") from wowo's shared Altare egress IP
+// 23.109.214.191 — verified 10 Dec 2026, and the SDK retries a 429
+// forever, so the call hangs instead of failing. PublicNode's public
+// testnet RPC works from wowo (WS open 0.11s, 27 peers).
+// Override with FLOP_RPC_URL.
+const RPC_URL = process.env.FLOP_RPC_URL || 'wss://flop-testnet-rpc.publicnode.com';
 let api;
 try {
   api = await Promise.race([
-    ApiPromise.create({ provider: new WsProvider('wss://testnet.flop.network') }),
+    ApiPromise.create({ provider: new WsProvider(RPC_URL) }),
     new Promise((_, reject) => setTimeout(() => reject(new Error('WS connect timeout after 60s')), 60000)),
   ]);
 } catch (e) {
-  console.error('ERROR: cannot connect to wss://testnet.flop.network:', e.message, '— retry later, the RPC/WS endpoint is stalling.');
+  console.error('ERROR: cannot connect to ' + RPC_URL + ':', e.message, '— retry later, the RPC/WS endpoint is stalling.');
   process.exit(1);
 }
 
 function channelIdFromEvents(events, addr) {
   // ChannelOpened data: [channelId, agent, miner, escrow, modelHash]
+  // ForceOpenRequested data: [channelId, agent, miner, escrow, block]
+  // — a force-open emits ForceOpenRequested in its own block and the
+  // ChannelOpened event only lands when the miner accepts (possibly a
+  // later block), so the requested id is the one to recover; --scan
+  // confirms it exists on-chain before recording it.
   for (const { event } of events) {
-    if (event.section !== 'computeChannel' || event.method !== 'ChannelOpened') continue;
+    if (event.section !== 'computeChannel') continue;
+    if (event.method !== 'ChannelOpened' && event.method !== 'ForceOpenRequested') continue;
     const data = (event.toJSON().data || []);
     if (data[1] === addr) return { id: data[0], miner: data[2] };
   }
@@ -56,7 +69,7 @@ if (process.argv[2] === '--scan') {
   const res = await fetch(`https://testnet.flopscan.io/api/accounts/${ADDR}/transactions`, { signal: AbortSignal.timeout(30000) });
   const txs = await res.json();
   const opens = (Array.isArray(txs) ? txs : []).filter(
-    (t) => t.section === 'computeChannel' && String(t.method || '').startsWith('openChannel') && t.sender === ADDR,
+    (t) => t.section === 'computeChannel' && (String(t.method || '').startsWith('openChannel') || String(t.method || '') === 'forceOpen') && t.sender === ADDR,
   ).slice(0, maxTxs);
   console.log(`scan: ${opens.length} recent openChannel txs for ${ADDR.slice(0, 12)}..., ${have.size} ids already known`);
   let added = 0, skipped = 0;
