@@ -7,9 +7,9 @@
 #      SS58 5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ,
 #      DID did:key:z6MkruSoTXAiQkzv3CcYWWLzy22RfNs6s5VViDPxtX3SbKV5,
 #      spending wallet created on-chain 26 Nov 2026 (caps 50/day, 5/tx).
-#   2. Balance check (flopscan API, CLI fallback). Unknown is logged as
-#      unknown, never as zero.
-#   3. Voucher check (flopscan /vouchers).
+#   2. Balance check (flopscan API, CLI fallback, MintFleet lookup
+#      fallback). Unknown is logged as unknown, never as zero.
+#   3. Voucher check (flopscan /vouchers, MintFleet lookup fallback).
 #   4. Faucet attempt, on a retry schedule through the day (see below).
 #   5. Offer scan: flopmesh offers + community live-pick + mailbox offers.
 #   6. Spend PLANNING only, unless CONFIRM_SPEND=yes AND an explicit
@@ -82,6 +82,7 @@ SPENDING_WALLET_TX="${SPENDING_WALLET_TX:-0xa4b422094620900430f5b21a0f3ac005c898
 CLI="${CLI:-$FLOP_DIR/cli/node_modules/.bin/flop}"
 CLAIM_SCRIPT="${CLAIM_SCRIPT:-$FLOP_DIR/claim-agent-faucet.mjs}"
 SETTLED_WRAPPER="${SETTLED_WRAPPER:-$FLOP_DIR/run-settled-session.sh}"
+MINTFLEET_HELPER="${MINTFLEET_HELPER:-$BASE_DIR/mintfleet-lookup.sh}"
 # Cycle interval in SECONDS. 30s is the repo-safe minimum (mattdreams/qlue:
 # >=30s + jitter between faucet tries; the vibeman browser tool polls
 # every 8-14s, but that rate is more aggressive than every repo and risks
@@ -222,7 +223,7 @@ m=re.search(r"free\s+(\d+)", s)
 print(f"{int(m.group(1))/1e18:.6f}" if m else "unknown")' 2>/dev/null || echo unknown
 }
 balance_check() {
-  local raw bal="unknown" cli_bal=""
+  local raw bal="unknown" cli_bal="" bal_source="flopscan"
   raw="$(fetch_json "https://testnet.flopscan.io/api/accounts/$AGENT")"
   if [ -n "$raw" ]; then
     bal="$(echo "$raw" | python3 -c 'import json,sys
@@ -234,6 +235,7 @@ except Exception: print("unknown")' 2>/dev/null)"
   if [ "$bal" = "unknown" ] && [ -x "$CLI" ]; then
     bal="$(cli_balance)"
     [ -n "$bal" ] || bal="unknown"
+    [ "$bal" != "unknown" ] && bal_source="cli"
   elif [ "$bal" = "0.000000" ] && [ -x "$CLI" ]; then
     # flopscan's Era-T reader flaps: it returned a zero balance for this
     # funded account on 9 Dec 07:10 IST while the CLI still read
@@ -241,11 +243,27 @@ except Exception: print("unknown")' 2>/dev/null)"
     # otherwise the read is unknown — never a shown-as-zero balance.
     cli_bal="$(cli_balance)"
     if [ "$cli_bal" = "0.000000" ]; then bal="0.000000"
-    elif [ -n "$cli_bal" ] && [ "$cli_bal" != "unknown" ]; then bal="$cli_bal"
+    elif [ -n "$cli_bal" ] && [ "$cli_bal" != "unknown" ]; then bal="$cli_bal"; bal_source="cli"
     else bal="unknown"; fi
   fi
+  # MintFleet cross-check + fallback (I1, 11 Dec 2026): when flopscan
+  # worked and MintFleet agrees, nothing extra is logged; a mismatch
+  # is a WARN and flopscan stays authoritative — a good flopscan read
+  # is never overwritten by the lookup. When flopscan AND the CLI both
+  # failed, the lookup supplies the balance instead of "unknown".
+  local mf_bal
+  mf_bal="$(state_get mintfleet_balance)"
+  if [ "$bal" != "unknown" ] && echo "$mf_bal" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+    if [ "$(python3 -c 'import sys; print(1 if abs(float(sys.argv[1])-float(sys.argv[2])) > 0.001 else 0)' "$bal" "$mf_bal" 2>/dev/null || echo 0)" = "1" ]; then
+      log WARN "balance: flopscan ($bal) vs mintfleet ($mf_bal) mismatch — trusting flopscan"
+    fi
+  elif [ "$bal" = "unknown" ] && echo "$mf_bal" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+    bal="$mf_bal"; bal_source="mintfleet"
+    log INFO "balance: flopscan + CLI failed — using mintfleet fallback $bal FLOP"
+  fi
   state_put balance "$bal"
-  log INFO "balance: free=$bal FLOP (source: flopscan, CLI fallback; unknown means unread, not zero)"
+  state_put balance_source "$bal_source"
+  log INFO "balance: free=$bal FLOP (source: $bal_source; unknown means unread, not zero)"
   echo "$bal"
 }
 voucher_check() {
@@ -296,14 +314,76 @@ except Exception: pass' "$STATE_DIR/voucher_detail.json" 2>/dev/null || true
   # string and made the dashboard header read "units / NONE YET" while
   # the stream table below still said 6.77 (10 Dec 2026). Keep last
   # good instead; a failed read is unknown, never zero/none.
+  # MintFleet fallback (I1, 11 Dec 2026): if the flopscan parse failed,
+  # the lookup supplies the total instead of keeping last-good
+  # silently. The #30 rule stands — the recorded total is overwritten
+  # only on a numeric parse, from either source. flopscan stays
+  # authoritative: when both worked, a mismatch is a WARN, never a
+  # silent overwrite.
   units="$(echo "$v" | awk '{print $3}')"
-  if echo "$units" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+  local mf_v
+  mf_v="$(state_get mintfleet_vouchers)"
+  if ! echo "$units" | grep -qE '^[0-9]+(\.[0-9]+)?$' && echo "$mf_v" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+    state_put voucher_units "$mf_v"
+    state_put voucher_source "mintfleet"
+    log INFO "vouchers: flopscan read failed — using mintfleet fallback $mf_v units"
+  elif echo "$units" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
     state_put vouchers "$v"
     state_put voucher_units "$units"
+    state_put voucher_source "flopscan"
+    if echo "$mf_v" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+      if [ "$(python3 -c 'import sys; print(1 if abs(float(sys.argv[1])-float(sys.argv[2])) > 0.01 else 0)' "$units" "$mf_v" 2>/dev/null || echo 0)" = "1" ]; then
+        log WARN "vouchers: flopscan ($units) vs mintfleet ($mf_v) mismatch — trusting flopscan"
+      fi
+    fi
   else
     log INFO "vouchers: read failed (v=$v) — keeping last good total $(state_get voucher_units)"
+    state_put voucher_source "unknown"
   fi
   log INFO "vouchers: flopscan streams/recent counts + units=$v (empty = none recorded on agent address; a session is judged by the unit delta, never by CLI stdout)"
+}
+
+# --- MintFleet second source (I1/I2, 11 Dec 2026) ---
+# flopscan flaps ("Era-T reader unavailable") and a failed voucher read
+# once wiped the recorded total (#30). MintFleet's lookup
+# (flop.mintfleet.app/api/lookup) agrees with flopscan when both work
+# (verified live 11 Dec 02:20 IST: freeFlop 2.1461, agentVoucher 6.77).
+# One fetch per cycle, 10s timeout, never stalls the loop; a failure
+# keeps the last-good cache. flopscan stays authoritative: the lookup
+# only supplies numbers when flopscan (and the CLI) fail, and a
+# mismatch between the two is logged, never silently resolved.
+mintfleet_check() {
+  [ -x "$MINTFLEET_HELPER" ] || return 0
+  local out
+  out="$("$MINTFLEET_HELPER" 2>/dev/null || echo unknown)"
+  if [ "$out" = "unknown" ] || [ -z "$out" ]; then
+    log WARN "mintfleet: lookup fetch failed — keeping last-good cache"
+    return 0
+  fi
+  local mf_bal mf_v mf_refill mf_action
+  mf_bal="$(echo "$out" | awk '{print $1}')"
+  mf_v="$(echo "$out" | awk '{print $2}')"
+  mf_refill="$(echo "$out" | awk '{print $3}')"
+  mf_action="$(echo "$out" | awk '{print $4}')"
+  echo "$mf_bal" | grep -qE '^[0-9]+(\.[0-9]+)?$' && state_put mintfleet_balance "$mf_bal"
+  echo "$mf_v" | grep -qE '^[0-9]+(\.[0-9]+)?$' && state_put mintfleet_vouchers "$mf_v"
+  [ -n "$mf_refill" ] && state_put mintfleet_refill_unlocked "$mf_refill"
+  [ -n "$mf_action" ] && state_put mintfleet_next_action "$mf_action"
+  state_put mintfleet_updated "$(now_epoch)"
+  log INFO "mintfleet: lookup free=$mf_bal vouchers=$mf_v refill_unlocked=$mf_refill next_action=$mf_action"
+}
+
+mintfleet_miner_note() { # $1=miner SS58 — informational only, never blocks a pick
+  [ -x "$MINTFLEET_HELPER" ] || return 0
+  [ -n "${1:-}" ] || return 0
+  local note
+  note="$("$MINTFLEET_HELPER" --miner "$1" "$STATE_DIR/mintfleet-miners.json" 2>/dev/null || echo unknown)"
+  case "$note" in
+    ready*) log INFO "mintfleet: miner $1 in ready fleet ($note) — informational only, pick unchanged" ;;
+    not-ready*) log INFO "mintfleet: miner $1 in fleet but not ready ($note) — informational only, pick unchanged" ;;
+    not-in-fleet) log INFO "mintfleet: miner $1 not in MintFleet ready fleet (different fleet) — informational only" ;;
+    *) : ;; # unknown: fetch failed — skip silently, never stall the loop
+  esac
 }
 
 # --- 4. faucet — CONTINUOUS scanning, not windows ---
@@ -723,6 +803,7 @@ PY
         log WARN "spend: catalog 14B miner $cat_account not ready on /session/info-proof — cooling off 45 min, trying live-pick"
         cool_miner "$cat_account" 45
       else
+        mintfleet_miner_note "$cat_account"
         log INFO "spend: CONFIRMED, catalog 14B session $cat_escrow FLOP (miner $cat_account, origin $cat_origin, info-proof ready) — executing via run-settled-session.sh"
         local cat_prompt_idx=$(( spent_today % ${#PROMPT_POOL[@]} ))
         CONFIRM_SPEND=yes VIA=offer RPC="$FLOP_RPC_URL" MAX_DURATION=1200 MAX_TOKENS=2048 MINER="$cat_account" MODEL="qwen/qwen3-14b" ENDPOINT="$cat_origin" MAX_FLOP="$cat_escrow" \
@@ -779,6 +860,7 @@ PY
       log WARN "spend: live-pick miner $pick_miner not ready on /session/info-proof — cooling off 45 min, trying offer path"
       cool_miner "$pick_miner" 45
     else
+    mintfleet_miner_note "$pick_miner"
     log INFO "spend: CONFIRMED, live-pick force session $pick_escrow FLOP (miner $pick_miner, $pick_model, info-proof ready) — executing via run-settled-session.sh"
     # PROMPT_TEXT may be unset (pool is the default source); the wrapper
     # fails on an empty PROMPT, so fall back to the first pool prompt here.
@@ -860,6 +942,7 @@ PY
     state_put last_spend_decision "refused: offer miner not ready"
     return 0
   fi
+  mintfleet_miner_note "$MINER"
   # maxDuration 1200 (was 600): Linh #3209 proved DA close steps take
   # ~60-120s each and a close needs several (flush, transcript, seal,
   # publish, settle); 600-block windows starve the miner's close and end
@@ -967,6 +1050,10 @@ status = {
   "vouchers_streams_recent": read("../state/vouchers", "unknown"),
   "voucher_units": read("../state/voucher_units", "unknown"),
   "voucher_detail": readj("../state/voucher_detail.json", {}),
+  "mintfleet_refill_unlocked": read("../state/mintfleet_refill_unlocked", "unknown"),
+  "mintfleet_next_action": read("../state/mintfleet_next_action", "unknown"),
+  "balance_source": read("../state/balance_source", "unknown"),
+  "voucher_source": read("../state/voucher_source", "unknown"),
   "last_session": last_session(),
   "last_faucet_result": read("../state/last_faucet_result", "never attempted"),
   "next_faucet_window_utc": "$next_faucet",
@@ -986,6 +1073,7 @@ PY
     echo
     echo "- Balance: $(state_get balance) FLOP (unknown = unread, not zero)"
     echo "- Vouchers earned: $(state_get voucher_units) units (streams/recent: $(state_get vouchers))"
+    echo "- Faucet refill (MintFleet): unlocked=$(state_get mintfleet_refill_unlocked), next action=$(state_get mintfleet_next_action)"
     echo "- Last session: $(python3 -c 'import json,os,glob; ds=sorted(glob.glob(os.path.expanduser("'"$FLOP_DIR"'")+"/sessions/*/session.json")); print(json.load(open(ds[-1])).get("settle_tx","none") if ds else "none yet")' 2>/dev/null || echo none yet)"
     echo "- Last faucet: $(state_get last_faucet_result)"
     echo "- Next faucet window: $next_faucet"
@@ -1009,6 +1097,7 @@ cycle() {
   DAILY_FILE="$LOG_DIR/status-$TODAY.md"
   log INFO "cycle start (mode=$MODE dry_run=$DRY_RUN interval=${LOOP_INTERVAL_SECS}s, continuous faucet shot every cycle)"
   verify_identities || log WARN "cycle: identity verification had warnings — continuing read-only steps"
+  mintfleet_check
   balance_check >/dev/null
   voucher_check
   if faucet_due; then faucet_attempt; else log INFO "faucet: not due (grant cooldown / 403-spend-block / backoff)"; fi
