@@ -22,7 +22,20 @@ const ADDR = process.argv[3] || '5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3P
 const BASE = '/opt/flop-agent';
 const modPath = BASE + '/claim-deps/node_modules';
 const { ApiPromise, WsProvider } = await import(modPath + '/@polkadot/api/index.js');
-const api = await ApiPromise.create({ provider: new WsProvider('wss://testnet.flop.network') });
+// WS connect can stall indefinitely (same class of stall that wedged the
+// loop's reclaim call for 73 min on 10 Dec 2026) — fail fast after 60s
+// instead of hanging with no output. The loop wraps its reclaim call in
+// `timeout 180` for the same reason; this tool has no caller timeout.
+let api;
+try {
+  api = await Promise.race([
+    ApiPromise.create({ provider: new WsProvider('wss://testnet.flop.network') }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('WS connect timeout after 60s')), 60000)),
+  ]);
+} catch (e) {
+  console.error('ERROR: cannot connect to wss://testnet.flop.network:', e.message, '— retry later, the RPC/WS endpoint is stalling.');
+  process.exit(1);
+}
 
 function channelIdFromEvents(events, addr) {
   // ChannelOpened data: [channelId, agent, miner, escrow, modelHash]
