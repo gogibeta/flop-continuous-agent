@@ -36,6 +36,27 @@ check that fixes the loop and redeploys it.
 - About 1–2 hours the first time, most of it waiting on the faucet and
   the dashboard port to apply.
 
+## Your values — replace every placeholder (the only thing you change)
+
+Clone this repo, then replace each placeholder below with your own
+value. Nothing else in the repo needs editing to run it. The spending
+wallet is NOT a placeholder: the CLI creates it on-chain the first
+time the loop verifies your agent (caps 50 FLOP/day, 5 FLOP/tx).
+
+| Placeholder | What it is | Where it goes |
+|---|---|---|
+| `PLACE_YOUR_KEYSTORE_JSON_HERE` | Your own encrypted FLOP agent keystore JSON (imported, never created by the loop) | `/opt/flop-agent/keys/agent-01.json` (chmod 600, dir 700) |
+| `PLACE_YOUR_KEYSTORE_PASSWORD_HERE` | The password for that keystore | `/opt/flop-agent/keys/.password` (chmod 600) |
+| `PLACE_YOUR_DASHBOARD_PASSWORD_HERE` | The dashboard password you choose (username is `flop`); only its salted SHA-256 hash is stored, never the password itself | `/opt/flop-agent/.dashboard_pw_hash` (chmod 600) |
+| `PLACE_YOUR_PROXY_LIST_HERE` | Optional: your own proxy list, for faucet claims only while your direct IP is locked | `/opt/flop-agent/proxies.txt` (mode 600, never in the repo) |
+| `PLACE_YOUR_GITHUB_PAT_HERE` | Only if you fork this repo and push your own copy: a classic GitHub personal access token with `repo` scope | Your GitHub account settings, never in the repo |
+| `PLACE_YOUR_ALTARE_SERVER_ID_HERE` | Your own Altare server id (from your console server page) | Wherever the guide says "your server id" |
+| `PLACE_YOUR_ALTARE_SSH_ALLOCATION_HERE` | Your own Altare SSH allocation, `host:port` (from your console server page) | Wherever the guide says "your SSH allocation" |
+| `PLACE_YOUR_TAILNET_IP_HERE` | Your own server's Tailscale IP | Wherever the guide says "your tailnet IP" |
+
+Never paste any of these values into chat, a log, or this repo. Secrets
+live only in the files named above.
+
 ---
 
 ## 0. The pieces
@@ -237,9 +258,12 @@ exists; `node --check /opt/flop-agent/reclaim-timeout.mjs` prints nothing
 Then read the wrapper env (this is `agent/run-loop-wowo.sh` — it is the
 whole config): `FLOP_DIR`, `KEYSTORE`, `PASSWORD_FILE`, `CLI`,
 `CLAIM_SCRIPT`, `SETTLED_WRAPPER`, `LOOP_INTERVAL_SECS=30`,
-`CONFIRM_SPEND=yes`, `SPEND_MAX_ESCROW_FLOP=2.5`, `FEE_MAX_FLOP=1.0`,
+`CONFIRM_SPEND=yes`, `SPEND_MAX_ESCROW_FLOP=1.5`,
+`MAX_SPENDS_PER_DAY=12`, `FEE_MAX_FLOP=1.0`,
 `MIN_FREE_RESERVE_FLOP=1.2`. The loop does **not** read `config.env` —
-env must come from this wrapper.
+env must come from this wrapper. On the box the wrapper runs as
+`run-loop.sh` (a copy of `run-loop-wowo.sh`); start it with
+`--daemon` — without it the loop runs ONE cycle and exits.
 
 ## 7. Start the loop + dashboard (tmux — no systemd on Altare)
 
@@ -252,17 +276,21 @@ Run on the box, from `/opt/flop-agent`:
 **Expected:** one cycle completes, logs `cycle done`, no spend, no claim.
 
 ```bash
-# 2) go live in tmux. THE --daemon FLAG IS REQUIRED. run-loop-wowo.sh does
-# NOT pass it: `bash run-loop.sh` alone runs ONE cycle (MODE defaults to
+# 2) go live in tmux. THE --daemon FLAG IS REQUIRED. The wrapper runs
+# as run-loop.sh on the box (a copy of agent/run-loop-wowo.sh — copy it
+# first): `bash run-loop.sh` alone runs ONE cycle (MODE defaults to
 # "once") and exits, and the tmux session closes. This exact mistake
 # killed the loop on 9 Dec 11:21 IST (see MISTAKES.md #20).
-tmux new-session -d -s flop-loop "cd /opt/flop-agent && ./run-loop-wowo.sh --daemon >> logs/loop-$(date -u +%F).log 2>&1"
+cp run-loop-wowo.sh run-loop.sh
+tmux new-session -d -s flop-loop "cd /opt/flop-agent && bash run-loop.sh --daemon >> logs/loop-$(date -u +%F).log 2>&1"
 tmux new-session -d -s flop-faucet "cd /opt/flop-agent && ./faucet-loop.sh >> logs/faucet-loop-$(date -u +%F).log 2>&1"
 tmux new-session -d -s flop-dash  "cd /opt/flop-agent && python3 serve-dashboard-auth.py 8080 127.0.0.1 dashboard"
-# (the public dashboard on port 27117 comes in step 8; start the local one first)
+tmux new-session -d -s flop-dash-pub "cd /opt/flop-agent && python3 serve-dashboard-auth.py 27117 0.0.0.0 dashboard"
+# (the public dashboard on port 27117 needs the step-8 allocation first;
+# if it is not bought yet, start the local one and add the pub session later)
 
 tmux ls
-# Expected: flop-loop, flop-faucet, flop-dash, tailscaled — all there
+# Expected: flop-loop, flop-faucet, flop-dash, flop-dash-pub, tailscaled — all there
 sleep 60; grep -c "cycle start" logs/loop-$(date -u +%F).log
 # Expected: >= 2 (the daemon loops every ~30 s; one cycle is not proof it loops)
 ps aux | grep flop-loop.sh | grep -v grep
@@ -330,15 +358,45 @@ This is console-only (the API token cannot do it) and it costs bolts.
 - Every cycle: identity → balance → vouchers → faucet shot → offers →
   spend decision → reclaim → status.
 - Faucet shots mostly return 503 `faucet_busy` (queue full) — that is
-  normal. A 403 `agent_spend_missing` means the ≥ 0.5 FLOP settled-spend
-  gate; it only backs off 5 minutes. A grant returns `"ok": true` +
-  `"status": 200` and starts a 24-hour cooldown.
+  normal. A 403 `agent_spend_missing` means the refill gate: **0.425
+  FLOP miner-received** settled spend since the last grant (the miner
+  receives 85% of escrow, so escrow ≥ 0.6 FLOP is the safe floor); it
+  only backs off 5 minutes. A grant returns `"ok": true` +
+  `"status": 200` and starts a 24-hour cooldown. Claims use the async
+  lane (sign + POST `async:true`, poll receipt); proxy rotation is
+  claim-only while the direct IP is locked.
 - The dashboard shows balance, **vouchers earned in units** (with an
-  EARNED badge once > 0), a stream table, a "Last session" card (miner,
-  model, escrow, balance before → after, settle tx, channel, reply), the
-  faucet state, the cheapest offers, and the loop log tail.
-- A voucher session only runs when every guard passes (see README). The
-  first one earned 3.5 units on a 3.5 FLOP escrow — 1 unit per 1 FLOP.
+  EARNED badge once > 0, UNKNOWN if a read fails — a failed read is
+  "unknown", never "none"), a stream table, a voucher-economics line
+  (last session escrow → latest mint → total), a "Last session" card
+  (miner, model, escrow, balance before → after, settle tx, channel,
+  reply), the faucet state, the cheapest offers, and the loop log tail.
+- A voucher session only runs when every guard passes (see README):
+  max 12 sessions/day, escrow 0.6–1.5 FLOP, fee ≤ 1.0, balance covers
+  escrow + fee + 1.2 reserve. The first one earned 3.5 units on a 3.5
+  FLOP escrow — that was under the OLD formula (1 unit per 1 FLOP).
+  **The formula changed 9 Dec 2026:** vouchers = min(escrow, compute
+  G_n × fixed price), retroactive, cutoff block unpublished;
+  community-measured price 2e-08 FLOP/G_n (unproven). At that price a
+  2048-token 14B session earns ~0.0013 vouchers. Our 6.77 total (5
+  mints) is provisional until the recalculation lands. The levers now
+  are biggest model (14B via the flop-catalog picker) + most tokens
+  (2048) + most sessions (12/day); escrow above compute value buys
+  nothing.
+- **Max-earn (10 Dec 2026):** catalog 14B pick first, then live-pick
+  4b force, then flopmesh offers; skip a live-pick miner with
+  `in_progress` ≥ 12; settle-failure cooling 120 min (probe failures
+  45 min); reclaim `--scan` mode. First live 14B attempt (10 Dec
+  17:31 UTC) failed before opening a channel — the chain websocket
+  was unreachable, no FLOP spent, nothing stranded. The 14B path is
+  deployed but has not settled live yet.
+- **Timeouts on every chain call:** CLI balance and faucet-request
+  reads run under `timeout 120`, reclaim under `timeout 180` — a hung
+  chain read wedged the daemon twice on 10 Dec (MISTAKES.md #26, #29).
+  NOTE 10 Dec: `wss://testnet.flop.network` stalls from the box, so
+  timeout reclaim is effectively paused until the endpoint connects
+  again; the loop survives the stall but no timeout tx can land while
+  the WS is down.
 - **Reclaim:** every cycle the loop runs `reclaim-timeout.mjs --live`.
   It submits `computeChannel.timeout()` only for OUR channels that are
   still Open past `openedAt + sla.maxDuration`, with the quoted fee
@@ -396,8 +454,10 @@ After any fix, in this order:
    file, and the git blob SHA on GitHub matches. If any hash differs,
    the repo is not exact — fix it before doing anything else.
 8. Never commit keystores, password files, the dashboard hash, tokens,
-   `state/`, `logs/`, `sessions/`, generated dashboard output, or a real
-   `config.env`. Run a secrets scan before every push.
+   `proxies.txt`, `state/`, `logs/`, `sessions/`, generated dashboard
+   output, `cli/` / `claim-deps/` / `node_modules/`, or a real
+   `config.env`. Run a secrets scan before every push (see step 11 of
+   the root README's rules and `.gitignore`).
 
 ## 12. Daily Altare reward (separate routine, same account)
 
