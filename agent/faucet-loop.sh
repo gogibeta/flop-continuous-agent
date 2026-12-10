@@ -16,7 +16,6 @@ PROXY_COOLDOWN_FILE="$STATE_DIR/proxy_cooldowns.json"
 PW="$(cat "$BASE_DIR/keys/.password")"
 ADDR="5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ"
 CLI="$BASE_DIR/cli/node_modules/.bin/flop"
-ASYNC_SCRIPT="$BASE_DIR/claim-async-faucet.mjs"
 GRANT_COOLDOWN=86400
 PROXY_PACE_SECS=4
 DIRECT_PACE_SECS=30
@@ -186,6 +185,15 @@ else:
         log "faucet-loop: GRANT landed via [$VIA] - sleeping ${GRANT_COOLDOWN}s"
         sleep "$GRANT_COOLDOWN"
         continue
+    fi
+
+    # 200 without ok:true: the 22:54:34Z Dec 9 grant landed on exactly this
+    # shape (balance +10 on chain, ok=false logged). Keep the strict grant
+    # rule (no GRANT claim here) but retain the raw body so the next such
+    # 200 can be diagnosed instead of vanishing into the parsed fields.
+    if [ "$J_STATUS" = "200" ] && [ "$J_OK" != "true" ]; then
+        SNIP200="$(printf '%s' "$OUT" | tr '\n' ' ' | head -c 500 | tr '"' ' ')"
+        log "faucet-loop: WARN status=200 with ok!=true via [$VIA] nonce=$NONCE raw=$SNIP200"
     fi
 
   IS_IP_LOCK=0
