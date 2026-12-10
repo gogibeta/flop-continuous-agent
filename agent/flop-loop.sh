@@ -63,7 +63,7 @@
 #   ./flop-loop.sh --once [--dry-run]        one cycle, then exit
 #   ./flop-loop.sh --daemon [--dry-run]      repeat every LOOP_INTERVAL_SECS
 #   DRY_RUN=1 ./flop-loop.sh --once
-#   CONFIRM_SPEND=yes SPEND_MAX_ESCROW_FLOP=2.5 ./flop-loop.sh --once
+#   CONFIRM_SPEND=yes SPEND_MAX_ESCROW_FLOP=1.5 ./flop-loop.sh --once
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FLOP_DIR="${FLOP_DIR:-$HOME/workspace/flop-testnet}"
@@ -93,14 +93,26 @@ if [ -n "${LOOP_INTERVAL_MINUTES:-}" ]; then LOOP_INTERVAL_SECS=$(( LOOP_INTERVA
 FAUCET_GRANT_COOLDOWN_SECS="${FAUCET_GRANT_COOLDOWN_SECS:-86400}"
 FAUCET_TRY_INTERVAL_SECS="${FAUCET_TRY_INTERVAL_SECS:-60}"
 FAUCET_JITTER_SECS="${FAUCET_JITTER_SECS:-30}"
-SPEND_MAX_ESCROW_FLOP="${SPEND_MAX_ESCROW_FLOP:-2.5}"
+SPEND_MAX_ESCROW_FLOP="${SPEND_MAX_ESCROW_FLOP:-1.5}"
+# Escrow cap 1.5 (was 2.5): under the new voucher formula (9 Dec 2026,
+# vouchers = min(escrow, G_n x 2e-8)) escrow above a session's compute
+# value is wasted — a 0.9 FLOP session delivers the same compute as a
+# 2.5 FLOP one. The refill safe floor is 0.6 escrow (miner receives
+# 85% of escrow; gate is 0.425-0.5 miner-received) — the loop prefers
+# offers >= 0.6 (see cheapest.json sort) and the catalog picker enforces
+# the floor. Never below 0.6.
 SPEND_METHOD="${SPEND_METHOD:-offer}"
 FEE_MAX_FLOP="${FEE_MAX_FLOP:-1.0}"
 MIN_FREE_RESERVE_FLOP="${MIN_FREE_RESERVE_FLOP:-1.2}"
-# Daily voucher-session guard: standing cap is TWO per UTC day. The box
-# was found running 12 on 10 Dec 2026 (unsynced edit, no recorded
-# authorisation); restored to 2 here. Raise only with the user's yes.
-MAX_SPENDS_PER_DAY="${MAX_SPENDS_PER_DAY:-2}"
+# Daily voucher-session guard: TWELVE per UTC day (raised 2 -> 12 on
+# 10 Dec 2026 per the user's "do it all — max earning"). The user set
+# 12 on the box twice themselves (12:11 and ~21:00 IST) and confirmed
+# max-earn; the balance+reserve pre-check below is what makes a high
+# cap safe — the loop refuses whenever balance cannot cover
+# escrow + fee + 1.2 reserve, so the cap cannot drain the wallet.
+# The pre-check must NEVER be removed (a box edit did so on 10 Dec and
+# broke offer picking). Lower only with the user's yes.
+MAX_SPENDS_PER_DAY="${MAX_SPENDS_PER_DAY:-12}"
 DRY_RUN="${DRY_RUN:-0}"
 CONFIRM_SPEND="${CONFIRM_SPEND:-no}"
 PROMPT_POOL=(
@@ -159,7 +171,7 @@ verify_identities() {
     || { log ERROR "identity: keystore MISSING at $KEYSTORE — refusing to proceed with claims/spends"; return 1; }
   if [ -x "$CLI" ]; then
     local ver; ver="$("$CLI" --version 2>/dev/null | head -1 || echo unknown)"
-    log INFO "identity: CLI version=$ver (want 0.11.1 for runtime 1014049)"
+    log INFO "identity: CLI version=$ver (want 0.12.0 for async faucet receipts)"
     local insp; insp="$("$CLI" keys inspect "$KEYSTORE" 2>/dev/null | head -5 || echo unavailable)"
     echo "$insp" | grep -q "$AGENT" \
       && log INFO "identity: keys inspect matches agent address" \
@@ -403,7 +415,11 @@ offer_scan() {
   local fm mb pick
   fm="$(fetch_json "https://flopmesh.com/api/session-offers")"
   mb="$(fetch_json "https://mailbox.testnet.flop.network/api/session-offers")"
-  pick="$(curl -fsS --max-time 20 "https://live.138-201-203-184.sslip.io/pick?model=qwen/qwen3-8b&flop=1" 2>/dev/null || echo "")"
+  # live-pick model is qwen3-4b (10 Dec 2026): live-pick stopped serving
+  # qwen3-8b at flop=1 (it returns a help doc / a 3.5 FLOP minimum,
+  # above the 1.5 escrow cap), so the 8b pick URL left the force path
+  # dead. 4b serves at 0.9 escrow and returns waiting/in_progress.
+  pick="$(curl -fsS --max-time 20 "https://live.138-201-203-184.sslip.io/pick?model=qwen/qwen3-4b&flop=1" 2>/dev/null || echo "")"
   [ -n "$pick" ] && printf '%s' "$pick" > "$STATE_DIR/live-pick.json"
   {
     echo "flopmesh: $(echo "$fm" | python3 -c 'import json,sys
@@ -450,13 +466,92 @@ try:
     # Sort offers allowing >=600s first; short-duration offers only
     # if nothing else exists (the CLI --max-duration filter is the
     # second line of defence).
-    rout.sort(key=lambda x: (0 if x["maxDuration"] >= 600 else 1, x["minEscrow"]))
+    rout.sort(key=lambda x: (0 if x["maxDuration"] >= 600 else 1, 0 if x["minEscrow"] >= 0.6 else 1, x["minEscrow"]))
+    # Sort order: (1) offers allowing >=600s channels first (AttestationStale
+    # guard), (2) offers at/above the 0.6 FLOP refill-safe floor first
+    # (miner receives 85% of escrow; gate is 0.425-0.5 miner-received, so
+    # <0.6 escrow earns vouchers but cannot unlock the next refill),
+    # (3) cheapest first. A sub-0.6 offer is still usable as a fallback
+    # when nothing >= 0.6 exists — it is preferred against, not refused.
     cheap = [o for o in rout if o["minEscrow"] <= cap][:5]
     print(json.dumps({"cheapest_le_cap": cheap, "cheapest_overall": rout[:3],
                       "n_offers": len(offers), "n_routable": len(rout)}))
 except Exception as e:
     print(json.dumps({"cheapest_le_cap": None, "error": str(e)}))
 PY
+  # flop-catalog 14B pick (P1): best G_n/token; spend_plan tries it
+  # first, then live-pick 4b, then the flopmesh offers above.
+  catalog_pick
+}
+
+# --- flop-catalog picker (P1, 10 Dec 2026) ---
+# Qwen3-14B delivers ~30 G_n/token (8B ~16, 4B ~8), so under the new
+# voucher formula (vouchers = min(escrow, G_n x 2e-8)) it is the most
+# compute per FLOP at the same escrow. The catalog
+# (https://flop-catalog.firstset.xyz, public, no key) returns one pick
+# + fallbacks with ready24h, latencyMs and a last-seen price. The pick
+# is a RECOMMENDATION, not an offer: the live mailbox offer for that
+# account is the binding terms (catalog's own instruction) — spend_plan
+# checks it before opening. Filters: ready24h >= 0.9, price.seenAt
+# fresh (<= 30 min old), minEscrow >= 0.6 (refill-safe floor) and
+# <= the escrow cap. A failed catalog call never breaks the cycle:
+# the choice file is simply absent and spend_plan falls through to
+# live-pick 4b, then flopmesh offers.
+catalog_pick() {
+  local cap_planck
+  cap_planck="$(python3 -c "print(int(float('$SPEND_MAX_ESCROW_FLOP')*1e18))" 2>/dev/null || echo 1500000000000000000)"
+  local raw
+  raw="$(curl -fsS --max-time 20 "https://flop-catalog.firstset.xyz/v1/pick?model=Qwen/Qwen3-14B&max_escrow=$cap_planck" 2>/dev/null || echo "")"
+  if [ -z "$raw" ]; then
+    log WARN "catalog: pick request failed — catalog picker unavailable this cycle"
+    return 0
+  fi
+  printf '%s' "$raw" > "$STATE_DIR/catalog-pick.json"
+  local choice
+  # NB: the closing )" goes on the line AFTER the PY terminator (the
+  # existing offer-selection pattern) — putting it on the opening line
+  # leaves the heredoc unterminated and breaks bash -n.
+  choice="$(python3 - "$STATE_DIR/catalog-pick.json" "$STATE_DIR/catalog-choice.json" "$SPEND_MAX_ESCROW_FLOP" <<'PY' 2>/dev/null
+import json, sys, time, os
+from datetime import datetime
+src, dst, cap = sys.argv[1], sys.argv[2], float(sys.argv[3])
+try:
+    d = json.load(open(src))
+except Exception:
+    raise SystemExit(0)
+cands = []
+if d.get("pick"): cands.append(d["pick"])
+cands += d.get("fallbacks", []) or []
+now = time.time()
+def parse_seen(s):
+    try: return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except Exception: return 0
+for c in cands:
+    price = c.get("price") or {}
+    try: esc = int(price.get("minEscrow", "0")) / 1e18
+    except Exception: esc = 0
+    seen = parse_seen(price.get("seenAt", ""))
+    try: ready = float(c.get("ready24h", 0) or 0)
+    except Exception: ready = 0
+    if ready < 0.9: continue
+    if now - seen > 1800: continue
+    if esc < 0.6 or esc > cap: continue
+    json.dump({"account": c.get("account", ""), "origin": c.get("origin", ""),
+               "model": "qwen/qwen3-14b", "modelHash": c.get("modelHash", ""),
+               "minEscrow": esc, "ready24h": ready,
+               "seenAt": price.get("seenAt", ""),
+               "latencyMs": c.get("latencyMs"),
+               "maxDuration": int(price.get("maxDuration", 1200) or 1200)}, open(dst, "w"))
+    print("account=%s escrow=%.3f ready24h=%.3f" % (c.get("account", "")[:12], esc, ready))
+    raise SystemExit(0)
+if os.path.exists(dst): os.remove(dst)
+PY
+)"
+  if [ -n "$choice" ]; then
+    log INFO "catalog: 14B pick usable — $choice"
+  else
+    log INFO "catalog: no pick qualified this cycle (ready24h >= 0.9, fresh price, escrow 0.6-$SPEND_MAX_ESCROW_FLOP) — falling through"
+  fi
 }
 
 # --- miner probing + cooldown (repo trick: probe /session/info-proof
@@ -478,6 +573,28 @@ except Exception: pass
 d[m]=time.time()+mins*60
 json.dump(d, open(p,"w"))' "$STATE_DIR/cooled_miners.json" "$1" "$2" 2>/dev/null
   log INFO "miner: $1 cooled off for $2 min (failed session / not ready)"
+}
+# Per-miner settle outcomes (P2, 10 Dec 2026): the network loses ~55%
+# of sessions miner-side (#3280), so which miners actually settle is
+# worth more than shaving escrow. Every wrapper run records settled /
+# failed here; settle failures cool the miner 120 min (probe failures
+# stay 45 min) — the cool file is the enforcement, this file is the
+# record the dashboard and future ranking read.
+record_miner_outcome() { # $1=miner $2=settled|failed
+  python3 - "$STATE_DIR/miner_outcomes.json" "$1" "$2" <<'PY' 2>/dev/null || true
+import json, sys, time
+p, miner, res = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {}
+try: d = json.load(open(p))
+except Exception: pass
+e = d.get(miner, {"settled": 0, "failed": 0})
+if res == "settled": e["settled"] = e.get("settled", 0) + 1
+else: e["failed"] = e.get("failed", 0) + 1
+e["last"] = res
+e["last_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+d[miner] = e
+json.dump(d, open(p, "w"))
+PY
 }
 probe_miner() {
   # POST a fresh random challenge to <endpoint>/session/info-proof;
@@ -505,9 +622,13 @@ spend_plan() {
     state_put last_spend_decision "refused: no CONFIRM_SPEND=yes"
     return 0
   fi
-  # Full-auto guard: at most TWO voucher sessions per UTC day. Continuous
-  # scanning means a second opportunity the same day is worth taking once
-  # refills land; the balance+reserve check below still caps what can go out.
+  # Full-auto guard: at most TWELVE voucher sessions per UTC day
+  # (raised 2 -> 12, 10 Dec 2026, user "do it all — max earning").
+  # Continuous scanning means more opportunities the same day are worth
+  # taking once refills land; the balance+reserve check below still caps
+  # what can go out. A settle failure cools the miner 120 min (P2) —
+  # probe failures stay 45 min — so a high cap cannot burn the balance
+  # on one bad miner.
   local today; today="$(date -u +%Y-%m-%d)"
   local spent_today=0
   if [ "$(state_get last_spend_date)" = "$today" ]; then spent_today="$(state_get spend_count_today)"; fi
@@ -517,10 +638,80 @@ spend_plan() {
     state_put last_spend_decision "refused: already spent ${spent_today}x today"
     return 0
   fi
-  # Force path first: live-pick session (reported to earn 1.0 voucher
-  # each when escrow is 1 FLOP). Miner/endpoint/RPC are re-picked fresh
-  # every cycle — only use it if its min escrow fits the cap and the
-  # balance covers escrow + fee + reserve, otherwise fall through.
+  # Catalog 14B branch FIRST (P1, 10 Dec 2026): highest G_n/token at
+  # the same escrow. The catalog pick is a recommendation — the live
+  # mailbox offer for that account is the binding terms: fetch it, check
+  # minEscrow against the budget, modelHash matches 14B, offer active
+  # and not blacklisted. Then the same guards as the offer path:
+  # balance+reserve pre-check, probe, wrapper VIA=offer. Any miss falls
+  # through to live-pick 4b, then flopmesh offers.
+  local cat_account cat_origin cat_escrow cat_hash
+  cat_account="$(python3 -c 'import json; print(json.load(open("'"$STATE_DIR/catalog-choice.json"'")).get("account",""))' 2>/dev/null || echo "")"
+  if [ -n "$cat_account" ]; then
+    cat_origin="$(python3 -c 'import json; print(json.load(open("'"$STATE_DIR/catalog-choice.json"'")).get("origin",""))' 2>/dev/null || echo "")"
+    cat_hash="$(python3 -c 'import json; print(json.load(open("'"$STATE_DIR/catalog-choice.json"'")).get("modelHash",""))' 2>/dev/null || echo "")"
+    local cat_mb_file="$STATE_DIR/mailbox-offer-$cat_account.json"
+    # NB: the mailbox JSON goes to a file, not a pipe — the heredoc
+    # below is python's stdin, and a pipe would be overridden by it.
+    curl -fsS --max-time 20 "https://mailbox.testnet.flop.network/api/session-offers?miner=$cat_account" -o "$cat_mb_file" 2>/dev/null || rm -f "$cat_mb_file"
+    cat_escrow="$(python3 - "$cat_mb_file" "$cat_account" "$cat_hash" "$SPEND_MAX_ESCROW_FLOP" <<'PY' 2>/dev/null
+import json, sys
+src, acct, want_hash, cap = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+try:
+    d = json.load(open(src))
+    offers = d.get("data") or d.get("offers") or (d if isinstance(d, list) else [])
+except Exception:
+    raise SystemExit(0)
+for o in offers:
+    inner = o.get("offer") or {}
+    if inner.get("miner") != acct: continue
+    if want_hash and inner.get("modelHash") != want_hash: continue
+    facts = o.get("onChainFacts") or {}
+    if facts.get("blacklisted"): continue
+    if facts.get("active") is False: continue
+    try: esc = int(inner.get("minEscrow", "0")) / 1e18
+    except Exception: continue
+    if esc < 0.6 or esc > cap: continue
+    print("%.6f" % esc)
+    raise SystemExit(0)
+PY
+)"
+    if [ -n "$cat_escrow" ] && [ -n "$cat_origin" ]; then
+      # Balance + reserve pre-check (same as the offer path — NEVER
+      # removed): balance must cover escrow + ~0.15 fee + 1.2 reserve.
+      local cat_bal cat_fee cat_covered
+      cat_bal="$(state_get balance)"
+      cat_fee="${FEE_ESTIMATE:-0.15}"
+      cat_covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$cat_bal" "$cat_escrow" "$cat_fee" "$MIN_FREE_RESERVE_FLOP" 2>/dev/null || echo 0)"
+      if [ "$cat_covered" != "1" ]; then
+        log INFO "spend: catalog 14B miner $cat_account skipped — balance ${cat_bal} FLOP does not cover escrow ${cat_escrow} + ~${cat_fee} fee + ${MIN_FREE_RESERVE_FLOP} reserve"
+      elif [ "$(miner_cooled_off "$cat_account")" = "1" ]; then
+        log INFO "spend: catalog 14B miner $cat_account is cooled off — skipping to live-pick"
+      elif ! probe_miner "$cat_origin"; then
+        log WARN "spend: catalog 14B miner $cat_account not ready on /session/info-proof — cooling off 45 min, trying live-pick"
+        cool_miner "$cat_account" 45
+      else
+        log INFO "spend: CONFIRMED, catalog 14B session $cat_escrow FLOP (miner $cat_account, origin $cat_origin, info-proof ready) — executing via run-settled-session.sh"
+        local cat_prompt_idx=$(( spent_today % ${#PROMPT_POOL[@]} ))
+        CONFIRM_SPEND=yes VIA=offer MAX_DURATION=1200 MAX_TOKENS=2048 MINER="$cat_account" MODEL="qwen/qwen3-14b" ENDPOINT="$cat_origin" MAX_FLOP="$cat_escrow" \
+          PROMPT="${PROMPT_TEXT:-${PROMPT_POOL[$cat_prompt_idx]}}" "$SETTLED_WRAPPER"
+        local cat_rc=$?
+        state_put last_spend_decision "catalog 14B session exit=$cat_rc (verify on explorer)"
+        if [ "$cat_rc" = "0" ]; then record_miner_outcome "$cat_account" settled; state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else record_miner_outcome "$cat_account" failed; cool_miner "$cat_account" 120; fi
+        log INFO "spend: catalog 14B wrapper exit=$cat_rc — verify settlement and vouchers on explorer, do not trust stdout alone"
+        return 0
+      fi
+    else
+      log INFO "spend: catalog 14B miner $cat_account has no live mailbox offer in budget (escrow 0.6-$SPEND_MAX_ESCROW_FLOP, 14B modelHash) — trying live-pick"
+    fi
+  fi
+  # Force path: live-pick session. Under the new voucher formula
+  # (9 Dec 2026: vouchers = min(escrow, G_n x 2e-8)) the session earns
+  # on compute, not escrow — the 4b pick at 0.9 escrow is the fallback
+  # when the catalog 14B branch above has no live offer. Miner/endpoint/
+  # RPC are re-picked fresh every cycle — only use it if its min escrow
+  # fits the cap and the balance covers escrow + fee + reserve,
+  # otherwise fall through.
   local pick_miner pick_model pick_endpoint pick_rpc pick_escrow
   pick_miner="$(python3 -c 'import json; d=json.load(open("'"$STATE_DIR/live-pick.json"'")); print(d.get("miner",""))' 2>/dev/null || echo "")"
   pick_model="$(python3 -c 'import json; d=json.load(open("'"$STATE_DIR/live-pick.json"'")); print(d.get("model",""))' 2>/dev/null || echo "")"
@@ -533,6 +724,18 @@ spend_plan() {
     # Fee gate (repo trick): a failed open still burns its fee — refuse
     # the force path if the quoted open fee is above FEE_MAX_FLOP.
     pick_ok="$(python3 -c 'import sys; esc=float(sys.argv[1]); cap=float(sys.argv[2]); bal=float(sys.argv[3]) if sys.argv[3] not in ("", "unknown") else 0; fee=float(sys.argv[4]); print(1 if esc<=cap and bal>=esc+fee+1.2 and fee<=float(sys.argv[5]) else 0)' "$pick_escrow" "$SPEND_MAX_ESCROW_FLOP" "$(state_get balance)" "$pick_fee" "$FEE_MAX_FLOP" 2>/dev/null || echo 0)"
+  fi
+  # Occupancy filter (P5, congge918 10 Dec 2026): live-pick reports
+  # waiting/in_progress per pick — a miner at 12+ concurrent sessions
+  # settles slowly or not at all. Skip the pick and fall through to the
+  # next picker/offer instead of opening into a busy miner.
+  if [ "$pick_ok" = "1" ]; then
+    local pick_inprog
+    pick_inprog="$(python3 -c 'import json; d=json.load(open("'"$STATE_DIR/live-pick.json"'")); print(d.get("in_progress",""))' 2>/dev/null || echo "")"
+    if [ -n "$pick_inprog" ] && [ "$pick_inprog" -ge 12 ] 2>/dev/null; then
+      log INFO "spend: live-pick miner $pick_miner busy (in_progress $pick_inprog >= 12) — skipping to offer path"
+      pick_ok=0
+    fi
   fi
   if [ "$pick_ok" = "1" ]; then
     # Probe before spending: if the pick miner is cooled off or not
@@ -551,7 +754,7 @@ spend_plan() {
       PROMPT="${PROMPT_TEXT:-${PROMPT_POOL[0]}}" "$SETTLED_WRAPPER"
     local rc=$?
     state_put last_spend_decision "force session exit=$rc (verify on explorer)"
-    if [ "$rc" = "0" ]; then state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else cool_miner "$pick_miner" 45; fi
+    if [ "$rc" = "0" ]; then record_miner_outcome "$pick_miner" settled; state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else record_miner_outcome "$pick_miner" failed; cool_miner "$pick_miner" 120; fi
     log INFO "spend: force wrapper exit=$rc — verify settlement and vouchers on explorer, do not trust stdout alone"
     return 0
     fi
@@ -636,7 +839,7 @@ PY
     PROMPT="$session_prompt" "$SETTLED_WRAPPER"
   local rc=$?
   state_put last_spend_decision "executed via wrapper, exit=$rc (verify on explorer)"
-  if [ "$rc" = "0" ]; then state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else cool_miner "$MINER" 45; fi
+  if [ "$rc" = "0" ]; then record_miner_outcome "$MINER" settled; state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else record_miner_outcome "$MINER" failed; cool_miner "$MINER" 120; fi
   log INFO "spend: wrapper exit=$rc — verify settlement on explorer, do not trust stdout alone"
 }
 

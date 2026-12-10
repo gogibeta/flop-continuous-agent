@@ -9,9 +9,11 @@
 #   (the faucet alternates 503 busy with 403; a 403 is NOT a permanent
 #   block — verified 9 Dec 03:50 IST, a 403 at 22:00 was followed by a
 #   503 on a manual shot).
-# - voucher earning: CONFIRM_SPEND=yes, at most TWO sessions per UTC day,
-#   live-pick force first if escrow <= 2.5 FLOP and open fee <= 1.0, else
-#   cheapest flopmesh offer <= 2.5 FLOP, balance must cover escrow+fee+1.2 reserve.
+# - voucher earning: CONFIRM_SPEND=yes, at most TWELVE sessions per UTC day
+#   (raised 2 -> 12, 10 Dec 2026, user "do it all — max earning"),
+#   catalog 14B pick first, then live-pick 4b force if escrow <= 1.5 FLOP
+#   and open fee <= 1.0, else cheapest flopmesh offer <= 1.5 FLOP.
+#   Balance must cover escrow+fee+1.2 reserve (pre-check never removed).
 export FLOP_DIR=/opt/flop-agent
 export KEYSTORE=/opt/flop-agent/keys/agent-01.json
 export PASSWORD_FILE=/opt/flop-agent/keys/.password
@@ -22,7 +24,8 @@ export DASHBOARD_PORT=8080
 export LOOP_INTERVAL_SECS=30
 export FAUCET_TRY_INTERVAL_SECS=60
 export CONFIRM_SPEND=yes
-export SPEND_MAX_ESCROW_FLOP=2.5
+export SPEND_MAX_ESCROW_FLOP=1.5
+export MAX_SPENDS_PER_DAY=12
 export SPEND_METHOD=offer
 export FEE_MAX_FLOP=1.0
 export MIN_FREE_RESERVE_FLOP=1.2

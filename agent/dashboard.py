@@ -111,6 +111,32 @@ if not stream_rows:
     stream_rows = "<tr><td colspan='4'>No voucher stream recorded on the agent address yet.</td></tr>"
 
 ls = st.get('last_session') or {}
+
+# Voucher economics (P9, 10 Dec 2026): the 9 Dec formula change means
+# vouchers = min(escrow, G_n x 2e-8) — escrow above a session's compute
+# value is wasted. Show the last session's escrow next to the latest
+# mint so a human can see what a session actually earned. Totals are
+# pre-recalculation until flop_labs publishes the cutoff block.
+latest_mint = ""
+try:
+    rec = (vd.get('recent') or [])
+    if rec:
+        latest = max(rec, key=lambda r: r.get('blockNumber') or 0)
+        u = int(latest.get('units', '0')) / 1e18
+        latest_mint = f"Latest mint: <b>{u} units</b> at block {esc(latest.get('blockNumber', ''))}"
+except Exception:
+    latest_mint = ""
+econ_html = ""
+if ls:
+    econ_html = (
+        f"<p class=\"muted\">Voucher economics (new formula, 9 Dec 2026): "
+        f"vouchers = min(escrow, compute G_n × 2e-8 FLOP). Last session escrow: "
+        f"<b>{esc(ls.get('escrow_flop', ''))} FLOP</b> · {latest_mint} · "
+        f"Total now: <b>{esc(v_units)} units</b>. Escrow above a session's "
+        f"compute value buys nothing — 14B + long prompts is the lever, not "
+        f"bigger escrow.</p>"
+    )
+
 if ls:
     try:
         spent = float(ls.get('balance_before', '0') or 0) - float(ls.get('balance_after', '0') or 0)
@@ -166,7 +192,8 @@ th{{color:#8b949e}} .log{{background:#0d1117;border:1px solid #21262d;border-rad
 <p>Vouchers earned: <span class="big">{esc(v_units)} units</span>
 <span class="pill {'ok' if v_num > 0 else 'warn'}">{'EARNED' if v_num > 0 else 'NONE YET'}</span></p>
 <table><tr><th>Source</th><th>Units</th><th>Mints</th><th>Blocks</th></tr>{stream_rows}</table>
-<p class="muted">Voucher streams on flopscan for the agent address (1 unit per 1 FLOP escrow on cooperative settlement). Counts in the old "streams / recent" form were {esc(st.get('vouchers_streams_recent', 'unknown'))}.</p>
+<p class="muted">Voucher streams on flopscan for the agent address. Counts in the old "streams / recent" form were {esc(st.get('vouchers_streams_recent', 'unknown'))}.</p>
+{econ_html}
 <p>Agent: <code>{esc(st.get('agent', ''))}</code><br>
 DID: <code>{esc(st.get('did', ''))}</code><br>
 Explorer: <a href="{esc(st.get('explorer', ''))}">{esc(st.get('explorer', ''))}</a></p></div>
@@ -179,11 +206,11 @@ Explorer: <a href="{esc(st.get('explorer', ''))}">{esc(st.get('explorer', ''))}<
 <p><span class="pill {'ok' if faucet_ok else 'warn'}">{'GRANT' if faucet_ok else 'TRYING'}</span></p>
 <p>Last attempt: <b>{esc(faucet)}</b></p>
 <p>Next faucet shot: <b>{esc(st.get('next_faucet_window_utc', 'unknown'))}</b></p>
-<p class="muted">Continuous scanning, one faucet shot every ~30s, all day. After a grant, 24h cooldown. A refill needs ≥0.5 FLOP settled spend since the last grant — a voucher session unlocks it, but the loop keeps polling every 30s regardless, because the faucet alternates 503 busy with 403 and a grant can only land while polling.</p></div>
+<p class="muted">Continuous scanning, one faucet shot every ~30s, all day. After a grant, 24h cooldown. A refill needs ≥0.425 FLOP miner-received since the last grant (escrow ≥0.6 is the safe floor — the miner receives 85% of escrow) — a voucher session unlocks it, but the loop keeps polling every 30s regardless, because the faucet alternates 503 busy with 403 and a grant can only land while polling.</p></div>
 
 <div class="card"><h2>Spend / vouchers</h2>
 <p>Last spend decision: <b>{esc(spend)}</b></p>
-<p class="muted">Full-auto, max 2 voucher sessions per day. Live-pick force first if escrow ≤ 2.5 FLOP, else cheapest flopmesh offer ≤ 2.5 FLOP. Balance must cover escrow + fee + 1.2 FLOP reserve.</p></div>
+<p class="muted">Full-auto, max 12 voucher sessions per day. Catalog 14B pick first, then live-pick 4b force if escrow ≤ 1.5 FLOP, else cheapest flopmesh offer ≤ 1.5 FLOP (preferring escrow ≥ 0.6, the refill-safe floor). Balance must cover escrow + fee + 1.2 FLOP reserve.</p></div>
 </div>
 
 <div class="card"><h2>Cheapest offers at or under the cap</h2>

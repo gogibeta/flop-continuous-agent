@@ -168,11 +168,17 @@ npm --version    # Expected: 10.x (ours: 10.9.9)
 
 mkdir -p /opt/flop-agent/cli /opt/flop-agent/keys /opt/flop-agent/claim-deps
 cd /opt/flop-agent/cli && npm init -y
-npm install @flop-labs/cli@0.11.1   # PIN this version; check for a newer
+npm install @flop-labs/cli@0.12.0   # PIN this version; check for a newer
 cd /opt/flop-agent                  # release after any chain upgrade
 /opt/flop-agent/cli/node_modules/.bin/flop --version
 ```
-**Expected:** the CLI prints `0.11.1`.
+**Expected:** the CLI prints `0.12.0`. (Upgraded 0.11.1 → 0.12.0 on
+10 Dec 2026: tested first in /opt/flop-agent/cli-0.12.0-test — version,
+wrapper DRY_RUN, and the exact session-run arg shape with a wrong
+password, which reached keystore unlock with no "unknown option" error
+and no channel opened — then cut over. SDK 0.17.0 NOT needed:
+claim-deps holds only @polkadot/@polkadot-api, and the faucet claim
+path does not use the CLI.)
 
 ## 5. Import your existing FLOP agent (never create a new one)
 
