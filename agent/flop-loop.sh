@@ -275,9 +275,19 @@ try:
            open(sys.argv[1],"w"))
 except Exception: pass' "$STATE_DIR/voucher_detail.json" 2>/dev/null || true
   fi
-  state_put vouchers "$v"
+  # Only overwrite the recorded total on a successful read. A failed
+  # flopscan read leaves v="unknown" (one word), and awk '{print $3}'
+  # on that yields "" — which wiped the recorded 6.77 to an empty
+  # string and made the dashboard header read "units / NONE YET" while
+  # the stream table below still said 6.77 (10 Dec 2026). Keep last
+  # good instead; a failed read is unknown, never zero/none.
   units="$(echo "$v" | awk '{print $3}')"
-  state_put voucher_units "$units"
+  if echo "$units" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+    state_put vouchers "$v"
+    state_put voucher_units "$units"
+  else
+    log INFO "vouchers: read failed (v=$v) — keeping last good total $(state_get voucher_units)"
+  fi
   log INFO "vouchers: flopscan streams/recent counts + units=$v (empty = none recorded on agent address; a session is judged by the unit delta, never by CLI stdout)"
 }
 
