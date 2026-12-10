@@ -271,3 +271,23 @@ Lesson: when a session dies after openChannel, don't re-scan the whole
 chain — the ChannelOpened event in that one block holds the id. And a
 session that times out (exit 124) may have opened a channel too: check
 its tx list the same way before writing the escrow off.
+
+## 26. A hung reclaim call stalls the whole daemon — no timeout, no cycles
+10 Dec 2026, 10:22 UTC: the loop's last log line was "spend: REFUSED"
+and then nothing for 73 minutes. Cause: `reclaim_check()` ran
+`node reclaim-timeout.mjs --live` inside a `$( )` command substitution
+with no timeout. The node process hung (WS connect stall — the endpoint
+answered fine when re-tested) and the cycle subshell waited on it
+forever, so the daemon's `while true` loop never reached the next cycle.
+Diagnosis trap: `ps` showed THREE `flop-loop.sh --daemon` processes,
+which looks like runaway duplication — but the parent chain proved they
+were the daemon, its cycle subshell `( cycle )`, and the nested `$( )`
+subshell around the reclaim call. The faucet loop (detached) kept
+shooting the whole time, so only the main loop was wedged.
+Fix: `timeout 180 node reclaim-timeout.mjs --live` in flop-loop.sh;
+killed the hung node + subshells, restarted one clean loop in tmux,
+verified full cycles including "cycle done".
+Lesson: every external call inside a cycle (node, CLI, curl) needs a
+`timeout` — one hung child wedges the daemon silently. And before
+killing "duplicate" loop processes, check PPIDs: subshells of the same
+daemon are not duplicates.
