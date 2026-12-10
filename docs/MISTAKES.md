@@ -352,3 +352,29 @@ picker, not a busy market — check the picker's live response by hand
 when a path stops firing. And when the payout formula changes, the
 escrow sizing that was optimal yesterday is waste today: re-derive
 the cap from the new formula, don't keep the old number.
+
+## 29. An unwrapped CLI balance read wedged the daemon — timeout every chain call
+10 Dec 2026, ~22:55 IST: after the max-earn deploy, the loop's cycle
+that started 17:24:13Z never finished — no new log line for 5.5+ min.
+Diagnosis: the cycle was stuck inside `cli_balance()` (flop-loop.sh),
+which ran `"$CLI" --network testnet balance` with no timeout. flopscan
+had flapped on wowo, so the CLI fallback ran; the CLI reads the chain
+over WS, and wss://testnet.flop.network was stalling from wowo that
+evening (same stall also wedged `find-channel-by-tx.mjs --scan` for
+21+ min and stopped reclaim log updates since 16:04Z). The CLI call
+hung 6+ minutes with no output, and the daemon waits on the cycle
+subshell, so nothing else could run — no offers, no faucet skip, no
+reclaim, no dashboard refresh. The identity lines at the top of the
+cycle looked like the loop was alive; it was not.
+Fix: `timeout 120` around the CLI balance call and around the CLI
+faucet-request shots (same hang class), so a stalled chain read fails
+into "unknown" — the balance+reserve pre-check then refuses spends,
+which is safe — instead of hanging the daemon. Same pattern as #26
+(reclaim `timeout 180`). The hung `flop balance` process was killed
+via the loop restart; the leftover `--scan` process was killed
+separately (read-only, nothing submitted).
+Lesson: every call that touches the chain (CLI, WS, SDK) gets a hard
+timeout, no exceptions — a read that can hang forever will, and the
+daemon has no other way to recover. "Last log line 4 minutes ago" is
+already a stall; check `ps` for the cycle's current child before
+believing the loop is cycling.
