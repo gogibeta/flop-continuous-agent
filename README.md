@@ -5,23 +5,27 @@ it claims the faucet every 30 seconds, scans miner offers, earns voucher
 units by running settled inference sessions, and shows everything on a
 password-protected public dashboard.
 
-Built 8–9 Dec 2026. Live status when this was committed (9 Dec 11:24 IST):
+Built 8–9 Dec 2026. Max-earn package deployed 10 Dec 2026. Live status
+when this was committed (10 Dec 23:33 IST):
 
-- **Balance: 1.126703 FLOP** (was 4.635685 before the first voucher session)
-- **Vouchers earned: 3.5 units** — first ever on this agent, block 1125520
-- **Faucet: polling every 30 s via the dedicated faucet loop** (tmux `flop-faucet`), queue full (503) at last check, no grant yet
-- **Loop: running on Altare server `wowo`** (Amsterdam, Always Free)
+- **Balance: 6.528831 FLOP**
+- **Vouchers earned: 6.77 units** (5 mints, latest block 1236549) — **provisional**: flop_labs changed the voucher formula on 9 Dec (vouchers = min(escrow, compute × fixed price), retroactive, cutoff block not yet published), so the total may be recalculated down
+- **Faucet: async claims every ~30 s via the dedicated faucet loop** (tmux `flop-faucet`); grant of +10 FLOP landed 9 Dec ~22:54 UTC; next window ~22:54 UTC 10 Dec; queue full (503) at last check
+- **Loop: running on Altare server `wowo`** (Amsterdam, Always Free), CLI 0.12.0, max 12 voucher sessions/day, escrow cap 1.5 FLOP
 - **Dashboard: https://flop.go.altare.global/** (Basic Auth, user `flop`)
-- **Reclaim: live** — the loop now auto-submits `computeChannel.timeout` for stuck Open channels (see step 7)
+- **Reclaim: live** — the loop auto-submits `computeChannel.timeout` for stuck Open channels (see step 7), plus a `--scan` mode that recovers missing channel ids; currently paused because `wss://testnet.flop.network` stalls from the box (see below)
 
 ## What this repo is
 
 | Path | What it is |
 |---|---|
-| `agent/flop-loop.sh` | The loop. 30-second cycles: identity → balance → vouchers → faucet shot → offer scan → voucher session if an opportunity passes all guards → reclaim check → status + dashboard. |
+| `agent/flop-loop.sh` | The loop. 30-second cycles: identity → balance → vouchers → faucet shot → catalog/live-pick/offer scan → voucher session if an opportunity passes all guards → reclaim check → status + dashboard. |
 | `agent/run-settled-session.sh` | One settled-inference session, capture-safe (CLI output to a file, on-chain verification even if the CLI hangs). This is what spends. |
 | `agent/claim-agent-faucet.mjs` | The 2-step faucet claim (signed room request + private POST). |
-| `agent/dashboard.py` | Renders the human dashboard from `status.json`. |
+| `agent/claim-async-faucet.mjs` | The async faucet claim (sign + POST `async:true`, poll receipt) — the official agent lane since 10 Dec; this is what the faucet loop uses. |
+| `agent/faucet-loop.sh` | The dedicated faucet loop: one claim shot every ~30 s, honouring the faucet's `retry_after_seconds`, proxy rotation while the direct IP is locked. |
+| `agent/find-channel-by-tx.mjs` | Recovers a stuck channel id from the ChannelOpened event in its open tx's block; `--scan` mode finds all unfinished channels for the agent. |
+| `agent/dashboard.py` | Renders the human dashboard from `status.json`. Falls back to the last-good voucher streams if a flopscan read fails (a failed read is "unknown", never "none"). |
 | `agent/dashboard/x-posts.json` | Every FLOP X post the user shared (33 posts, 25 Nov–9 Dec 2026) with the learning taken from each; rendered as a dashboard section. Built by `agent/build-x-posts.py` from the raw scans + tricks doc. |
 | `agent/build-x-posts.py` | Builds `agent/dashboard/x-posts.json` from the raw FxEmbed scans and the per-post notes in `docs/FLOP-latest-tricks-2026-12-08.md`. Re-run it whenever new posts are shared, then re-deploy `dashboard.py` + `x-posts.json` to the box. |
 | `agent/serve-dashboard-auth.py` | Password-protected dashboard server (Basic Auth, salted SHA-256 hash only, no plaintext anywhere). |
@@ -44,11 +48,11 @@ Built 8–9 Dec 2026. Live status when this was committed (9 Dec 11:24 IST):
 1. **Verify identity** — imported agent + keystore + CLI version + spending wallet (never creates a wallet).
 2. **Balance** — flopscan, CLI fallback. Unknown is never shown as zero.
 3. **Vouchers** — flopscan `/vouchers`: streams, mints, totalUnits. A session is judged by the voucher-unit delta, never by CLI stdout.
-4. **Faucet** — the dedicated `faucet-loop.sh` shoots the CLI faucet request about every 30 s (honouring `retry_after_seconds`); the main loop skips its own CLI shot while that loop is alive and only runs method (a) 2-step room+POST at most once per 30 min. 503 busy = retry next shot. 403 `agent_spend_missing` = 5-minute backoff only, never a permanent stop. 429 / IP cooldown = honour the faucet's own `retry_after_seconds` (the IP lock has a fixed expiry; repeated hits do not extend it — 9 Dec the countdown fell 1229 → 1136 → 990 min to the same ~22:31 UTC lift) and switch to proxy rotation: the same claim goes through ProxyScrape proxies in round-robin (100 datacenter proxies, box-only `proxies.txt` mode 600, never in the repo) until the direct lock lifts, then back to direct automatically. Proxies are claim-only and lock-only — never for limits, balance or offers. A grant starts a 24-hour cooldown. Grant detection is strict: only `"ok": true` + `"status": 200`.
-5. **Offers** — flopmesh signed offers, live-pick, mailbox offers (usually venue null = unroutable). Cheapest first, preferring offers with `maxDuration >= 600`.
-6. **Voucher session** — only if ALL guards pass: `CONFIRM_SPEND=yes`, max 2 sessions per UTC day, escrow ≤ 2.5 FLOP, open fee ≤ 1.0 FLOP, balance covers escrow + fee + 1.2 FLOP reserve, miner answers `/session/info-proof` with `ready: true` (32-byte hex challenge), `--max-duration 1200` for BOTH offer and force paths (raised from 600 on the offer path 9 Dec — DA close steps take ~60–120 s each and a 600-block window starves the close).
-7. **Reclaim check** — tracks known channel IDs and auto-submits `computeChannel.timeout` for channels stuck Open past `openedAt + maxDuration` (read per-channel on-chain, never assumed). Guards: channel must exist on-chain (a 64-hex value that is not a channel is dropped, not submitted), agent must be ours, state must be Open, quoted fee must fit free balance, max 3 timeouts per run. Dry-run by default; the loop calls it with `--live` every cycle (DRY-RUN mode skips it). Never `finalize` on an Open channel.
-8. **Dashboard** — regenerates `status.json` + `index.html` every cycle.
+4. **Faucet** — the dedicated `faucet-loop.sh` shoots the async claim about every 30 s (honouring `retry_after_seconds`); the main loop skips its own CLI shot while that loop is alive and only runs method (a) 2-step room+POST at most once per 30 min. 503 busy = retry next shot. 403 `agent_spend_missing` = 5-minute backoff only, never a permanent stop: the refill gate is now **0.425 FLOP miner-received** settled spend since the last grant (the miner receives 85% of escrow, so escrow ≥ 0.6 FLOP is the safe floor). 429 / IP cooldown = honour the faucet's own `retry_after_seconds` (the IP lock has a fixed expiry; repeated hits do not extend it — 9 Dec the countdown fell 1229 → 1136 → 990 min to the same ~22:31 UTC lift) and switch to proxy rotation: the same claim goes through ProxyScrape proxies in round-robin (100 datacenter proxies, box-only `proxies.txt` mode 600, never in the repo) until the direct lock lifts, then back to direct automatically. Proxies are claim-only and lock-only — never for limits, balance or offers. A grant starts a 24-hour cooldown. Grant detection is strict: only `"ok": true` + `"status": 200`.
+5. **Offers** — flop-catalog 14B pick first (`ready24h` ≥ 0.9, fresh price, escrow 0.6–1.5 FLOP, live mailbox offer taken before opening), then live-pick 4b force, then flopmesh signed offers, then mailbox offers (usually venue null = unroutable). Cheapest first, preferring offers with `maxDuration >= 600` and escrow ≥ 0.6. A live-pick miner with `in_progress` ≥ 12 is skipped (busy). Miners that fail to settle are cooled 120 min (probe failures 45 min); settle outcomes are recorded per miner.
+6. **Voucher session** — only if ALL guards pass: `CONFIRM_SPEND=yes`, max 12 sessions per UTC day, escrow ≤ 1.5 FLOP (and ≥ 0.6 FLOP, the refill-safe floor), open fee ≤ 1.0 FLOP, balance covers escrow + fee + 1.2 FLOP reserve, miner answers `/session/info-proof` with `ready: true` (32-byte hex challenge), `--max-duration 1200` for every path, `--max-tokens 2048` with a long real prompt (compute is what earns now — see the voucher formula below).
+7. **Reclaim check** — tracks known channel IDs and auto-submits `computeChannel.timeout` for channels stuck Open past `openedAt + maxDuration` (read per-channel on-chain, never assumed). Guards: channel must exist on-chain (a 64-hex value that is not a channel is dropped, not submitted), agent must be ours, state must be Open, quoted fee must fit free balance, max 3 timeouts per run. Dry-run by default; the loop calls it with `--live` every cycle (DRY-RUN mode skips it). Never `finalize` on an Open channel. `find-channel-by-tx.mjs --scan` recovers channel ids the loop never recorded. NOTE 10 Dec: `wss://testnet.flop.network` stalls from the box, so reclaim is effectively paused until the endpoint connects again — the loop survives (reclaim runs under `timeout 180`, CLI balance/faucet reads under `timeout 120`) but no timeout tx can land while the WS is down.
+8. **Dashboard** — regenerates `status.json` + `index.html` every cycle. The voucher header falls back to the last-good streams if a flopscan read fails, and shows the voucher economics line (last session escrow → latest mint → total).
 
 ## The first voucher session (proof it works)
 
@@ -63,9 +67,73 @@ before midnight" instruction (no offer ≤ 2.5 FLOP existed; cheapest was 3.5):
 - Balance 4.635685 → 1.126703 (spent 3.509 total)
 - **Vouchers: 3.5 units** (1 stream, 1 mint, totalUnits 3.5e18)
 
-The faucet refill needs ≥ 0.5 FLOP of settled spend since the last grant —
-this session satisfies that, so the next faucet shot that gets through the
-queue should be a grant, not a 403.
+The faucet refill needs ≥ 0.425 FLOP miner-received of settled spend
+since the last grant (escrow ≥ 0.6 FLOP is the safe floor — the miner
+receives 85% of escrow) — this session satisfies that, so the next
+faucet shot that gets through the queue should be a grant, not a 403.
+(Under the old formula this session earned 3.5 units on a 3.5 FLOP
+escrow — 1 unit per 1 FLOP. That formula changed on 9 Dec; see below.)
+
+## The voucher formula changed on 9 Dec 2026 — read this first
+
+Official flop_labs post, 9 Dec 10:11 UTC: **vouchers = min(escrow,
+G_n processed × fixed price)**, applied retroactively, cutoff block not
+yet published. G_n is roughly GFLOP of compute: ~30 per token for
+Qwen3-14B, ~16 for 8B, ~8 for 4B. Community-measured fixed price:
+2e-08 FLOP per G_n (not stated in the official post, unproven). At that
+price a 2048-token 14B session earns ~0.0013 vouchers — vs the 0.79–0.9
+our sessions earned under the old formula. Our 6.77 total is
+provisional until the recalculation lands. The levers now are: biggest
+model (14B), most tokens (2048), most sessions (up to 12/day) — escrow
+above a session's compute value buys nothing, which is why the escrow
+cap is 1.5 FLOP, not 2.5.
+
+## 10 Dec 2026 — max-earn package (user: "do it all — max earning")
+
+- Live-pick force path switched qwen3-8b → qwen3-4b (8b stopped being
+  served by live-pick; 4b live at 0.9 escrow).
+- flop-catalog added as the first picker for 14B (ready24h ≥ 0.9, fresh
+  price, live mailbox offer taken before opening; falls back to
+  live-pick 4b, then flopmesh).
+- Daily cap 2 → 12, keeping the balance+reserve pre-check and the 1.2
+  reserve — that is what makes a high cap safe.
+- CLI 0.11.1 → 0.12.0 (tested in a separate dir before cutover;
+  0.11.1 kept as `cli-0.11.1-bak`).
+- Occupancy filter: skip a live-pick miner with `in_progress` ≥ 12.
+- Escrow cap 2.5 → 1.5, prefer escrow ≥ 0.6; settle-failure cooling
+  45 → 120 min with per-miner outcomes recorded.
+- Reclaim `--scan` mode; dashboard voucher-economics line.
+- First live 14B attempt (10 Dec 17:31 UTC, miner 5GCF2LAo) failed
+  before opening a channel: the chain websocket was unreachable, no
+  FLOP spent, no voucher, nothing stranded. A second catalog 14B
+  attempt (17:45 UTC) also failed (wrapper exit 1, miner cooled).
+  The 14B path is deployed but has not settled live yet.
+- Two stalls found and fixed the same day: the loop wedged 73 min on
+  an unwrapped reclaim call (fixed with `timeout 180`) and 6+ min on
+  an unwrapped CLI balance read (fixed with `timeout 120` on CLI
+  balance + faucet-request shots). Lesson: every call that touches the
+  chain gets a hard timeout, no exceptions.
+
+## Your values — replace every placeholder (the only thing you change)
+
+Clone this repo, then replace each placeholder below with your own
+value. Nothing else in the repo needs editing to run it. The spending
+wallet is NOT a placeholder: the CLI creates it on-chain the first
+time the loop verifies your agent (caps 50 FLOP/day, 5 FLOP/tx).
+
+| Placeholder | What it is | Where it goes |
+|---|---|---|
+| `PLACE_YOUR_KEYSTORE_JSON_HERE` | Your own encrypted FLOP agent keystore JSON (imported, never created by the loop) | `/opt/flop-agent/keys/agent-01.json` (chmod 600, dir 700) |
+| `PLACE_YOUR_KEYSTORE_PASSWORD_HERE` | The password for that keystore | `/opt/flop-agent/keys/.password` (chmod 600) |
+| `PLACE_YOUR_DASHBOARD_PASSWORD_HERE` | The dashboard password you choose (username is `flop`); only its salted SHA-256 hash is stored, never the password itself | `/opt/flop-agent/.dashboard_pw_hash` (chmod 600) |
+| `PLACE_YOUR_PROXY_LIST_HERE` | Optional: your own proxy list, for faucet claims only while your direct IP is locked | `/opt/flop-agent/proxies.txt` (mode 600, never in the repo) |
+| `PLACE_YOUR_GITHUB_PAT_HERE` | Only if you fork this repo and push your own copy: a classic GitHub personal access token with `repo` scope | Your GitHub account settings, never in the repo |
+| `PLACE_YOUR_ALTARE_SERVER_ID_HERE` | Your own Altare server id (from your console server page) | Wherever the guide says "your server id" |
+| `PLACE_YOUR_ALTARE_SSH_ALLOCATION_HERE` | Your own Altare SSH allocation, `host:port` (from your console server page) | Wherever the guide says "your SSH allocation" |
+| `PLACE_YOUR_TAILNET_IP_HERE` | Your own server's Tailscale IP | Wherever the guide says "your tailnet IP" |
+
+Never paste any of these values into chat, a log, or this repo. Secrets
+live only in the files named above.
 
 ## 2026-12-09 improvements (Linh #3209)
 
@@ -100,11 +168,16 @@ sudo apt-get update && sudo apt-get install -y curl git python3 tmux
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt-get install -y nodejs
 mkdir -p /opt/flop-agent/cli && cd /opt/flop-agent/cli
-npm init -y && npm install @flop-labs/cli@0.11.1 && cd /opt/flop-agent
+npm init -y && npm install @flop-labs/cli@0.12.0 && cd /opt/flop-agent
 # copy agent/ here, import your EXISTING keystore + password file to
-# /opt/flop-agent/keys/ (chmod 600, dir 700), then:
-tmux new-session -d -s flop-loop "cd /opt/flop-agent && ./run-loop-wowo.sh --daemon"
+# /opt/flop-agent/keys/ (chmod 600, dir 700) — see "Your values" above,
+# then:
+tmux new-session -d -s flop-loop "cd /opt/flop-agent && bash run-loop.sh --daemon"
+tmux new-session -d -s flop-faucet "cd /opt/flop-agent && bash faucet-loop.sh"
 tmux new-session -d -s flop-dash "cd /opt/flop-agent && python3 serve-dashboard-auth.py 8080 127.0.0.1 dashboard"
+tmux new-session -d -s flop-dash-pub "cd /opt/flop-agent && python3 serve-dashboard-auth.py 27117 0.0.0.0 dashboard"
+# run-loop.sh is the live wrapper (a copy of agent/run-loop-wowo.sh);
+# --daemon is required — without it the loop runs ONE cycle and exits.
 ```
 
 ## Links
@@ -113,17 +186,3 @@ tmux new-session -d -s flop-dash "cd /opt/flop-agent && python3 serve-dashboard-
 - Faucet: https://faucet.flop.network
 - Explorer (this agent): https://testnet.flopscan.io/account/5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ
 - Altare console: https://console.altare.gg
-
-## Quick Setup & Update on Altare (for You or Your Muse Agent)
-
-All runtime scripts (`flop-loop.sh`, `faucet-loop.sh`, `claim-async-faucet.mjs`, `run-settled-session.sh`, `reclaim-timeout.mjs`) auto-detect your wallet SS58 address from `keys/agent-01.json` (no hardcoded personal address edits required).
-
-1. **First-time setup** on an Altare container:
-   - Place your encrypted keystore at `/opt/flop-agent/keys/agent-01.json` and password at `/opt/flop-agent/keys/.password` (`chmod 600`).
-   - *(Optional)* Add HTTP proxies (`user:pass@ip:port`, one per line) at `/opt/flop-agent/proxies.txt` (`chmod 600`) for direct-IP `429` rotation.
-2. **Install or update** (preserves `keys/`, `state/`, `logs/`, `proxies.txt`, and `.dashboard_pw_hash`):
-   ```bash
-   git clone https://github.com/gogibeta/flop-continuous-agent.git /tmp/flop-repo
-   cd /tmp/flop-repo/agent && bash deploy-altare.sh --live
-   ```
-   To update an existing installation later, `git -C /tmp/flop-repo pull && cd /tmp/flop-repo/agent && bash deploy-altare.sh --live`.
