@@ -71,7 +71,7 @@ if command -v tmux >/dev/null 2>&1; then
   fi
   if [ -f "$DEST/.dashboard_pw_hash" ]; then
     tmux new-session -d -s flop-dash "cd $DEST && python3 serve-dashboard-auth.py 8080 127.0.0.1 dashboard >> logs/dashboard-8080.log 2>&1"
-    tmux new-session -d -s flop-dash-pub "cd $DEST && python3 serve-dashboard-auth.py 2711 0.0.0.0 dashboard >> logs/dashboard-2711.log 2>&1"
+    tmux new-session -d -s flop-dash-pub "cd $DEST && python3 serve-dashboard-auth.py 27117 0.0.0.0 dashboard >> logs/dashboard-27117.log 2>&1"
   else
     tmux new-session -d -s flop-dash "cd $DEST && DASHBOARD_PORT=8080 ./serve-dashboard.sh >> logs/dashboard-8080.log 2>&1"
   fi
@@ -86,7 +86,7 @@ else
   fi
   if [ -f "$DEST/.dashboard_pw_hash" ]; then
     setsid nohup python3 serve-dashboard-auth.py 8080 127.0.0.1 dashboard >> logs/dashboard-8080.log 2>&1 </dev/null &
-    setsid nohup python3 serve-dashboard-auth.py 2711 0.0.0.0 dashboard >> logs/dashboard-2711.log 2>&1 </dev/null &
+    setsid nohup python3 serve-dashboard-auth.py 27117 0.0.0.0 dashboard >> logs/dashboard-27117.log 2>&1 </dev/null &
   fi
 fi
 echo "== Deploy complete. Check: pgrep -af 'faucet-loop|flop-loop|serve-dashboard-auth' =="
