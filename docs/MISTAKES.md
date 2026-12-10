@@ -454,3 +454,35 @@ socket first — an HTTP status (429 here) is the diagnosis, and the
 SDK's retry loop is what turns a fast rejection into an endless
 hang. Never assume the endpoint is down; check what it actually
 answers, from the box, with the smallest possible client.
+
+## 32. Fresh nonce every shot churned the faucet queue — and the old code never looked for the receipt
+10 Dec 2026: the async claim loop signed and POSTed a FRESH claim
+with a fresh `Date.now()` nonce every ~30s, polled the receipt for
+135s, then shot again. With the queue 229–431 deep, a claim sits
+queued far longer than 135s, so the poll expired "unknown" and we
+submitted yet another claim — likely holding MULTIPLE queue positions
+for the same wallet. Two bugs, one cause. (1) No persistence: the
+receipt + nonce were never saved between shots, so there was nothing
+to poll. (2) The old script's 202 parser never looked for the
+`receipt` field at all (it looked for receiptUrl/receiptId/id/
+claimId) — the faucet's 202 body carries `receipt` (0x + 32 hex) and
+the poll is `GET {claimPath}/status` with `Authorization: Bearer
+<receipt>`, so even an admitted claim would never have been polled.
+Fix (atoms / SDK 0.17 pattern): `state/faucet_claim.json` persists
+nonce + receipt + status + nextAt (mode 600, atomic write); the loop
+polls the receipt (status-only, no new signature) across cycles and
+submits a NEW claim only when the previous one is terminally refused
+or finalized; the nonce is REUSED on a queue-busy refusal (live
+verified: the same nonce got four straight 503s with no
+nonce_reused complaint) and minted fresh only on a definitive
+refusal; refusals' `details.nextEligibleAt` / `nextFreeAt` and the
+`Retry-After` header are honoured (wait until nextAt, chunked ≤60s
+so the heartbeat stays fresh). The receipt is a bearer credential:
+the script never prints it (and never persists the signature — a
+resubmit re-signs the same nonce, which qlueid's retry loop proved
+works). Verified live 10 Dec 19:45–19:47 UTC: four consecutive shots
+shared nonce 1796931911520, proxies still rotating, claim state
+persisted, and a status poll against a bogus receipt returned 404
+`receipt_unknown` — proving the /status + Bearer endpoint is real.
+Lesson: a queue is a place you HOLD, not a door you keep knocking
+on — persist the receipt, poll it, and let one claim wait its turn.
