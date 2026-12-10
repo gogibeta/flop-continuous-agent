@@ -87,6 +87,12 @@ log_html = "\n".join(f"<div>{esc(l)}</div>" for l in lines)
 now = datetime.now(timezone.utc).isoformat()
 faucet = str(st.get('last_faucet_result', 'never attempted'))
 faucet_ok = "grant" in faucet.lower() and "no grant" not in faucet.lower() and "exhausted" not in faucet.lower()
+# MintFleet refill line (I1, 11 Dec 2026): the lookup reports whether
+# the 10 FLOP daily refill is unlocked and what to do next. Absent
+# (old status.json) reads "unknown", never a guessed value.
+refill_unlocked = str(st.get('mintfleet_refill_unlocked', 'unknown'))
+refill_action = str(st.get('mintfleet_next_action', 'unknown'))
+refill_src = str(st.get('voucher_source', 'unknown'))
 spend = str(st.get('last_spend_decision', 'none yet'))
 
 vd = st.get('voucher_detail') or {}
@@ -219,6 +225,7 @@ Explorer: <a href="{esc(st.get('explorer', ''))}">{esc(st.get('explorer', ''))}<
 <p><span class="pill {'ok' if faucet_ok else 'warn'}">{'GRANT' if faucet_ok else 'TRYING'}</span></p>
 <p>Last attempt: <b>{esc(faucet)}</b></p>
 <p>Next faucet shot: <b>{esc(st.get('next_faucet_window_utc', 'unknown'))}</b></p>
+<p>Faucet refill (MintFleet): unlocked <b>{esc(refill_unlocked)}</b> · next action: <b>{esc(refill_action)}</b> · voucher source this cycle: <b>{esc(refill_src)}</b></p>
 <p class="muted">Continuous scanning, one faucet shot every ~30s, all day. After a grant, 24h cooldown. A refill needs ≥0.425 FLOP miner-received since the last grant (escrow ≥0.6 is the safe floor — the miner receives 85% of escrow) — a voucher session unlocks it, but the loop keeps polling every 30s regardless, because the faucet alternates 503 busy with 403 and a grant can only land while polling.</p></div>
 
 <div class="card"><h2>Spend / vouchers</h2>
