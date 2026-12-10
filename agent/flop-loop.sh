@@ -74,7 +74,7 @@ DASH_DIR="${DASH_DIR:-$BASE_DIR/dashboard}"
 mkdir -p "$STATE_DIR" "$LOG_DIR" "$DASH_DIR"
 
 # --- config (env overrides; see config.env.example) ---
-AGENT="${AGENT:-${FLOP_ADDR:-$(python3 -c "import json; print(json.load(open('${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}')).get('address',''))" 2>/dev/null || echo '')}}"
+AGENT="${AGENT:-5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ}"
 DID="${DID:-did:key:z6MkruSoTXAiQkzv3CcYWWLzy22RfNs6s5VViDPxtX3SbKV5}"
 KEYSTORE="${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}"
 PASSWORD_FILE="${PASSWORD_FILE:-$FLOP_DIR/keys/.password}"
