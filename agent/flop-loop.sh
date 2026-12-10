@@ -113,6 +113,18 @@ MIN_FREE_RESERVE_FLOP="${MIN_FREE_RESERVE_FLOP:-1.2}"
 # The pre-check must NEVER be removed (a box edit did so on 10 Dec and
 # broke offer picking). Lower only with the user's yes.
 MAX_SPENDS_PER_DAY="${MAX_SPENDS_PER_DAY:-12}"
+# Chain RPC endpoint. The network's own wss://testnet.flop.network
+# 429s ("Too many connections") from wowo's shared Altare egress IP
+# 23.109.214.191 — verified 10 Dec 2026: three WS handshake tests
+# and an HTTPS JSON-RPC POST all returned 429 within 0.8s, while the
+# same calls work from other IPs. The SDK treats a 429 as a retryable
+# disconnect and reconnects forever, so the call HANGS instead of
+# failing (that is what wedged the loop, the reclaim and --scan, and
+# failed the 17:31 14B session with "RPC unreachable"). Fix: use
+# PublicNode's public testnet RPC, verified live from wowo (WS open
+# 0.11s, 27 peers, not syncing; HTTPS 200 in 0.09s). Override with
+# FLOP_RPC_URL in the environment if it ever 429s too.
+FLOP_RPC_URL="${FLOP_RPC_URL:-wss://flop-testnet-rpc.publicnode.com}"
 DRY_RUN="${DRY_RUN:-0}"
 CONFIRM_SPEND="${CONFIRM_SPEND:-no}"
 PROMPT_POOL=(
@@ -196,12 +208,15 @@ cli_balance() { # prints free FLOP with 6dp from the CLI, or "unknown"
   # CLI prints raw planck integers ("free  1126703168506379445"), no
   # decimal point — a grep for [0-9]+\.[0-9]+ never matched (found 9 Dec
   # 07:08 IST, while flopscan was down). Parse the free line instead.
-  # timeout 120: the CLI balance read hit the chain over WS, and
-  # wss://testnet.flop.network stalled from wowo on 10 Dec ~22:55 IST —
-  # the call hung 6+ min with no output and wedged the whole cycle
-  # (same class as MISTAKES #26). A timeout makes it fail into
-  # "unknown" (pre-check then refuses spends — safe) instead of hanging.
-  timeout 120 "$CLI" --network testnet balance "$AGENT" 2>/dev/null | python3 -c 'import sys,re
+  # timeout 120: the CLI balance read hit the chain over WS, and the
+  # default RPC wss://testnet.flop.network 429s wowo's shared egress
+  # IP (verified 10 Dec 2026) while the SDK retries forever — the call
+  # hung 6+ min with no output and wedged the whole cycle (same class
+  # as MISTAKES #26). The --rpc flag below points it at PublicNode
+  # instead; the timeout stays as a backstop. A timeout makes it fail
+  # into "unknown" (pre-check then refuses spends — safe) instead of
+  # hanging.
+  timeout 120 "$CLI" --network testnet --rpc "$FLOP_RPC_URL" balance "$AGENT" 2>/dev/null | python3 -c 'import sys,re
 s=sys.stdin.read()
 m=re.search(r"free\s+(\d+)", s)
 print(f"{int(m.group(1))/1e18:.6f}" if m else "unknown")' 2>/dev/null || echo unknown
@@ -378,9 +393,9 @@ faucet_attempt() {
     via="proxy $(echo "$proxy" | cut -d@ -f2)"
     # timeout 120: same hang class as cli_balance (MISTAKES #26/#29) —
     # a stalled chain read must fail the shot, never wedge the cycle.
-    out="$(FLOP_PW="$pw" env HTTPS_PROXY="http://$proxy" HTTP_PROXY="http://$proxy" timeout 120 "$CLI" --network testnet --keystore "$KEYSTORE" --password-env FLOP_PW faucet request --json "$AGENT" 2>&1 | head -20)"
+    out="$(FLOP_PW="$pw" env HTTPS_PROXY="http://$proxy" HTTP_PROXY="http://$proxy" timeout 120 "$CLI" --network testnet --rpc "$FLOP_RPC_URL" --keystore "$KEYSTORE" --password-env FLOP_PW faucet request --json "$AGENT" 2>&1 | head -20)"
   else
-    out="$(FLOP_PW="$pw" timeout 120 "$CLI" --network testnet --keystore "$KEYSTORE" --password-env FLOP_PW faucet request --json "$AGENT" 2>&1 | head -20)"
+    out="$(FLOP_PW="$pw" timeout 120 "$CLI" --network testnet --rpc "$FLOP_RPC_URL" --keystore "$KEYSTORE" --password-env FLOP_PW faucet request --json "$AGENT" 2>&1 | head -20)"
   fi
   unset pw
   echo "cycle shot [$via]: $out" >> "$LOG_DIR/faucet-raw-$TODAY.log"
@@ -710,7 +725,7 @@ PY
       else
         log INFO "spend: CONFIRMED, catalog 14B session $cat_escrow FLOP (miner $cat_account, origin $cat_origin, info-proof ready) — executing via run-settled-session.sh"
         local cat_prompt_idx=$(( spent_today % ${#PROMPT_POOL[@]} ))
-        CONFIRM_SPEND=yes VIA=offer MAX_DURATION=1200 MAX_TOKENS=2048 MINER="$cat_account" MODEL="qwen/qwen3-14b" ENDPOINT="$cat_origin" MAX_FLOP="$cat_escrow" \
+        CONFIRM_SPEND=yes VIA=offer RPC="$FLOP_RPC_URL" MAX_DURATION=1200 MAX_TOKENS=2048 MINER="$cat_account" MODEL="qwen/qwen3-14b" ENDPOINT="$cat_origin" MAX_FLOP="$cat_escrow" \
           PROMPT="${PROMPT_TEXT:-${PROMPT_POOL[$cat_prompt_idx]}}" "$SETTLED_WRAPPER"
         local cat_rc=$?
         state_put last_spend_decision "catalog 14B session exit=$cat_rc (verify on explorer)"
@@ -767,7 +782,7 @@ PY
     log INFO "spend: CONFIRMED, live-pick force session $pick_escrow FLOP (miner $pick_miner, $pick_model, info-proof ready) — executing via run-settled-session.sh"
     # PROMPT_TEXT may be unset (pool is the default source); the wrapper
     # fails on an empty PROMPT, so fall back to the first pool prompt here.
-    CONFIRM_SPEND=yes VIA=force RPC="$pick_rpc" MINER="$pick_miner" MODEL="$pick_model" ENDPOINT="$pick_endpoint" MAX_FLOP="$pick_escrow" \
+    CONFIRM_SPEND=yes VIA=force RPC="${pick_rpc:-$FLOP_RPC_URL}" MINER="$pick_miner" MODEL="$pick_model" ENDPOINT="$pick_endpoint" MAX_FLOP="$pick_escrow" \
       PROMPT="${PROMPT_TEXT:-${PROMPT_POOL[0]}}" "$SETTLED_WRAPPER"
     local rc=$?
     state_put last_spend_decision "force session exit=$rc (verify on explorer)"
@@ -852,7 +867,7 @@ PY
   # 1200. Escrow is unchanged; the window only gives the close time.
   local prompt_idx=$(( spent_today % ${#PROMPT_POOL[@]} ))
   local session_prompt="${PROMPT_TEXT:-${PROMPT_POOL[$prompt_idx]}}"
-  CONFIRM_SPEND=yes MAX_DURATION=1200 MAX_TOKENS=2048 MINER="$MINER" MODEL="$MODEL" ENDPOINT="$ENDPOINT" MAX_FLOP="$esc" \
+  CONFIRM_SPEND=yes RPC="$FLOP_RPC_URL" MAX_DURATION=1200 MAX_TOKENS=2048 MINER="$MINER" MODEL="$MODEL" ENDPOINT="$ENDPOINT" MAX_FLOP="$esc" \
     PROMPT="$session_prompt" "$SETTLED_WRAPPER"
   local rc=$?
   state_put last_spend_decision "executed via wrapper, exit=$rc (verify on explorer)"
