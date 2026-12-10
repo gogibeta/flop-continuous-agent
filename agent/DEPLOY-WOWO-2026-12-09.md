@@ -33,3 +33,93 @@
 - Fix: master flop-loop.sh (cap 2, pre-check) redeployed, loop restarted via run-loop.sh — refuses spends at 2/2. Async faucet method judged sound/working and adopted into the master (faucet-loop.sh + claim-async-faucet.mjs). Public dashboard was 502 (flop-dash restarted with the old 2711 typo command, no flop-dash-pub); flop-dash recreated on 8080 only, flop-dash-pub created on 27117 — public URL now 401.
 - Voucher earned during the check: a cap-12 force session (miner 5FhWcie…, escrow 0.9) hit the 600s wrapper timeout (exit 124) but settled on-chain — vouchers 5.87 → 6.77 (+0.9, 5 mints, block 1236549), balance 7.437831 → 6.528831, flopscan-verified. State count stayed 2, so 3 sessions succeeded today though the guard counts 2.
 - No grant today; Tailscale approval https://login.tailscale.com/a/l19da58df3af5a1 still pending; public SSH works. Muse VM reboot ~21:00 IST wiped the wowo known_hosts entry (re-added, fingerprint verified).
+
+## 10 Dec 2026 — max-earn package deployed (22:36–23:04 IST)
+
+User tapped "Do it all — max earning" (22:12 IST) after the 9 Dec voucher
+formula change (vouchers = min(escrow, G_n × 2e-8), retroactive, cutoff
+block unpublished; our 6.77 total provisional). Deployed + verified live:
+- Live-pick force 8b → 4b (8b stopped being served by live-pick).
+- flop-catalog picker added for 14B (ready24h ≥ 0.9, fresh price, escrow
+  0.6–1.5, live mailbox offer taken before opening; falls back to
+  live-pick 4b, then flopmesh).
+- MAX_SPENDS_PER_DAY 2 → 12, keeping the balance+reserve pre-check and
+  the 1.2 reserve. SPEND_MAX_ESCROW_FLOP 2.5 → 1.5, prefer escrow ≥ 0.6.
+- CLI 0.11.1 → 0.12.0 (tested in /opt/flop-agent/cli-0.12.0-test first;
+  cli-0.11.1-bak kept as rollback). SDK 0.17.0 not needed.
+- Occupancy filter: skip a live-pick miner with in_progress ≥ 12 (seen
+  firing live on a miner at 14). Wrapper-failure cooling 45 → 120 min,
+  per-miner settle outcomes in state/miner_outcomes.json.
+- Reclaim --scan mode in find-channel-by-tx.mjs; dashboard voucher
+  economics line. MISTAKES.md #28.
+- Verified live: catalog pick seen (14B, escrow 1.48, ready24h 0.917);
+  force CONFIRMED 0.9 FLOP 4b (refused on a flopscan 503 — guard working,
+  nothing spent); balance 6.528831 / vouchers 6.77 / 5 mints on flopscan;
+  dashboard 401; master==wowo sha256; GitHub commits 3bf0a8fb + e89e7e5b.
+- GitHub Contents API PUT returned empty-body 500s 6x that evening
+  (request id 1F17:3CE4B6:1A1AFE9:4B3F1BA:6B1ADD9C; status page green) —
+  pushed via the Git Data API instead. Fallback scripts:
+  ~/workspace/flop-testnet/github-push-via-gitdata.py and
+  github-push-one-via-gitdata.py. put-file worked again later.
+- Yield note (honest): at the community-measured 2e-8 FLOP/G_n, a
+  2048-token 14B session earns ~0.0013 vouchers — ~0.016/day at 12
+  sessions. The formula, not throughput, now caps yield.
+
+## 10 Dec 2026 — two stalls found during verification, dashboard bug (22:55–23:10 IST)
+
+- STALL: the loop wedged 6+ min on an unwrapped CLI balance read —
+  wss://testnet.flop.network stalls from wowo (same stall wedged
+  --scan 21+ min and stopped reclaim log updates since 16:04Z, so
+  timeout reclaim is effectively paused until the WS connects again;
+  the loop survives via timeout 180). Fixed with timeout 120 on the
+  CLI balance call and the CLI faucet-request shots (MISTAKES #29);
+  loop restarted, cycling again. run-loop.sh == run-loop-wowo.sh on
+  wowo now (both carry the current wrapper: cap 12, escrow 1.5).
+- DASHBOARD BUG: header read "Vouchers earned: units / NONE YET" while
+  the table below said 6.77 — a failed flopscan fetch left v='unknown'
+  (one word), awk '{print $3}' yielded '', and the loop overwrote the
+  recorded 6.77 with an empty string. Fixed: dashboard.py falls back
+  to summing the last-good voucher_detail streams and shows an UNKNOWN
+  pill instead of NONE YET; live state repaired to 6.77, header
+  verified 6.77 EARNED. Root-cause loop fix (only overwrite the voucher
+  total when the parse is numeric, keep last good) is MISTAKES #30.
+- 14B SESSIONS: first live 14B attempt 17:31:48Z (miner 5GCF2LAo,
+  offer path) FAILED before opening a channel — "RPC unreachable:
+  could not connect to wss://testnet.flop.network", no FLOP spent,
+  no voucher, nothing stranded (flopscan before/after balances
+  identical, txCount 42). Second catalog 14B attempt 17:45:41Z
+  (miner 5HTo9g4F, 0.65 FLOP) failed too, wrapper exit 1, miner
+  cooled 120 min. A live-pick force 4b session (miner 5FEQkKrD, 0.9
+  FLOP) started 18:03:27Z and is running. The 14B path is deployed
+  but has not settled live yet.
+- Spend today 2/12 at last check. Next grant window ~22:54 UTC 10 Dec.
+
+## 10 Dec 2026 — full sync to GitHub for friends (23:33 IST)
+
+User: commit everything in Altare to GitHub so friends can replicate it
+by replacing placeholders with their own keys, and update all guides.
+- Diffed every file: master == wowo == repo for all code/docs EXCEPT
+  flop-loop.sh, which is newer in master + GitHub (#30 fix) than on
+  wowo (#29) — deploy deferred because a session was running; do NOT
+  restart flop-loop while a session runs.
+- Stale copies found and fixed: repo run-loop-wowo.sh was the old
+  cap-2/escrow-2.5 version (master had cap 12/escrow 1.5); repo
+  dashboard.py and find-channel-by-tx.mjs were pre-#30/pre---scan;
+  wowo README.md/TEST-LOG.md/run-loop-wowo.sh were stale.
+- Placeholders: every friend-supplied value is now an explicit
+  PLACE_YOUR_<THING>_HERE in README.md, docs/SETUP-ALTARE-A-Z.md,
+  docs/FLOP_testnet_agent_guide_for_friends.md, agent/README.md and
+  agent/config.env.example (same wording everywhere): keystore JSON,
+  keystore password, dashboard password, proxy list (optional),
+  GitHub PAT (only if forking), Altare server id / SSH allocation /
+  tailnet IP. Spending wallet is NOT a placeholder — the CLI creates
+  it on-chain.
+- .gitignore now also covers proxies.txt, .env, cli/, claim-deps/,
+  node_modules/, cli-0.11.1-bak/; the broad dashboard/ entry narrowed
+  to dashboard/index.html + dashboard/status.json so
+  dashboard/x-posts.json stays committable.
+- Guides updated to the current system (CLI 0.12.0, cap 12, escrow
+  1.5 with ≥0.6 floor, 1.2 reserve + pre-check, catalog 14B first,
+  occupancy ≥12, 120-min settle cooling, reclaim --scan, dashboard
+  economics, voucher formula + provisional 6.77, async faucet lane +
+  proxy rotation claim-only, timeout 120/180, WS-stall note).
