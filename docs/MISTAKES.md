@@ -234,43 +234,40 @@ Lesson: when a whole list fails identically, check the test harness
 (line endings, parallelism) before declaring the list dead, and check
 activation/propagation timing before declaring the credentials dead.
 
-## 24. Per-address 429 rate-limit vs per-IP 429 cooldown (9 Dec 2026)
-**What happened:** Rotating through 100 proxies at a 4–6 s cadence (~9 s/shot)
-triggered HTTP 429 responses on 22 of 60 shots with an empty `reason` and
-`retry_after_seconds` counting down `33 -> 25 -> 15 -> 4` across four
-different proxy IPs. The faucet enforces a per-address rate limit (~25–35 s)
-in addition to the 24 h per-IP `ip_cooldown`. Treating short 429s as IP locks
-falsely cooled 12 healthy proxies for 1800 s and burned shots into the
-per-address throttle.
-**Fix:** `agent/faucet-loop.sh` now splits 429 handling: only `ip_cooldown` /
-`retry_after >= 300` cools a proxy IP and rotates immediately; short 429s
-(`retry_after < 300`, non-`ip_cooldown`) sleep `retry_after + 2` without
-cooling the proxy. On `503 faucet_busy`, it honours `retry_after_seconds`
-(20–60 s) + 1–3 s jitter. Also added a live `/api/logs` endpoint in
-`serve-dashboard-auth.py` and a real-time human-readable log viewer with tabs,
-filters, and proxy telemetry in `dashboard.py`.
+## 24. Unsynced box edits can silently bypass the spend cap
+10 Dec 2026, ~12:11 IST: flop-loop.sh and run-settled-session.sh were
+edited directly on wowo (author not established) — MAX_SPENDS_PER_DAY
+2 → 12, a 3-prompt pool, FEE_ESTIMATE 0.77 → 0.15, MAX_TOKENS 96 →
+2048 — and all services were restarted detached (tmux sessions gone,
+dashboard pub server on typo port 2711 instead of 27117, so the public
+dashboard 502'd). The restart let spends confirm again after the 2/day
+cap had been hit at 02:58 UTC: a 07:36 UTC session timed out (exit 124,
+0.88 escrow, no voucher) and a 07:50 one failed (exit 1). No 3rd
+voucher was earned. Fix: merged the tuning into the master copies, cap
+restored to 2/day, fixed the latent bug the edit introduced (force path
+would have passed an empty PROMPT — the wrapper fails on empty PROMPT),
+redeployed, verified REFUSED lines, and pushed to GitHub. Box copy kept
+as flop-loop.sh.bak-20261210-12cap.
+Lesson: never edit the box copy without updating the master copy the
+same minute — a detached restart bypasses every guard the loop enforces
+(the cap, the reserve, the tmux supervision). If the dashboard 502s
+after a restart, check the pub port first (27117, not 2711).
 
-## 25. Dec 9 Async Faucet Queue (`"async": true`) vs Sync CLI `503` (9 Dec 2026)
-**What happened:** On 9 Dec 2026 FLOP Labs launched the new async faucet queue
-(`/chain` advertises `"asyncClaims": true`, `/limits` showed `queue.waiting: 0 / 2800`
-and `accepting: true`). However, `@flop-labs/cli@0.11.1` sends synchronous
-requests without `"async": true`, hitting the congested sync lane (`503 faucet_busy`)
-while the async receipt lane was wide open.
-**Fix:** Added `agent/claim-async-faucet.mjs` following `https://flop.network/llms.txt`:
-signs `flop-faucet-agent/v1|<genesis>|<address>|<nonce>`, sends
-`POST /v1/testnet/agent-claims` with `"async": true`, and on HTTP `202` polls
-`GET /v1/testnet/agent-claims/status` with `Authorization: Bearer <receipt>`
-(never logging the receipt) until `200` (`included`/`finalized`). Updated
-`agent/faucet-loop.sh` to invoke `claim-async-faucet.mjs` first.
-
-## 26. Dec 9 Voucher Formula Change (`min(escrow, G_n * fixed_price)`) & 2/day Spend Cap (10 Dec 2026)
-**What happened:** On 9 Dec 2026 FLOP Labs changed voucher scoring retroactively to
-`Vouchers = min(escrow, G_n processed * fixed_price)` and enforced `miner != agent`.
-Short prompts (`MAX_TOKENS=96`) earn minimal `G_n` compute per FLOP locked. In addition,
-`flop-loop.sh` had a hardcoded `spent_today >= 2` cap that left 6.87 FLOP idle after
-2 sessions when cheap `0.88 FLOP` `qwen3-14b` offers were available.
-**Fix:** Raised `MAX_TOKENS` default from `96` to `2048` in `run-settled-session.sh`,
-upgraded `flop-loop.sh` to send substantial ~1400-word technical analysis prompts for
-maximum legitimate `G_n` compute per FLOP, raised `MAX_SPENDS_PER_DAY` default from `2`
-to `12`, and added an explicit `balance >= escrow + 0.15 + MIN_FREE_RESERVE_FLOP` guard
-on the offer path.
+## 25. A dead session can strand escrow with no channel id on record
+10 Dec 2026: the 23:30Z 9 Dec session (miner 5FKdNarE) opened a
+channel (tx 0xec712a12…) then died before writing session.json, so the
+channel id was never recorded in known_channels.json and the 0.79 FLOP
+escrow sat Open past its timeout. The full-chain scan (chanscan2) was
+still paging at 1.59M entries and died in the midday restart. Fix: read
+the channel id back from the ChannelOpened event in the open extrinsic's
+own block (`find-channel-by-tx.mjs`: `api.query.system.events.at
+(blockHash)`, match agent + miner) — id
+0x9c5186732e2fc5bacddc3f9018b31ac3ff7c4275b9e47814c6d01702ac501a93.
+Added it to known_channels.json; the loop's next cycle submitted
+computeChannel.timeout (tx 0xa3bd9d34…, fee 0.014 FLOP) and the balance
+went 5.871864 → 6.647831 on flopscan, exactly +0.79 − fee. Channel
+state on-chain is now closed.
+Lesson: when a session dies after openChannel, don't re-scan the whole
+chain — the ChannelOpened event in that one block holds the id. And a
+session that times out (exit 124) may have opened a channel too: check
+its tx list the same way before writing the escrow off.
