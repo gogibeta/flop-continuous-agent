@@ -14,8 +14,7 @@ LOG_DIR="$BASE_DIR/logs"
 PROXY_FILE="$BASE_DIR/proxies.txt"
 PROXY_COOLDOWN_FILE="$STATE_DIR/proxy_cooldowns.json"
 PW="$(cat "$BASE_DIR/keys/.password")"
-KEYSTORE="${KEYSTORE:-$BASE_DIR/keys/agent-01.json}"
-ADDR="${FLOP_ADDR:-$(python3 -c "import json; print(json.load(open('$KEYSTORE')).get('address',''))" 2>/dev/null || echo '')}"
+ADDR="5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ"
 CLI="$BASE_DIR/cli/node_modules/.bin/flop"
 GRANT_COOLDOWN=86400
 PROXY_PACE_SECS=4
@@ -139,11 +138,11 @@ while true; do
     if [ -n "$PROXY" ]; then
         PROXY_KEY="${PROXY##*@}"
         VIA="proxy $PROXY_KEY"
-        OUT="$(FLOP_PW="$PW" timeout 25 env HTTPS_PROXY="http://$PROXY" HTTP_PROXY="http://$PROXY" "$CLI" --network testnet --keystore "$BASE_DIR/keys/agent-01.json" --password-env FLOP_PW faucet request --nonce "$NONCE" --json "$ADDR" 2>&1)" || RC=$?
+        OUT="$(FLOP_PW="$PW" timeout 180 env HTTPS_PROXY="http://$PROXY" HTTP_PROXY="http://$PROXY" node "$BASE_DIR/claim-async-faucet.mjs" --keystore "$BASE_DIR/keys/agent-01.json" --password-env FLOP_PW --nonce "$NONCE" --address "$ADDR" 2>&1)" || RC=$?
     else
         PROXY_KEY=""
         VIA="direct"
-        OUT="$(FLOP_PW="$PW" timeout 25 "$CLI" --network testnet --keystore "$BASE_DIR/keys/agent-01.json" --password-env FLOP_PW faucet request --nonce "$NONCE" --json "$ADDR" 2>&1)" || RC=$?
+        OUT="$(FLOP_PW="$PW" timeout 180 node "$BASE_DIR/claim-async-faucet.mjs" --keystore "$BASE_DIR/keys/agent-01.json" --password-env FLOP_PW --nonce "$NONCE" --address "$ADDR" 2>&1)" || RC=$?
     fi
 
     PARSED="$(printf '%s' "$OUT" | python3 -c '
@@ -174,10 +173,10 @@ else:
     IFS='|' read -r HAS_JSON J_OK J_STATUS J_REASON J_RETRY <<< "$PARSED"
 
     if [ "$HAS_JSON" = "1" ]; then
-        log "faucet-loop: shot [$VIA] nonce=$NONCE ok=$J_OK status=$J_STATUS reason=$J_REASON retry_after=$J_RETRY"
+        log "faucet-loop: [async] shot [$VIA] nonce=$NONCE ok=$J_OK status=$J_STATUS reason=$J_REASON retry_after=$J_RETRY"
     else
         SNIP="$(printf '%s' "$OUT" | tr '\n' ' ' | head -c 200 | tr '"' ' ')"
-        log "faucet-loop: shot [$VIA] nonce=$NONCE rc=$RC no_json out=$SNIP"
+        log "faucet-loop: [async] shot [$VIA] nonce=$NONCE rc=$RC no_json out=$SNIP"
     fi
 
     # Grant: ok:true AND status 200 (strict — error bodies mention "grant").
