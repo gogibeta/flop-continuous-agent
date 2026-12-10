@@ -24,6 +24,31 @@ now_epoch() { date -u +%s; }
 state_get() { cat "$STATE_DIR/$1" 2>/dev/null || echo ""; }
 state_put() { printf '%s' "$2" > "$STATE_DIR/$1"; }
 
+# --- persistent async claim (P1-P3, 10 Dec 2026) ---
+# One claim pending at a time. state/faucet_claim.json holds
+# {nonce, receipt, status, reusable, nextAt, ...}; the claim script
+# owns writes, this loop owns the submit-vs-poll decision. The receipt
+# is a bearer credential and is never logged.
+claim_field() { # $1 = field -> value or ""
+    python3 -c 'import json,sys
+try:
+ d=json.load(open("/opt/flop-agent/state/faucet_claim.json"))
+ v=d.get(sys.argv[1],"")
+ print(str(v).lower() if isinstance(v,bool) else ("" if v is None else v))
+except Exception:
+ print("")' "$1" 2>/dev/null
+}
+claim_next_at_epoch() {
+    python3 -c 'import json,sys,datetime
+try:
+ d=json.load(open("/opt/flop-agent/state/faucet_claim.json"))
+ s=d.get("nextAt") or ""
+ t=datetime.datetime.fromisoformat(s.replace("Z","+00:00")) if s else None
+ print(int(t.timestamp()) if t else 0)
+except Exception:
+ print(0)' 2>/dev/null
+}
+
 log() {
     local day; day="$(date -u +%Y-%m-%d)"
     echo "{\"ts\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\", \"msg\": \"$1\"}" >> "$LOG_DIR/faucet-loop-$day.log"
@@ -121,6 +146,30 @@ while true; do
         continue
     fi
 
+    # Persistent claim (P1/P2): if the saved claim says don't shoot
+    # before nextAt, wait in <=60s chunks (heartbeat stays fresh).
+    CLAIM_NEXT_AT="$(claim_next_at_epoch)"
+    if [ -n "$CLAIM_NEXT_AT" ] && [ "$CLAIM_NEXT_AT" -gt 0 ] && [ "$NOW" -lt "$CLAIM_NEXT_AT" ]; then
+        REM=$(( CLAIM_NEXT_AT - NOW ))
+        sleep $(( REM > 60 ? 60 : REM ))
+        continue
+    fi
+
+    # Decide: poll a pending claim, or submit (reuse the nonce on a
+    # queue-busy refusal, fresh nonce on a definitive refusal).
+    CLAIM_STATUS="$(claim_field status)"
+    CLAIM_NONCE="$(claim_field nonce)"
+    CLAIM_REUSABLE="$(claim_field reusable)"
+    MODE="submit"
+    NONCE_REUSE=""
+    if [ "$CLAIM_STATUS" = "queued" ]; then
+        MODE="status"
+    elif [ "$CLAIM_STATUS" = "refused" ] && [ "$CLAIM_REUSABLE" = "true" ] && [ -n "$CLAIM_NONCE" ]; then
+        NONCE_REUSE="$CLAIM_NONCE"
+    elif [ "$CLAIM_STATUS" = "unknown" ] && [ -n "$CLAIM_NONCE" ]; then
+        NONCE_REUSE="$CLAIM_NONCE"
+    fi
+
     DIRECT_BLOCKED="$(state_get faucet_direct_blocked_until)"
     PROXY=""
     if [ -n "$DIRECT_BLOCKED" ] && [ "$NOW" -lt "$DIRECT_BLOCKED" ]; then
@@ -133,16 +182,27 @@ while true; do
         fi
     fi
 
-    NONCE="$(next_nonce)"
+    if [ -n "$NONCE_REUSE" ]; then
+        NONCE="$NONCE_REUSE"
+    else
+        NONCE="$(next_nonce)"
+    fi
+    if [ "$MODE" = "status" ]; then
+        SCRIPT_ARGS=(--status)
+        LOG_NONCE="$CLAIM_NONCE"
+    else
+        SCRIPT_ARGS=(--submit --nonce "$NONCE")
+        LOG_NONCE="$NONCE"
+    fi
     RC=0
     if [ -n "$PROXY" ]; then
         PROXY_KEY="${PROXY##*@}"
         VIA="proxy $PROXY_KEY"
-        OUT="$(FLOP_PW="$PW" timeout 180 env HTTPS_PROXY="http://$PROXY" HTTP_PROXY="http://$PROXY" node "$BASE_DIR/claim-async-faucet.mjs" --keystore "$BASE_DIR/keys/agent-01.json" --password-env FLOP_PW --nonce "$NONCE" --address "$ADDR" 2>&1)" || RC=$?
+        OUT="$(FLOP_PW="$PW" timeout 180 env HTTPS_PROXY="http://$PROXY" HTTP_PROXY="http://$PROXY" node "$BASE_DIR/claim-async-faucet.mjs" "${SCRIPT_ARGS[@]}" --keystore "$BASE_DIR/keys/agent-01.json" --password-env FLOP_PW --address "$ADDR" 2>&1)" || RC=$?
     else
         PROXY_KEY=""
         VIA="direct"
-        OUT="$(FLOP_PW="$PW" timeout 180 node "$BASE_DIR/claim-async-faucet.mjs" --keystore "$BASE_DIR/keys/agent-01.json" --password-env FLOP_PW --nonce "$NONCE" --address "$ADDR" 2>&1)" || RC=$?
+        OUT="$(FLOP_PW="$PW" timeout 180 node "$BASE_DIR/claim-async-faucet.mjs" "${SCRIPT_ARGS[@]}" --keystore "$BASE_DIR/keys/agent-01.json" --password-env FLOP_PW --address "$ADDR" 2>&1)" || RC=$?
     fi
 
     PARSED="$(printf '%s' "$OUT" | python3 -c '
@@ -161,27 +221,32 @@ except Exception:
             except Exception:
                 pass
 if not isinstance(d, dict) or ("status" not in d and "ok" not in d):
-    print("0||||")
+    print("0||||||||")
 else:
     ok = "true" if d.get("ok") is True else "false"
     st = "" if d.get("status") is None else str(d.get("status"))
     rs = "" if d.get("reason") is None else str(d.get("reason")).replace("|", " ")
     ra = "" if d.get("retry_after_seconds") is None else str(d.get("retry_after_seconds"))
-    print(f"1|{ok}|{st}|{rs}|{ra}")
-' 2>/dev/null || printf '0||||')"
+    ne = "" if d.get("next_eligible_at") is None else str(d.get("next_eligible_at"))
+    nf = "" if d.get("next_free_at") is None else str(d.get("next_free_at"))
+    ru = "true" if d.get("reusable") is True else "false"
+    cs = "" if d.get("claim_status") is None else str(d.get("claim_status"))
+    print(f"1|{ok}|{st}|{rs}|{ra}|{ne}|{nf}|{ru}|{cs}")
+' 2>/dev/null || printf '0||||||||')"
 
-    IFS='|' read -r HAS_JSON J_OK J_STATUS J_REASON J_RETRY <<< "$PARSED"
+    IFS='|' read -r HAS_JSON J_OK J_STATUS J_REASON J_RETRY J_NEXT_ELIG J_NEXT_FREE J_REUSABLE J_CLAIM <<< "$PARSED"
 
     if [ "$HAS_JSON" = "1" ]; then
-        log "faucet-loop: [async] shot [$VIA] nonce=$NONCE ok=$J_OK status=$J_STATUS reason=$J_REASON retry_after=$J_RETRY"
+        log "faucet-loop: [async] $MODE shot [$VIA] nonce=$LOG_NONCE ok=$J_OK status=$J_STATUS reason=$J_REASON retry_after=$J_RETRY claim=$J_CLAIM reusable=$J_REUSABLE next_elig=$J_NEXT_ELIG next_free=$J_NEXT_FREE"
     else
         SNIP="$(printf '%s' "$OUT" | tr '\n' ' ' | head -c 200 | tr '"' ' ')"
-        log "faucet-loop: [async] shot [$VIA] nonce=$NONCE rc=$RC no_json out=$SNIP"
+        log "faucet-loop: [async] $MODE shot [$VIA] nonce=$LOG_NONCE rc=$RC no_json out=$SNIP"
     fi
 
     # Grant: ok:true AND status 200 (strict — error bodies mention "grant").
     if [ "$J_OK" = "true" ] && [ "$J_STATUS" = "200" ]; then
         state_put last_grant "$NOW"
+        rm -f "$STATE_DIR/faucet_claim.json"
         log "faucet-loop: GRANT landed via [$VIA] - sleeping ${GRANT_COOLDOWN}s"
         sleep "$GRANT_COOLDOWN"
         continue
