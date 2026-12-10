@@ -183,6 +183,56 @@ json.dump(known, open(dst, "w"), indent=2)
 print(f"recorded {len(ids)} channel id(s) for reclaim tracking")
 PY
 
+# --- Fallback (MISTAKES #33): the CLI sometimes dies or hangs before printing
+# JSON, leaving session.json empty — then the block above records nothing and
+# the channel is invisible to the loop's reclaim, so its escrow sits locked
+# until a manual audit (10 Dec 2026: five channels, 4.22 FLOP, found only by
+# auditing session dirs + flopscan tx history). If session.json holds no
+# channel id, recover it from the open tx in flopscan-txs-after.json via the
+# ChannelOpened / ForceOpenRequested event. Read-only chain query; silent
+# no-op on any failure (flopscan flap, RPC down, no open tx this session).
+if ! grep -qE '0x[0-9a-fA-F]{64}' "$OUT_DIR/session.json" 2>/dev/null; then
+  OPEN_TX=$(python3 - "$OUT_DIR/flopscan-txs-after.json" "$AGENT" <<'PY' 2>/dev/null || true
+import json, sys
+try: txs = json.load(open(sys.argv[1]))
+except Exception: raise SystemExit
+agent = sys.argv[2]
+best = None
+for t in (txs if isinstance(txs, list) else []):
+    m = str(t.get("method", ""))
+    if not (m.startswith("openChannel") or m == "forceOpen"): continue
+    if t.get("sender") != agent: continue
+    if t.get("success") is not True: continue
+    if not t.get("hash") or not t.get("blockHash"): continue
+    if best is None or (t.get("timestamp") or 0) > (best.get("timestamp") or 0):
+        best = t
+if best: print(best["hash"], best["blockHash"])
+PY
+)
+  if [ -n "$OPEN_TX" ]; then
+    set -- $OPEN_TX
+    timeout 90 node "$FLOP_DIR/find-channel-by-tx.mjs" "$1" "$AGENT" "$2" > "$OUT_DIR/.events.tmp" 2>/dev/null
+    python3 - "$OUT_DIR/.events.tmp" "$FLOP_DIR/state/known_channels.json" "$AGENT" <<'PY' 2>/dev/null || true
+import json, re, sys, time, os
+events_file, dst, agent = sys.argv[1], sys.argv[2], sys.argv[3]
+try: text = open(events_file, errors="ignore").read()
+except Exception: raise SystemExit
+m = re.search(r'(?:ChannelOpened|ForceOpenRequested) \["(0x[0-9a-fA-F]{64})",\s*"' + re.escape(agent) + r'"', text)
+if not m: raise SystemExit
+cid = m.group(1)
+known = []
+try: known = json.load(open(dst))
+except Exception: known = []
+if cid not in {k.get("id") for k in known}:
+    known.append({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", ""), "recovered_from": "wrapper-fallback:open-tx-event"})
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    json.dump(known, open(dst, "w"), indent=2)
+    print(f"fallback: recovered channel {cid} from open-tx event")
+PY
+    rm -f "$OUT_DIR/.events.tmp"
+  fi
+fi
+
 echo "CLI exit code: $RUN_EXIT (124 = timeout; settlement may still have landed — check flopscan-txs-after.json)"
 if [ -s "$OUT_DIR/flopscan-after.json" ]; then
   echo "Balance after: $(balance_flop "$OUT_DIR/flopscan-after.json") FLOP"
