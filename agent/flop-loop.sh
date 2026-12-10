@@ -670,7 +670,11 @@ reclaim_check() {
     return 0
   fi
   local out
-  out="$(cd "$BASE_DIR" && node reclaim-timeout.mjs --live 2>&1 | tail -6)"
+  # A hung reclaim must never stall the daemon: node can block forever
+  # on the WS connect (seen 10 Dec 2026 — reclaim hung 73 min at 10:22
+  # UTC, no cycle logged after, daemon wedged behind the $( ) subshell).
+  # timeout 180 kills a stuck reclaim; the cycle logs it and continues.
+  out="$(cd "$BASE_DIR" && timeout 180 node reclaim-timeout.mjs --live 2>&1 | tail -6)"
   log INFO "reclaim: $out"
 }
 
