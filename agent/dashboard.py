@@ -89,12 +89,25 @@ faucet = str(st.get('last_faucet_result', 'never attempted'))
 faucet_ok = "grant" in faucet.lower() and "no grant" not in faucet.lower() and "exhausted" not in faucet.lower()
 spend = str(st.get('last_spend_decision', 'none yet'))
 
-v_units = str(st.get('voucher_units', st.get('vouchers_streams_recent', 'unknown')))
+vd = st.get('voucher_detail') or {}
+# Last-good stream total: voucher_detail.json is only overwritten on a
+# good flopscan read, so its streams survive an Era-T flap. The live
+# /vouchers read can fail and leave voucher_units empty/"unknown" —
+# 10 Dec 2026 that made the header read "units / NONE YET" while the
+# table below still said 6.77. A failed read is "unknown", never "none".
+stream_total = 0.0
+for _s in (vd.get('streams') or []):
+    try:
+        stream_total += int(_s.get('totalUnits', '0')) / 1e18
+    except Exception:
+        pass
+v_units = str(st.get('voucher_units', 'unknown'))
 try:
     v_num = float(v_units)
 except Exception:
-    v_num = 0.0
-vd = st.get('voucher_detail') or {}
+    v_num = stream_total
+    v_units = f"{stream_total:.2f}" if stream_total > 0 else "unknown"
+pill_cls, pill_txt = ('ok', 'EARNED') if v_num > 0 else (('warn', 'UNKNOWN') if v_units == 'unknown' else ('warn', 'NONE YET'))
 stream_rows = ""
 for s in (vd.get('streams') or []):
     try:
@@ -190,7 +203,7 @@ th{{color:#8b949e}} .log{{background:#0d1117;border:1px solid #21262d;border-rad
 <p>Balance: <span class="big">{esc(st.get('balance_flop', 'unknown'))} FLOP</span>
 <span class="muted">(unknown = unread, never shown as zero)</span></p>
 <p>Vouchers earned: <span class="big">{esc(v_units)} units</span>
-<span class="pill {'ok' if v_num > 0 else 'warn'}">{'EARNED' if v_num > 0 else 'NONE YET'}</span></p>
+<span class="pill {pill_cls}">{pill_txt}</span></p>
 <table><tr><th>Source</th><th>Units</th><th>Mints</th><th>Blocks</th></tr>{stream_rows}</table>
 <p class="muted">Voucher streams on flopscan for the agent address. Counts in the old "streams / recent" form were {esc(st.get('vouchers_streams_recent', 'unknown'))}.</p>
 {econ_html}
