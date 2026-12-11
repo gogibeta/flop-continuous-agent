@@ -188,3 +188,12 @@ tmux new-session -d -s flop-dash-pub "cd /opt/flop-agent && python3 serve-dashbo
 - Faucet: https://faucet.flop.network
 - Explorer (this agent): https://testnet.flopscan.io/account/5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ
 - Altare console: https://console.altare.gg
+
+## MUST: claim the dashboard website — it shows everything
+After setup you **must** claim/set up the dashboard website (public
+domain + Basic Auth, see SETUP-ALTARE-A-Z step 8) and open it. It is
+the single place to see all things: next faucet claim time + live
+countdown, claim/refill status (spend gate, next action), refunds /
+reclaimed escrow, balance & vouchers, last session, cheapest offers,
+latest FLOP tweets, and live logs/telemetry tabs. Do not judge the
+agent from log files alone — check the website first.
