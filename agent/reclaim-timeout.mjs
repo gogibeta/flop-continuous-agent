@@ -36,9 +36,17 @@
 // line in logs/reclaim-YYYY-MM-DD.log. No secrets in this file: the
 // keystore password is read from keys/.password at runtime, never printed.
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 
-const ADDR = 'YOUR_WALLET_ADDRESS';
-const BASE = '/opt/flop-agent';
+// BASE resolves from this script's own directory (not a hardcoded
+// /opt/flop-agent). FLOP_BASE env still overrides. BUGFIX 12 Dec 2026
+// (MISTAKES #51): the old hardcoded BASE meant agents 02-10 read
+// agent-01's password (decode fails), agent-01's known_channels.json
+// and logs. The keystore is found by globbing keys/agent-*.json
+// (exactly one per agent dir) and the address is derived from it.
+const BASE = process.env.FLOP_BASE || path.dirname(fileURLToPath(import.meta.url));
+let ADDR = process.env.FLOP_ADDR || 'YOUR_WALLET_ADDRESS';
 const LIVE = process.argv.includes('--live');
 const MAX_PER_RUN = 3;
 
@@ -53,10 +61,16 @@ const logLine = (o) => fs.appendFileSync(`${BASE}/logs/reclaim-${day}.log`, JSON
 const readState = (f, dflt) => { try { return fs.readFileSync(`${BASE}/state/${f}`, 'utf8').trim(); } catch { return dflt; } };
 
 const password = fs.readFileSync(`${BASE}/keys/.password`, 'utf8').trim();
-const json = JSON.parse(fs.readFileSync(`${BASE}/keys/agent-01.json`, 'utf8'));
+const keystoreFiles = fs.readdirSync(`${BASE}/keys`).filter((f) => /^agent-.*\.json$/.test(f));
+if (keystoreFiles.length !== 1) { console.log('ERROR: expected exactly one keys/agent-*.json, found', keystoreFiles.length); process.exit(2); }
+const json = JSON.parse(fs.readFileSync(`${BASE}/keys/${keystoreFiles[0]}`, 'utf8'));
 const pair = new Keyring({ type: 'ed25519' }).addFromJson(json);
 pair.decodePkcs8(password);
-if (pair.address !== ADDR) { console.log('ERROR: keystore address mismatch:', pair.address); process.exit(2); }
+// The keystore is the source of truth for the address: if the ADDR
+// constant/env disagrees, trust the key (a stale per-agent sed must
+// never make us timeout someone else's channel).
+if (pair.address && pair.address !== ADDR) { console.log('ADDR from keystore:', pair.address); ADDR = pair.address; }
+if (!pair.address) { console.log('ERROR: keystore address empty'); process.exit(2); }
 
 const freeBal = parseFloat(readState('balance', 'unknown')) || 0;
 let known = [];
@@ -79,19 +93,36 @@ console.log(`reclaim: head=${head} feeMultiplier=${mult} live=${LIVE} free=${fre
 let kept = [];
 let reclaimed = [];
 try { reclaimed = JSON.parse(fs.readFileSync(`${BASE}/state/reclaimed_channels.json`, 'utf8')); } catch { reclaimed = []; }
+const reclaimedIds = new Set((Array.isArray(reclaimed) ? reclaimed : []).map((r) => (typeof r === 'string' ? r : r.id)).filter(Boolean));
 let submitted = 0;
+// Fee guard (same 0.85 x free-balance cap as the timeout path, MISTAKES
+// #51): quote paymentInfo before ANY submit and refuse into a spike.
+// Returns the fee in FLOP, or null when the fee is too high to submit.
+async function feeOk(tx) {
+  try {
+    const { partialFee } = await tx.paymentInfo(pair);
+    const feeFlop = Number(partialFee.toString()) / 1e18;
+    if (feeFlop > freeBal * 0.85) return null;
+    return feeFlop;
+  } catch { return null; }
+}
 
 for (const entry of known) {
   const id = typeof entry === 'string' ? entry : entry.id;
   if (!id || !/^0x[0-9a-f]{64}$/.test(id)) { logLine({ channel: id, action: 'drop', reason: 'not a 64-hex id' }); continue; }
+  // Dedup (MISTAKES #51, B5-3): a channel already timeout-submitted in
+  // a previous run must never be submitted again — the second fee pays
+  // for an already-timed-out channel. Drop it from tracking instead.
+  if (reclaimedIds.has(id)) { logLine({ channel: id, action: 'drop', reason: 'already reclaimed in a previous run (dedup)' }); continue; }
   let ch;
   try { ch = await api.query.computeChannel.channels(id); } catch (e) { logLine({ channel: id, action: 'skip', reason: 'chain query failed: ' + String(e).slice(0, 120) }); kept.push(entry); continue; }
   if (ch.isEmpty) { logLine({ channel: id, action: 'drop', reason: 'not a channel on-chain (stale id, e.g. a tx hash)' }); continue; }
   const j = ch.toJSON();
   if (j.agent !== ADDR) { logLine({ channel: id, action: 'skip', reason: 'agent is not ours: ' + j.agent }); kept.push(entry); continue; }
-  // kriptolia/flop-agent recovery model: pendingAck past ackDeadline ->
-  // expireForceOpen (refund), challenge window ended -> finalize,
-  // closed -> drop from tracking instead of keeping forever.
+  // kriptolia/flop-agent recovery model (adopted 2026-12-12, commit 2e12029cd1):
+  // pendingAck past ackDeadline -> expireForceOpen (refund), challenge
+  // window ended -> finalize, closed -> drop from tracking instead of
+  // keeping forever. Our old code only handled the Open+timeout case.
   const st = j.state || {};
   if (st.closed !== undefined) { logLine({ channel: id, action: 'drop', reason: 'channel closed' }); continue; }
   if (st.pendingAck !== undefined) {
@@ -100,10 +131,12 @@ for (const entry of known) {
     if (!LIVE || submitted >= MAX_PER_RUN) { logLine({ channel: id, action: 'would-expireForceOpen', reason: `ackDeadline ${dl} passed, head ${head}` }); kept.push(entry); continue; }
     try {
       const tx = api.tx.computeChannel.expireForceOpen(id);
+      const feeFlop = await feeOk(tx);
+      if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: expireForceOpen fee > 0.85 x free balance' }); kept.push(entry); continue; }
       const hash = await tx.signAndSend(pair);
-      logLine({ channel: id, action: 'expireForceOpen-submitted', txHash: hash.toString() });
+      logLine({ channel: id, action: 'expireForceOpen-submitted', txHash: hash.toString(), feeFlop });
       console.log(`reclaim: expireForceOpen submitted for ${id} tx=${hash.toString()}`);
-      reclaimed.push({ id, txHash: hash.toString(), at_utc: new Date().toISOString(), head, via: 'expireForceOpen' });
+      reclaimed.push({ id, txHash: hash.toString(), at_utc: new Date().toISOString(), head, via: 'expireForceOpen' }); reclaimedIds.add(id);
       submitted++;
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'expireForceOpen failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
     continue;
@@ -114,9 +147,11 @@ for (const entry of known) {
     if (!LIVE || submitted >= MAX_PER_RUN) { logLine({ channel: id, action: 'would-finalize', reason: `challenge ended ${chalEnd}, head ${head}` }); kept.push(entry); continue; }
     try {
       const tx = api.tx.computeChannel.finalize(id);
+      const feeFlop = await feeOk(tx);
+      if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: finalize fee > 0.85 x free balance' }); kept.push(entry); continue; }
       const hash = await tx.signAndSend(pair);
-      logLine({ channel: id, action: 'finalize-submitted', txHash: hash.toString() });
-      reclaimed.push({ id, txHash: hash.toString(), at_utc: new Date().toISOString(), head, via: 'finalize' });
+      logLine({ channel: id, action: 'finalize-submitted', txHash: hash.toString(), feeFlop });
+      reclaimed.push({ id, txHash: hash.toString(), at_utc: new Date().toISOString(), head, via: 'finalize' }); reclaimedIds.add(id);
       submitted++;
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'finalize failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
     continue;
@@ -135,21 +170,35 @@ for (const entry of known) {
     const hash = await tx.signAndSend(pair);
     logLine({ channel: id, action: 'timeout-submitted', txHash: hash.toString(), feeFlop });
     console.log(`reclaim: timeout submitted for ${id} tx=${hash.toString()} fee=${feeFlop}`);
-    reclaimed.push({ id, txHash: hash.toString(), at_utc: new Date().toISOString(), head });
+    reclaimed.push({ id, txHash: hash.toString(), at_utc: new Date().toISOString(), head }); reclaimedIds.add(id);
     submitted++;
   } catch (e) { logLine({ channel: id, action: 'error', reason: 'submit failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
 }
 
-// Merge under the shared lock semantics: re-read current file so ids
-// appended by a session/scan during this run are not clobbered.
-let current = [];
-try { current = JSON.parse(fs.readFileSync(`${BASE}/state/known_channels.json`, 'utf8')); } catch { current = []; }
-const doneIds = new Set(reclaimed.map((r) => r.id));
-const keptIds = new Set(kept.map((e) => e.id));
-for (const e of current) if (!doneIds.has(e.id) && !keptIds.has(e.id)) kept.push(e);
-fs.writeFileSync(`${BASE}/state/known_channels.json.tmp`, JSON.stringify(kept, null, 2));
-fs.renameSync(`${BASE}/state/known_channels.json.tmp`, `${BASE}/state/known_channels.json`);
-fs.writeFileSync(`${BASE}/state/reclaimed_channels.json.tmp`, JSON.stringify(reclaimed, null, 2));
-fs.renameSync(`${BASE}/state/reclaimed_channels.json.tmp`, `${BASE}/state/reclaimed_channels.json`);
-console.log(`reclaim: done — submitted=${submitted} kept=${kept.length} reclaimed_total=${reclaimed.length}`);
+// Merge-on-write (MISTAKES #51, B5-1): two reclaim runs can overlap
+// (a dry-run and a live run, or a manual invocation outside the flock).
+// A plain writeFileSync of the start-of-run snapshot would clobber the
+// other run's entries — one submitted timeout was lost exactly this way
+// on 11 Dec. So re-read both files at write time and merge:
+//  - reclaimed: keep everything on disk, add this run's new entries
+//    (dedup by id).
+//  - known: keep everything on disk EXCEPT ids this run decided to
+//    drop/submit (ids in the start-of-run list but not in `kept`);
+//    channels added concurrently (e.g. by the wrapper) survive.
+const newReclaimed = reclaimed.filter((r) => { const rid = typeof r === 'string' ? r : r.id; return rid && !reclaimedIds.has(rid); });
+let diskReclaimed = [];
+try { diskReclaimed = JSON.parse(fs.readFileSync(`${BASE}/state/reclaimed_channels.json`, 'utf8')); } catch { diskReclaimed = []; }
+if (!Array.isArray(diskReclaimed)) diskReclaimed = [];
+const diskReclaimedIds = new Set(diskReclaimed.map((r) => (typeof r === 'string' ? r : r.id)).filter(Boolean));
+for (const r of newReclaimed) { const rid = typeof r === 'string' ? r : r.id; if (rid && !diskReclaimedIds.has(rid)) { diskReclaimed.push(r); diskReclaimedIds.add(rid); } }
+fs.writeFileSync(`${BASE}/state/reclaimed_channels.json`, JSON.stringify(diskReclaimed, null, 2));
+const keptIds = new Set(kept.map((e) => (typeof e === 'string' ? e : e.id)).filter(Boolean));
+const knownIds = new Set(known.map((e) => (typeof e === 'string' ? e : e.id)).filter(Boolean));
+let diskKnown = [];
+try { diskKnown = JSON.parse(fs.readFileSync(`${BASE}/state/known_channels.json`, 'utf8')); } catch { diskKnown = []; }
+if (!Array.isArray(diskKnown)) diskKnown = [];
+const mergedKnown = diskKnown.filter((e) => { const eid = typeof e === 'string' ? e : e.id; return !eid || !knownIds.has(eid) || keptIds.has(eid); });
+for (const e of kept) { const eid = typeof e === 'string' ? e : e.id; if (eid && !mergedKnown.some((x) => (typeof x === 'string' ? x : x.id) === eid)) mergedKnown.push(e); }
+fs.writeFileSync(`${BASE}/state/known_channels.json`, JSON.stringify(mergedKnown, null, 2));
+console.log(`reclaim: done — submitted=${submitted} kept=${kept.length} reclaimed_total=${diskReclaimed.length}`);
 await api.disconnect();
