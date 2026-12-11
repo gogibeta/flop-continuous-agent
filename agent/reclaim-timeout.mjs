@@ -37,7 +37,7 @@
 // keystore password is read from keys/.password at runtime, never printed.
 import fs from 'node:fs';
 
-const ADDR = '5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ';
+const ADDR = 'YOUR_WALLET_ADDRESS';
 const BASE = '/opt/flop-agent';
 const LIVE = process.argv.includes('--live');
 const MAX_PER_RUN = 3;

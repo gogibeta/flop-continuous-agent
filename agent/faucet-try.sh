@@ -11,7 +11,7 @@
 # was also hardcoded to 2026-12-09 — now uses the current UTC date.
 cd /opt/flop-agent
 PW=$(cat keys/.password)
-ADDR=5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ
+ADDR=YOUR_WALLET_ADDRESS
 LOG="/opt/flop-agent/logs/faucet-try-$(date -u +%Y-%m-%d).log"
 : > "$LOG"
 for i in 1 2 3 4 5 6; do

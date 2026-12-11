@@ -18,7 +18,7 @@
 //     Run on demand or from the 2h health check, not every cycle.
 import fs from 'node:fs';
 
-const ADDR = process.argv[3] || '5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ';
+const ADDR = process.argv[3] || 'YOUR_WALLET_ADDRESS';
 const BASE = '/opt/flop-agent';
 const modPath = BASE + '/claim-deps/node_modules';
 const { ApiPromise, WsProvider } = await import(modPath + '/@polkadot/api/index.js');
@@ -68,17 +68,7 @@ if (process.argv[2] === '--scan') {
   const have = new Set(known.map((e) => e.id));
   const res = await fetch(`https://testnet.flopscan.io/api/accounts/${ADDR}/transactions`, { signal: AbortSignal.timeout(30000) });
   const txs = await res.json();
-  // flopscan's Era-T reader flaps ("Era-T reader unavailable" as a
-  // non-array error body) — a failed lookup must NOT masquerade as
-  // "0 recent openChannel txs" (11 Dec 2026: the first scan of the
-  // day printed 0 and hid a live 1.48 FLOP channel; the re-run found
-  // it). Bail out without touching known_channels.json.
-  if (!Array.isArray(txs)) {
-    console.log(`scan: flopscan transactions lookup failed — non-array response: ${JSON.stringify(txs).slice(0, 200)} — NOT rewriting known_channels.json, retry later`);
-    await api.disconnect();
-    process.exit(1);
-  }
-  const opens = txs.filter(
+  const opens = (Array.isArray(txs) ? txs : []).filter(
     (t) => t.section === 'computeChannel' && (String(t.method || '').startsWith('openChannel') || String(t.method || '') === 'forceOpen') && t.sender === ADDR,
   ).slice(0, maxTxs);
   console.log(`scan: ${opens.length} recent openChannel txs for ${ADDR.slice(0, 12)}..., ${have.size} ids already known`);

@@ -15,8 +15,8 @@
 #   and open fee <= 1.0, else cheapest flopmesh offer <= 1.5 FLOP.
 #   Balance must cover escrow+fee+1.2 reserve (pre-check never removed).
 export FLOP_DIR=/opt/flop-agent
-export AGENT=5Fzp5JkTSJHCneHdZrKNvxs3LCxwuwgjhWpsTDWVm2GraPDJ
-export DID=did:key:z6MkrANh2s5ZQy15SfzhDk2zRC4w2M14UvZV58bM54MTaGAT
+export AGENT=YOUR_WALLET_ADDRESS
+export DID=YOUR_DID
 export KEYSTORE=/opt/flop-agent/keys/agent-01.json
 export PASSWORD_FILE=/opt/flop-agent/keys/.password
 export CLI=/opt/flop-agent/cli/node_modules/.bin/flop

@@ -4,8 +4,8 @@
 # What it does, every cycle (default 120s, see LOOP_INTERVAL_SECS):
 #   1. Verify the IMPORTED identities (never creates a wallet/DID):
 #      keystore ~/workspace/flop-testnet/keys/agent-01.json,
-#      SS58 5Fzp5JkTSJHCneHdZrKNvxs3LCxwuwgjhWpsTDWVm2GraPDJ,
-#      DID did:key:z6MkrANh2s5ZQy15SfzhDk2zRC4w2M14UvZV58bM54MTaGAT,
+#      SS58 YOUR_WALLET_ADDRESS,
+#      DID YOUR_DID,
 #      spending wallet created on-chain 26 Nov 2026 (caps 50/day, 5/tx).
 #   2. Balance check (flopscan API, CLI fallback). Unknown is logged as
 #      unknown, never as zero.
@@ -74,8 +74,8 @@ DASH_DIR="${DASH_DIR:-$BASE_DIR/dashboard}"
 mkdir -p "$STATE_DIR" "$LOG_DIR" "$DASH_DIR"
 
 # --- config (env overrides; see config.env.example) ---
-AGENT="${AGENT:-5Fzp5JkTSJHCneHdZrKNvxs3LCxwuwgjhWpsTDWVm2GraPDJ}"
-DID="${DID:-did:key:z6MkrANh2s5ZQy15SfzhDk2zRC4w2M14UvZV58bM54MTaGAT}"
+AGENT="${AGENT:-YOUR_WALLET_ADDRESS}"
+DID="${DID:-YOUR_DID}"
 KEYSTORE="${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}"
 PASSWORD_FILE="${PASSWORD_FILE:-$FLOP_DIR/keys/.password}"
 SPENDING_WALLET_TX="${SPENDING_WALLET_TX:-}"
@@ -1016,7 +1016,14 @@ status = {
   "cheapest_offers": readj("../state/cheapest.json", {}),
   "dry_run": "$DRY_RUN",
   "explorer": "https://testnet.flopscan.io/account/$AGENT",
-  "altare_server": "hfsdfi (id f49eea88-e16a-4fff-85cf-2860680da218, shortId f4a27058, nl-ams03 Amsterdam) — deployed 2026-12-11",
+  "altare_server": "YOUR_SERVER_NAME (id YOUR_SERVER_ID, shortId YOUR_SHORT_ID, YOUR_NODE)",
+  "mintfleet": readj("../state/mintfleet-lookup.json", {}),
+  "reclaimed_channels": readj("../state/reclaimed_channels.json", []),
+  "known_channels": readj("../state/known_channels.json", []),
+  "spend_count_today": read("../state/spend_count_today", "0"),
+  "last_grant_epoch": read("../state/last_grant", ""),
+  "faucet_blocked_until_epoch": read("../state/faucet_blocked_until", ""),
+  "proxy_cooldowns": readj("../state/proxy_cooldowns.json", {}),
 }
 json.dump(status, open(sys.argv[1], "w"), indent=2)
 PY
@@ -1032,7 +1039,7 @@ PY
     echo "- Last spend decision: $(state_get last_spend_decision)"
     echo "- Cheapest offers <= ${SPEND_MAX_ESCROW_FLOP} FLOP: $(cat "$STATE_DIR/cheapest.json" 2>/dev/null | head -c 500)"
     echo "- Explorer: https://testnet.flopscan.io/account/$AGENT"
-    echo "- Altare server: hfsdfi (nl-ams03) — verify running via SSH/console"
+    echo "- Altare server: YOUR_SERVER_NAME (YOUR_NODE) — verify running via SSH/console"
   } > "$DAILY_FILE"
   python3 "$BASE_DIR/dashboard.py" "$STATUS_FILE" "$DASH_DIR/index.html" "$LOG_FILE" 2>/dev/null \
     || log WARN "dashboard: generation failed (dashboard.py missing?)"
