@@ -8,23 +8,42 @@
 //   Exits 0 with the grant (amount + txHash) on success; exits 1 otherwise.
 //   Safe to run daily: the faucet enforces 10 FLOP / 24h per address.
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 
-const ADDR = 'YOUR_WALLET_ADDRESS';
-const DID = 'YOUR_DID';
+// BASE resolves from this script's own directory (not a hardcoded
+// /opt/flop-agent). FLOP_BASE env still overrides. BUGFIX 12 Dec 2026
+// (MISTAKES #50): the old hardcoded /opt/flop-agent/ paths meant agents
+// 02-10 read agent-01's claim-deps, agent-01's password, and
+// /opt/flop-agent/keys/agent-02.json (which does not exist) — method (a)
+// crashed with ENOENT on every call for all 9 friends. The keystore is
+// found by globbing keys/agent-*.json (exactly one per agent dir), and
+// the address is derived from the keystore itself, so the file works
+// for any agent with no per-agent sed needed for paths.
+const BASE = process.env.FLOP_BASE || path.dirname(fileURLToPath(import.meta.url));
+const ADDR_DEFAULT = 'YOUR_WALLET_ADDRESS';
+const DID_DEFAULT = 'YOUR_DID';
+let ADDR = process.env.FLOP_ADDR || ADDR_DEFAULT;
+let DID = process.env.FLOP_DID || DID_DEFAULT;
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
 const ROOM = 'flop-testnet-faucet';
 const BOT_DID = 'did:key:z6MktjwdcBkwC6xo9wi4KY4ckWvn1GQHdQ1qzkaZtWqHAoxs';
 const FAUCET = 'https://faucet.flop.network';
 
-const modPath = '/opt/flop-agent/claim-deps/node_modules';
+const modPath = `${BASE}/claim-deps/node_modules`;
 const { Keyring } = await import(modPath + '/@polkadot/keyring/index.js');
 const { cryptoWaitReady } = await import(modPath + '/@polkadot/util-crypto/index.js');
 await cryptoWaitReady();
 
-const password = fs.readFileSync('/opt/flop-agent/keys/.password', 'utf8').trim();
-const json = JSON.parse(fs.readFileSync('/opt/flop-agent/keys/agent-01.json', 'utf8'));
+const password = fs.readFileSync(`${BASE}/keys/.password`, 'utf8').trim();
+const keystoreFiles = fs.readdirSync(`${BASE}/keys`).filter((f) => /^agent-.*\.json$/.test(f));
+if (keystoreFiles.length !== 1) { console.log('ERROR: expected exactly one keys/agent-*.json, found', keystoreFiles.length); process.exit(1); }
+const json = JSON.parse(fs.readFileSync(`${BASE}/keys/${keystoreFiles[0]}`, 'utf8'));
 const pair = new Keyring({ type: 'ed25519' }).addFromJson(json);
 pair.decodePkcs8(password);
+// The keystore is the source of truth for the address: if the ADDR
+// constant/env disagrees (e.g. a stale per-agent sed), trust the key.
+if (pair.address && pair.address !== ADDR) { console.log('ADDR from keystore:', pair.address); ADDR = pair.address; }
 console.log('signer address:', pair.address);
 
 const b64url = (bytes) => Buffer.from(bytes).toString('base64')
