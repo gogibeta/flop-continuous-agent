@@ -4,12 +4,12 @@
 # What it does, every cycle (default 120s, see LOOP_INTERVAL_SECS):
 #   1. Verify the IMPORTED identities (never creates a wallet/DID):
 #      keystore ~/workspace/flop-testnet/keys/agent-01.json,
-#      SS58 YOUR_WALLET_ADDRESS,
-#      DID YOUR_DID,
+#      SS58 5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ,
+#      DID did:key:z6MkruSoTXAiQkzv3CcYWWLzy22RfNs6s5VViDPxtX3SbKV5,
 #      spending wallet created on-chain 26 Nov 2026 (caps 50/day, 5/tx).
-#   2. Balance check (flopscan API, CLI fallback). Unknown is logged as
-#      unknown, never as zero.
-#   3. Voucher check (flopscan /vouchers).
+#   2. Balance check (flopscan API, CLI fallback, MintFleet lookup
+#      fallback). Unknown is logged as unknown, never as zero.
+#   3. Voucher check (flopscan /vouchers, MintFleet lookup fallback).
 #   4. Faucet attempt, on a retry schedule through the day (see below).
 #   5. Offer scan: flopmesh offers + community live-pick + mailbox offers.
 #   6. Spend PLANNING only, unless CONFIRM_SPEND=yes AND an explicit
@@ -74,14 +74,15 @@ DASH_DIR="${DASH_DIR:-$BASE_DIR/dashboard}"
 mkdir -p "$STATE_DIR" "$LOG_DIR" "$DASH_DIR"
 
 # --- config (env overrides; see config.env.example) ---
-AGENT="${AGENT:-YOUR_WALLET_ADDRESS}"
-DID="${DID:-YOUR_DID}"
+AGENT="${AGENT:-5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ}"
+DID="${DID:-did:key:z6MkruSoTXAiQkzv3CcYWWLzy22RfNs6s5VViDPxtX3SbKV5}"
 KEYSTORE="${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}"
 PASSWORD_FILE="${PASSWORD_FILE:-$FLOP_DIR/keys/.password}"
-SPENDING_WALLET_TX="${SPENDING_WALLET_TX:-}"
+SPENDING_WALLET_TX="${SPENDING_WALLET_TX:-0xa4b422094620900430f5b21a0f3ac005c89862b41cc309f435a5a1cec6d47852}"
 CLI="${CLI:-$FLOP_DIR/cli/node_modules/.bin/flop}"
 CLAIM_SCRIPT="${CLAIM_SCRIPT:-$FLOP_DIR/claim-agent-faucet.mjs}"
 SETTLED_WRAPPER="${SETTLED_WRAPPER:-$FLOP_DIR/run-settled-session.sh}"
+MINTFLEET_HELPER="${MINTFLEET_HELPER:-$BASE_DIR/mintfleet-lookup.sh}"
 # Cycle interval in SECONDS. 30s is the repo-safe minimum (mattdreams/qlue:
 # >=30s + jitter between faucet tries; the vibeman browser tool polls
 # every 8-14s, but that rate is more aggressive than every repo and risks
@@ -103,13 +104,14 @@ SPEND_MAX_ESCROW_FLOP="${SPEND_MAX_ESCROW_FLOP:-1.5}"
 # the floor. Never below 0.6.
 SPEND_METHOD="${SPEND_METHOD:-offer}"
 FEE_MAX_FLOP="${FEE_MAX_FLOP:-1.0}"
-MIN_FREE_RESERVE_FLOP="${MIN_FREE_RESERVE_FLOP:-0.3}"
-# Bootstrap reserve (2026-12-11): first faucet grant is only 1 FLOP and
-# the 10 FLOP refill needs a settled spend first, so the proven 1.2
-# reserve (tuned for a wallet already holding 10) deadlocks a fresh
-# wallet: balance 1.0 can never cover escrow+fee+1.2. While balance is
-# under 3 FLOP the effective reserve is 0.05; at/above 3 the full
-# reserve applies again.
+MIN_FREE_RESERVE_FLOP="${MIN_FREE_RESERVE_FLOP:-1.2}"
+# Bootstrap reserve (2026-12-11, friend's fresh-wallet deploy): the first
+# faucet grant is only 1 FLOP and the 10 FLOP refill needs a settled spend
+# first, so the proven 1.2 reserve (tuned for a wallet already holding 10)
+# deadlocks a fresh wallet: balance 1.0 can never cover escrow+fee+1.2.
+# While balance is under 3 FLOP the effective reserve is 0.05; at/above 3
+# the full reserve applies again. Our wallet holds 11 FLOP, so this is a
+# no-op for us — it only helps a fresh wallet (and friends) bootstrap.
 effective_reserve() { # $1 = balance
   python3 -c 'import sys; bal=float(sys.argv[1]) if sys.argv[1] not in ("","unknown") else 0; res=float(sys.argv[2]); print(0.05 if bal < 3 else res)' "$1" "$MIN_FREE_RESERVE_FLOP" 2>/dev/null || echo "$MIN_FREE_RESERVE_FLOP"
 }
@@ -121,7 +123,7 @@ effective_reserve() { # $1 = balance
 # escrow + fee + 1.2 reserve, so the cap cannot drain the wallet.
 # The pre-check must NEVER be removed (a box edit did so on 10 Dec and
 # broke offer picking). Lower only with the user's yes.
-MAX_SPENDS_PER_DAY="${MAX_SPENDS_PER_DAY:-24}"
+MAX_SPENDS_PER_DAY="${MAX_SPENDS_PER_DAY:-12}"
 # Chain RPC endpoint. The network's own wss://testnet.flop.network
 # 429s ("Too many connections") from wowo's shared Altare egress IP
 # 23.109.214.191 — verified 10 Dec 2026: three WS handshake tests
@@ -136,6 +138,13 @@ MAX_SPENDS_PER_DAY="${MAX_SPENDS_PER_DAY:-24}"
 FLOP_RPC_URL="${FLOP_RPC_URL:-wss://flop-testnet-rpc.publicnode.com}"
 DRY_RUN="${DRY_RUN:-0}"
 CONFIRM_SPEND="${CONFIRM_SPEND:-no}"
+# Long-form output prompts (11 Dec 2026, neko_smg: long-output inference;
+# working point corrected 11 Dec from the friend's fresh-wallet deploy,
+# docs/LESSONS-2026-12-11.md: ~3500-word prompts hang miner close and
+# strand escrow, and --max-tokens 4096 makes every offer session fail
+# matching. The working point is ~1200 words with MAX_TOKENS=1536 and
+# escrow ~0.9 — long enough to earn on compute, short enough to settle.
+# Under the old formula the session earns its escrow either way.
 PROMPT_POOL=(
   "Write a comprehensive ~1200-word technical analysis of state-channel settlement and off-chain payment-channel architectures in decentralized inference networks. Cover cryptographic commitment schemes, HTLC and voucher-based metering, dispute-resolution windows, on-chain finality vs. off-chain throughput trade-offs, griefing and liveness attack vectors, and concrete mitigation strategies."
   "Write a comprehensive ~1200-word technical analysis of verifiable compute and deterministic inference metering in peer-to-peer GPU and LLM networks. Cover token-level accounting, cryptographic attestation vs. optimistic verification, latency and overhead trade-offs, Sybil and collusive-miner defenses, dynamic fee markets, and incentive alignment."
@@ -231,7 +240,7 @@ m=re.search(r"free\s+(\d+)", s)
 print(f"{int(m.group(1))/1e18:.6f}" if m else "unknown")' 2>/dev/null || echo unknown
 }
 balance_check() {
-  local raw bal="unknown" cli_bal=""
+  local raw bal="unknown" cli_bal="" bal_source="flopscan"
   raw="$(fetch_json "https://testnet.flopscan.io/api/accounts/$AGENT")"
   if [ -n "$raw" ]; then
     bal="$(echo "$raw" | python3 -c 'import json,sys
@@ -243,6 +252,7 @@ except Exception: print("unknown")' 2>/dev/null)"
   if [ "$bal" = "unknown" ] && [ -x "$CLI" ]; then
     bal="$(cli_balance)"
     [ -n "$bal" ] || bal="unknown"
+    [ "$bal" != "unknown" ] && bal_source="cli"
   elif [ "$bal" = "0.000000" ] && [ -x "$CLI" ]; then
     # flopscan's Era-T reader flaps: it returned a zero balance for this
     # funded account on 9 Dec 07:10 IST while the CLI still read
@@ -250,11 +260,27 @@ except Exception: print("unknown")' 2>/dev/null)"
     # otherwise the read is unknown — never a shown-as-zero balance.
     cli_bal="$(cli_balance)"
     if [ "$cli_bal" = "0.000000" ]; then bal="0.000000"
-    elif [ -n "$cli_bal" ] && [ "$cli_bal" != "unknown" ]; then bal="$cli_bal"
+    elif [ -n "$cli_bal" ] && [ "$cli_bal" != "unknown" ]; then bal="$cli_bal"; bal_source="cli"
     else bal="unknown"; fi
   fi
+  # MintFleet cross-check + fallback (I1, 11 Dec 2026): when flopscan
+  # worked and MintFleet agrees, nothing extra is logged; a mismatch
+  # is a WARN and flopscan stays authoritative — a good flopscan read
+  # is never overwritten by the lookup. When flopscan AND the CLI both
+  # failed, the lookup supplies the balance instead of "unknown".
+  local mf_bal
+  mf_bal="$(state_get mintfleet_balance)"
+  if [ "$bal" != "unknown" ] && echo "$mf_bal" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+    if [ "$(python3 -c 'import sys; print(1 if abs(float(sys.argv[1])-float(sys.argv[2])) > 0.001 else 0)' "$bal" "$mf_bal" 2>/dev/null || echo 0)" = "1" ]; then
+      log WARN "balance: flopscan ($bal) vs mintfleet ($mf_bal) mismatch — trusting flopscan"
+    fi
+  elif [ "$bal" = "unknown" ] && echo "$mf_bal" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+    bal="$mf_bal"; bal_source="mintfleet"
+    log INFO "balance: flopscan + CLI failed — using mintfleet fallback $bal FLOP"
+  fi
   state_put balance "$bal"
-  log INFO "balance: free=$bal FLOP (source: flopscan, CLI fallback; unknown means unread, not zero)"
+  state_put balance_source "$bal_source"
+  log INFO "balance: free=$bal FLOP (source: $bal_source; unknown means unread, not zero)"
   echo "$bal"
 }
 voucher_check() {
@@ -305,14 +331,76 @@ except Exception: pass' "$STATE_DIR/voucher_detail.json" 2>/dev/null || true
   # string and made the dashboard header read "units / NONE YET" while
   # the stream table below still said 6.77 (10 Dec 2026). Keep last
   # good instead; a failed read is unknown, never zero/none.
+  # MintFleet fallback (I1, 11 Dec 2026): if the flopscan parse failed,
+  # the lookup supplies the total instead of keeping last-good
+  # silently. The #30 rule stands — the recorded total is overwritten
+  # only on a numeric parse, from either source. flopscan stays
+  # authoritative: when both worked, a mismatch is a WARN, never a
+  # silent overwrite.
   units="$(echo "$v" | awk '{print $3}')"
-  if echo "$units" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+  local mf_v
+  mf_v="$(state_get mintfleet_vouchers)"
+  if ! echo "$units" | grep -qE '^[0-9]+(\.[0-9]+)?$' && echo "$mf_v" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+    state_put voucher_units "$mf_v"
+    state_put voucher_source "mintfleet"
+    log INFO "vouchers: flopscan read failed — using mintfleet fallback $mf_v units"
+  elif echo "$units" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
     state_put vouchers "$v"
     state_put voucher_units "$units"
+    state_put voucher_source "flopscan"
+    if echo "$mf_v" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+      if [ "$(python3 -c 'import sys; print(1 if abs(float(sys.argv[1])-float(sys.argv[2])) > 0.01 else 0)' "$units" "$mf_v" 2>/dev/null || echo 0)" = "1" ]; then
+        log WARN "vouchers: flopscan ($units) vs mintfleet ($mf_v) mismatch — trusting flopscan"
+      fi
+    fi
   else
     log INFO "vouchers: read failed (v=$v) — keeping last good total $(state_get voucher_units)"
+    state_put voucher_source "unknown"
   fi
   log INFO "vouchers: flopscan streams/recent counts + units=$v (empty = none recorded on agent address; a session is judged by the unit delta, never by CLI stdout)"
+}
+
+# --- MintFleet second source (I1/I2, 11 Dec 2026) ---
+# flopscan flaps ("Era-T reader unavailable") and a failed voucher read
+# once wiped the recorded total (#30). MintFleet's lookup
+# (flop.mintfleet.app/api/lookup) agrees with flopscan when both work
+# (verified live 11 Dec 02:20 IST: freeFlop 2.1461, agentVoucher 6.77).
+# One fetch per cycle, 10s timeout, never stalls the loop; a failure
+# keeps the last-good cache. flopscan stays authoritative: the lookup
+# only supplies numbers when flopscan (and the CLI) fail, and a
+# mismatch between the two is logged, never silently resolved.
+mintfleet_check() {
+  [ -x "$MINTFLEET_HELPER" ] || return 0
+  local out
+  out="$("$MINTFLEET_HELPER" 2>/dev/null || echo unknown)"
+  if [ "$out" = "unknown" ] || [ -z "$out" ]; then
+    log WARN "mintfleet: lookup fetch failed — keeping last-good cache"
+    return 0
+  fi
+  local mf_bal mf_v mf_refill mf_action
+  mf_bal="$(echo "$out" | awk '{print $1}')"
+  mf_v="$(echo "$out" | awk '{print $2}')"
+  mf_refill="$(echo "$out" | awk '{print $3}')"
+  mf_action="$(echo "$out" | awk '{print $4}')"
+  echo "$mf_bal" | grep -qE '^[0-9]+(\.[0-9]+)?$' && state_put mintfleet_balance "$mf_bal"
+  echo "$mf_v" | grep -qE '^[0-9]+(\.[0-9]+)?$' && state_put mintfleet_vouchers "$mf_v"
+  [ -n "$mf_refill" ] && state_put mintfleet_refill_unlocked "$mf_refill"
+  [ -n "$mf_action" ] && state_put mintfleet_next_action "$mf_action"
+  state_put mintfleet_updated "$(now_epoch)"
+  log INFO "mintfleet: lookup free=$mf_bal vouchers=$mf_v refill_unlocked=$mf_refill next_action=$mf_action"
+}
+
+mintfleet_miner_note() { # $1=miner SS58 — informational only, never blocks a pick
+  [ -x "$MINTFLEET_HELPER" ] || return 0
+  [ -n "${1:-}" ] || return 0
+  local note
+  note="$("$MINTFLEET_HELPER" --miner "$1" "$STATE_DIR/mintfleet-miners.json" 2>/dev/null || echo unknown)"
+  case "$note" in
+    ready*) log INFO "mintfleet: miner $1 in ready fleet ($note) — informational only, pick unchanged" ;;
+    not-ready*) log INFO "mintfleet: miner $1 in fleet but not ready ($note) — informational only, pick unchanged" ;;
+    not-in-fleet) log INFO "mintfleet: miner $1 not in MintFleet ready fleet (different fleet) — informational only" ;;
+    *) : ;; # unknown: fetch failed — skip silently, never stall the loop
+  esac
 }
 
 # --- 4. faucet — CONTINUOUS scanning, not windows ---
@@ -460,27 +548,8 @@ offer_scan() {
   # qwen3-8b at flop=1 (it returns a help doc / a 3.5 FLOP minimum,
   # above the 1.5 escrow cap), so the 8b pick URL left the force path
   # dead. 4b serves at 0.9 escrow and returns waiting/in_progress.
-  # Funded mode (balance >= 5.6, qlueID toolkit method 2026-12-11):
-  # picker 14B at 3.5 FLOP escrow via force — voucher ~1/FLOP spent,
-  # 2-3 such sessions/day is the sustainable rhythm on 10/day faucet.
-  # Bootstrap mode keeps 4b at flop=1 (0.9 escrow).
-  local pick_bal; pick_bal="$(state_get balance)"
-  if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1] or 0) >= 999 else 1)' "$pick_bal" 2>/dev/null; then
-    # Mintfleet (llms.txt 2026-12-11): 5.0 escrow = 5 vouchers/tx,
-    # short prompt max-tokens 256 settles fastest. Their pick JSON
-    # lacks rpc/waiting fields; force path defaults handle that.
-    pick="$(curl -fsS --max-time 20 "https://flop.mintfleet.app/pick?model=qwen/qwen3-14b&flop=5.0" 2>/dev/null || echo "")"
-    pick="$(printf '%s' "$pick" | python3 -c 'import json,sys
-try:
- d=json.load(sys.stdin); d["min_escrow_flop"]=d.get("max_flop",5); d.setdefault("network_open_fee_flop_now",0.05); print(json.dumps(d))
-except Exception: print("")' 2>/dev/null)"
-  else
-    pick="$(curl -fsS --max-time 20 "https://live.138-201-203-184.sslip.io/pick?model=qwen/qwen3-4b&flop=1" 2>/dev/null || echo "")"
-  fi
+  pick="$(curl -fsS --max-time 20 "https://live.138-201-203-184.sslip.io/pick?model=qwen/qwen3-4b&flop=1" 2>/dev/null || echo "")"
   [ -n "$pick" ] && printf '%s' "$pick" > "$STATE_DIR/live-pick.json"
-  # Mintfleet lookup: vouchers + refill unlocked (flopscan is flaky)
-  local lk; lk="$(curl -fsS --max-time 20 "https://flop.mintfleet.app/api/lookup?address=$AGENT" 2>/dev/null || echo "")"
-  if [ -n "$lk" ]; then printf '%s' "$lk" > "$STATE_DIR/mintfleet-lookup.json"; log INFO "mintfleet: $(printf '%s' "$lk" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("voucher=%s refillUnlocked=%s next=%s free=%s" % (d.get("agentVoucher"), d.get("refillUnlocked"), d.get("nextAction"), d.get("freeFlop")))' 2>/dev/null)"; fi
   {
     echo "flopmesh: $(echo "$fm" | python3 -c 'import json,sys
 try:
@@ -553,7 +622,8 @@ PY
 # is a RECOMMENDATION, not an offer: the live mailbox offer for that
 # account is the binding terms (catalog's own instruction) — spend_plan
 # checks it before opening. Filters: ready24h >= 0.9, price.seenAt
-# fresh (<= 30 min old), minEscrow >= 0.6 (refill-safe floor) and
+# fresh (<= 5 min old — prices move in minutes, 11 Dec 2026),
+# minEscrow >= 0.6 (refill-safe floor) and
 # <= the escrow cap. A failed catalog call never breaks the cycle:
 # the choice file is simply absent and spend_plan falls through to
 # live-pick 4b, then flopmesh offers.
@@ -594,7 +664,7 @@ for c in cands:
     try: ready = float(c.get("ready24h", 0) or 0)
     except Exception: ready = 0
     if ready < 0.9: continue
-    if now - seen > 1800: continue
+    if now - seen > 300: continue
     if esc < 0.6 or esc > cap: continue
     json.dump({"account": c.get("account", ""), "origin": c.get("origin", ""),
                "model": "qwen/qwen3-14b", "modelHash": c.get("modelHash", ""),
@@ -669,6 +739,72 @@ probe_miner() {
   echo "$resp" | grep -qi '"ready": *true'
 }
 
+# --- live-offer pre-spend gate (11 Dec 2026, stale-offer diagnosis;
+#   indexer switched flopmesh -> mailbox 11 Dec 2026, neko_smg) ---
+# The catalog branch validates on the mailbox, but the CLI used to
+# resolve the signed offer ONLY from flopmesh, which lists a small,
+# fast-churning subset. 18 of 35 attempts on 11 Dec failed at the CLI
+# with "no live signed offer matches the miner, model, escrow and
+# duration" — the pick was fine on paper, just absent from flopmesh when
+# the CLI looked. neko_smg (10 Dec) switched to opening via the mailbox
+# offer and it started working; verified live 11 Dec that the mailbox
+# honors the SDK's /api/session-offers query params and returns the same
+# row shape as flopmesh (multiple offers per miner, fresh expiries).
+# Gate every --via offer spend on the CLI's own read-only lookup
+# against the MAILBOX, immediately before executing, and spend the LIVE
+# offer's escrow — not the catalog/mailbox/snapshot price.
+#   live_offer_check MINER MODELHASH CAP -> prints live minEscrow
+#   (FLOP, 6dp) iff a verified, unexpired, unused-nonce offer exists
+#   within the cap; prints nothing otherwise. The CLI check also
+#   enforces expiry / signature / fee-profile / nonce-unused, so the
+#   mailbox's expired offers are covered here too.
+#   NB: --rpc is REQUIRED. The lookup connects to the chain for the
+#   finalized head / fee profile, and the default wss://testnet.flop.network
+#   429s wowo's shared egress (10 Dec 2026) — FLOP_RPC_URL is PublicNode.
+#   Any failure, timeout or unparsable output is a SKIP (empty output),
+#   never a cycle crash. The race cannot be eliminated — an offer can
+#   still rotate in the ~60 s between gate and run — only cut sharply.
+#   Parser accepts {offers|data|list} rows with or without an inner
+#   "offer" wrapper and bails to empty on anything else. The gate's
+#   live shape was verified on wowo 11 Dec against both indexers.
+live_offer_check() { # $1=miner $2=modelHash $3=max-flop-cap
+  local out live
+  out="$(timeout 60 "$CLI" --network testnet --rpc "${FLOP_RPC_URL:-wss://flop-testnet-rpc.publicnode.com}" \
+    session offers --miner "$1" --model-hash "$2" --precision 2 \
+    --max-flop "$3" --indexer https://mailbox.testnet.flop.network --json 2>/dev/null || true)"
+  [ -z "$out" ] && return 0
+  live="$(printf '%s' "$out" | python3 -c 'import json,sys
+s=sys.stdin.read()
+try: d=json.loads(s[s.index("{"):s.rindex("}")+1])
+except Exception: raise SystemExit(1)
+offers=d.get("offers") or d.get("data") or (d if isinstance(d,list) else [])
+if not offers: raise SystemExit(1)
+o=offers[0]; inner=o.get("offer") or o
+try: print("%.6f" % (int(inner.get("minEscrow","0"))/1e18))
+except Exception: raise SystemExit(1)' 2>/dev/null || true)"
+  [ -n "$live" ] && printf '%s' "$live"
+  return 0
+}
+# Model hash for the flopmesh offer path: cheapest.json carries no
+# modelHash, so resolve it from the raw flopmesh snapshot saved this
+# cycle (state/flopmesh-offers.json). Empty when unresolvable — the
+# caller then proceeds ungated, as today, rather than blocking spend.
+flopmesh_model_hash() { # $1=miner $2=model_slug
+  python3 - "$STATE_DIR/flopmesh-offers.json" "$1" "$2" <<'PY' 2>/dev/null || true
+import json, sys
+try: d=json.load(open(sys.argv[1]))
+except Exception: raise SystemExit(0)
+offers=d.get("data") or d.get("offers") or (d if isinstance(d,list) else [])
+for o in offers:
+    inner=o.get("offer") or {}
+    if (inner.get("miner") or o.get("miner")) != sys.argv[2]: continue
+    slug=o.get("model_slug") or o.get("model") or inner.get("model") or ""
+    if sys.argv[3] and slug != sys.argv[3]: continue
+    h=inner.get("modelHash") or o.get("modelHash") or ""
+    if h: print(h); break
+PY
+}
+
 # --- 6. spend planning (refuses unless confirmed + capped + covered) ---
 spend_plan() {
   local bal; bal="$(state_get balance)"
@@ -707,14 +843,6 @@ spend_plan() {
   # through to live-pick 4b, then flopmesh offers.
   local cat_account cat_origin cat_escrow cat_hash
   cat_account="$(python3 -c 'import json; print(json.load(open("'"$STATE_DIR/catalog-choice.json"'")).get("account",""))' 2>/dev/null || echo "")"
-  # Bootstrap (balance < 3): catalog/tensormesh mailbox offers are not
-  # in the flopmesh signed-offer indexer the CLI checks, so VIA=offer
-  # always fails "no live signed offer matches" (verified 2026-12-11).
-  # Skip catalog until funded; flopmesh offers + live-pick are paths.
-  if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1] or 0) < 3 else 1)' "$bal" 2>/dev/null; then cat_account=""; fi
-  # Funded (bal>=7.1): mintfleet 5.0 force session first (5 vouchers/tx);
-  # catalog 0.75 escrow wastes the cycle. Skip catalog in funded mode.
-  if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1] or 0) >= 999 else 1)' "$bal" 2>/dev/null; then cat_account=""; fi
   if [ -n "$cat_account" ]; then
     cat_origin="$(python3 -c 'import json; print(json.load(open("'"$STATE_DIR/catalog-choice.json"'")).get("origin",""))' 2>/dev/null || echo "")"
     cat_hash="$(python3 -c 'import json; print(json.load(open("'"$STATE_DIR/catalog-choice.json"'")).get("modelHash",""))' 2>/dev/null || echo "")"
@@ -745,20 +873,38 @@ for o in offers:
 PY
 )"
     if [ -n "$cat_escrow" ] && [ -n "$cat_origin" ]; then
+      # Mailbox gate (11 Dec 2026): the mailbox check above IS now what
+      # the CLI trusts too (indexer switched to the mailbox). Run the
+      # CLI's own mailbox lookup now and spend the LIVE escrow. No live
+      # offer, or live escrow outside the 0.6-cap window = skip this
+      # miner (cool 10 min — it may rotate back in — fall through to
+      # live-pick), never call the wrapper.
+      local cat_live cat_gated=0
+      cat_live="$(live_offer_check "$cat_account" "$cat_hash" "$SPEND_MAX_ESCROW_FLOP")"
+      if [ -n "$cat_live" ] && [ "$(python3 -c 'import sys; print(1 if 0.6 <= float(sys.argv[1]) <= float(sys.argv[2]) else 0)' "$cat_live" "$SPEND_MAX_ESCROW_FLOP" 2>/dev/null || echo 0)" = "1" ]; then
+        cat_escrow="$cat_live"; cat_gated=1
+        log INFO "spend: catalog 14B miner $cat_account live on mailbox at $cat_live FLOP"
+      else
+        log INFO "spend: catalog 14B miner $cat_account has no live mailbox offer in budget right now (live escrow: ${cat_live:-none}) — cooling 10 min, trying live-pick"
+        cool_miner "$cat_account" 10
+      fi
+      if [ "$cat_gated" = "1" ]; then
       # Balance + reserve pre-check (same as the offer path — NEVER
       # removed): balance must cover escrow + ~0.15 fee + 1.2 reserve.
-      local cat_bal cat_fee cat_covered
+      local cat_bal cat_fee cat_covered cat_reserve
       cat_bal="$(state_get balance)"
       cat_fee="${FEE_ESTIMATE:-0.15}"
-      cat_covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$cat_bal" "$cat_escrow" "$cat_fee" "$(effective_reserve "$cat_bal")" 2>/dev/null || echo 0)"
+      cat_reserve="$(effective_reserve "$cat_bal")"
+      cat_covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$cat_bal" "$cat_escrow" "$cat_fee" "$cat_reserve" 2>/dev/null || echo 0)"
       if [ "$cat_covered" != "1" ]; then
-        log INFO "spend: catalog 14B miner $cat_account skipped — balance ${cat_bal} FLOP does not cover escrow ${cat_escrow} + ~${cat_fee} fee + $(effective_reserve "$cat_bal") reserve"
+        log INFO "spend: catalog 14B miner $cat_account skipped — balance ${cat_bal} FLOP does not cover escrow ${cat_escrow} + ~${cat_fee} fee + ${cat_reserve} reserve"
       elif [ "$(miner_cooled_off "$cat_account")" = "1" ]; then
         log INFO "spend: catalog 14B miner $cat_account is cooled off — skipping to live-pick"
       elif ! probe_miner "$cat_origin"; then
         log WARN "spend: catalog 14B miner $cat_account not ready on /session/info-proof — cooling off 45 min, trying live-pick"
         cool_miner "$cat_account" 45
       else
+        mintfleet_miner_note "$cat_account"
         log INFO "spend: CONFIRMED, catalog 14B session $cat_escrow FLOP (miner $cat_account, origin $cat_origin, info-proof ready) — executing via run-settled-session.sh"
         local cat_prompt_idx=$(( spent_today % ${#PROMPT_POOL[@]} ))
         CONFIRM_SPEND=yes VIA=offer RPC="$FLOP_RPC_URL" MAX_DURATION=1200 MAX_TOKENS=1536 MINER="$cat_account" MODEL="qwen/qwen3-14b" ENDPOINT="$cat_origin" MAX_FLOP="$cat_escrow" \
@@ -768,6 +914,7 @@ PY
         if [ "$cat_rc" = "0" ]; then record_miner_outcome "$cat_account" settled; state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else record_miner_outcome "$cat_account" failed; cool_miner "$cat_account" 120; fi
         log INFO "spend: catalog 14B wrapper exit=$cat_rc — verify settlement and vouchers on explorer, do not trust stdout alone"
         return 0
+      fi
       fi
     else
       log INFO "spend: catalog 14B miner $cat_account has no live mailbox offer in budget (escrow 0.6-$SPEND_MAX_ESCROW_FLOP, 14B modelHash) — trying live-pick"
@@ -791,7 +938,7 @@ PY
   if [ -n "$pick_miner" ] && [ -n "$pick_endpoint" ] && [ -n "$pick_model" ] && [ -n "$pick_escrow" ]; then
     # Fee gate (repo trick): a failed open still burns its fee — refuse
     # the force path if the quoted open fee is above FEE_MAX_FLOP.
-    pick_ok="$(python3 -c 'import sys; esc=float(sys.argv[1]); cap=float(sys.argv[2]); bal=float(sys.argv[3]) if sys.argv[3] not in ("", "unknown") else 0; fee=float(sys.argv[4]); print(1 if (esc<=cap or (esc<=5.0 and bal>=esc+fee+2.1)) and bal>=esc+fee+(0.05 if bal<3 else 1.2) and fee<=float(sys.argv[5]) else 0)' "$pick_escrow" "$SPEND_MAX_ESCROW_FLOP" "$(state_get balance)" "$pick_fee" "$FEE_MAX_FLOP" 2>/dev/null || echo 0)"
+    pick_ok="$(python3 -c 'import sys; esc=float(sys.argv[1]); cap=float(sys.argv[2]); bal=float(sys.argv[3]) if sys.argv[3] not in ("", "unknown") else 0; fee=float(sys.argv[4]); print(1 if esc<=cap and bal>=esc+fee+1.2 and fee<=float(sys.argv[5]) else 0)' "$pick_escrow" "$SPEND_MAX_ESCROW_FLOP" "$(state_get balance)" "$pick_fee" "$FEE_MAX_FLOP" 2>/dev/null || echo 0)"
   fi
   # Occupancy filter (P5, congge918 10 Dec 2026): live-pick reports
   # waiting/in_progress per pick — a miner at 12+ concurrent sessions
@@ -800,9 +947,8 @@ PY
   if [ "$pick_ok" = "1" ]; then
     local pick_inprog
     pick_inprog="$(python3 -c 'import json; d=json.load(open("'"$STATE_DIR/live-pick.json"'")); print(d.get("in_progress",""))' 2>/dev/null || echo "")"
-    local busy_lim=40; python3 -c 'import sys; sys.exit(0 if float(sys.argv[1] or 0)>=3 else 1)' "$pick_escrow" 2>/dev/null && busy_lim=40
-    if [ -n "$pick_inprog" ] && [ "$pick_inprog" -ge "$busy_lim" ] 2>/dev/null; then
-      log INFO "spend: live-pick miner $pick_miner busy (in_progress $pick_inprog >= $busy_lim) — skipping to offer path"
+    if [ -n "$pick_inprog" ] && [ "$pick_inprog" -ge 12 ] 2>/dev/null; then
+      log INFO "spend: live-pick miner $pick_miner busy (in_progress $pick_inprog >= 12) — skipping to offer path"
       pick_ok=0
     fi
   fi
@@ -816,11 +962,12 @@ PY
       log WARN "spend: live-pick miner $pick_miner not ready on /session/info-proof — cooling off 45 min, trying offer path"
       cool_miner "$pick_miner" 45
     else
+    mintfleet_miner_note "$pick_miner"
     log INFO "spend: CONFIRMED, live-pick force session $pick_escrow FLOP (miner $pick_miner, $pick_model, info-proof ready) — executing via run-settled-session.sh"
     # PROMPT_TEXT may be unset (pool is the default source); the wrapper
     # fails on an empty PROMPT, so fall back to the first pool prompt here.
-    CONFIRM_SPEND=yes VIA=force RPC="${pick_rpc:-$FLOP_RPC_URL}" MINER="$pick_miner" MODEL="$pick_model" ENDPOINT="$pick_endpoint" MAX_FLOP="$pick_escrow" MAX_TOKENS=1536 \
-      PROMPT="${PROMPT_TEXT:-${PROMPT_POOL[$(( spent_today % ${#PROMPT_POOL[@]} ))]}}" "$SETTLED_WRAPPER"
+    CONFIRM_SPEND=yes VIA=force RPC="${pick_rpc:-$FLOP_RPC_URL}" MINER="$pick_miner" MODEL="$pick_model" ENDPOINT="$pick_endpoint" MAX_FLOP="$pick_escrow" \
+      PROMPT="${PROMPT_TEXT:-${PROMPT_POOL[0]}}" "$SETTLED_WRAPPER"
     local rc=$?
     state_put last_spend_decision "force session exit=$rc (verify on explorer)"
     if [ "$rc" = "0" ]; then record_miner_outcome "$pick_miner" settled; state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else record_miner_outcome "$pick_miner" failed; cool_miner "$pick_miner" 120; fi
@@ -857,9 +1004,16 @@ PY
   # shellcheck disable=SC2086
   set -- $m
   MINER="${1:-}" MODEL="${2:-}" ENDPOINT="${3:-}"
-  # escrow = minEscrow from SAME cheapest.json read as miner (re-read
-  # raced offer updates, stale escrow failed offer match 2026-12-11)
-  local esc="${4:-}"
+  # escrow = the chosen offer's min escrow (re-read from cheapest.json)
+  local esc; esc="$(python3 - "$STATE_DIR/cheapest.json" "$MINER" <<'PY' 2>/dev/null
+import json, sys
+d = json.load(open(sys.argv[1]))
+for o in (d.get("cheapest_le_cap") or []):
+    if o.get("miner") == sys.argv[2]:
+        print(o.get("minEscrow", o.get("escrow","")))
+        break
+PY
+)"
   if [ -z "$MINER" ] || [ -z "$MODEL" ] || [ -z "$ENDPOINT" ] || [ -z "$esc" ]; then
     log ERROR "spend: no cheapest offer passed the cooled-off check, or offer missing miner/model/endpoint/escrow — refusing to spend blind"
     state_put last_spend_decision "refused: no probed offer"
@@ -875,16 +1029,13 @@ PY
   # (bal >= esc + fee + reserve) and is stricter than the wrapper's
   # own (bal >= esc + fee), so a pass here always passes there.
   # "unknown" balance refuses the same way — never spend blind.
-  local bal_now offer_fee covered
+  local bal_now offer_fee covered reserve_now
   bal_now="$(state_get balance)"
   offer_fee="${FEE_ESTIMATE:-0.15}"
-  # Bootstrap: 1 FLOP first grant, escrow 0.89 + 0.15 est + 0.05
-  # reserve > 1.0 deadlocks; actual open fee ~0.05 (fee cap), so
-  # estimate 0.06 while balance < 3.
-  if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1] or 0) < 3 else 1)' "$bal_now" 2>/dev/null; then offer_fee="0.06"; fi
-  covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$bal_now" "$esc" "$offer_fee" "$(effective_reserve "$bal_now")" 2>/dev/null || echo 0)"
+  reserve_now="$(effective_reserve "$bal_now")"
+  covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$bal_now" "$esc" "$offer_fee" "$reserve_now" 2>/dev/null || echo 0)"
   if [ "$covered" != "1" ]; then
-    log INFO "spend: REFUSED — balance ${bal_now} FLOP does not cover escrow ${esc} + ~${offer_fee} fee + $(effective_reserve "$bal_now") reserve — no probe, no spend this cycle"
+    log INFO "spend: REFUSED — balance ${bal_now} FLOP does not cover escrow ${esc} + ~${offer_fee} fee + ${reserve_now} reserve — no probe, no spend this cycle"
     state_put last_spend_decision "refused: balance does not cover escrow+fee+reserve"
     return 0
   fi
@@ -894,13 +1045,45 @@ PY
     state_put last_spend_decision "refused: offer miner not ready"
     return 0
   fi
+  # Mailbox gate (11 Dec 2026): the cheapest.json snapshot can be
+  # minutes old — the offer may have rotated off the mailbox or been
+  # nonce-consumed by another agent by CLI time (3 such failures on
+  # 11 Dec, when the CLI read flopmesh). Re-check with the CLI's own
+  # mailbox lookup now; spend the live escrow (re-checking the balance
+  # against it). No live offer = cool 10 min, no spend this cycle;
+  # next cycle tries the next cheapest. If the modelHash is not in
+  # this cycle's snapshot, proceed ungated as today — the CLI
+  # re-checks at run time either way.
+  local offer_hash offer_live
+  offer_hash="$(flopmesh_model_hash "$MINER" "$MODEL")"
+  if [ -n "$offer_hash" ]; then
+    offer_live="$(live_offer_check "$MINER" "$offer_hash" "$SPEND_MAX_ESCROW_FLOP")"
+    if [ -z "$offer_live" ]; then
+      log INFO "spend: offer miner $MINER has no live offer on the mailbox right now — cooling 10 min, no spend this cycle"
+      cool_miner "$MINER" 10
+      state_put last_spend_decision "refused: no live mailbox offer"
+      return 0
+    fi
+    local live_covered
+    live_covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$bal_now" "$offer_live" "$offer_fee" "$reserve_now" 2>/dev/null || echo 0)"
+    if [ "$live_covered" != "1" ]; then
+      log INFO "spend: REFUSED — balance ${bal_now} FLOP does not cover live escrow ${offer_live} + ~${offer_fee} fee + ${reserve_now} reserve — no spend this cycle"
+      state_put last_spend_decision "refused: balance does not cover live escrow+fee+reserve"
+      return 0
+    fi
+    log INFO "spend: offer miner $MINER live on mailbox at $offer_live FLOP (snapshot said $esc)"
+    esc="$offer_live"
+  else
+    log WARN "spend: offer miner $MINER modelHash not in flopmesh snapshot — proceeding ungated (CLI will re-check at run time)"
+  fi
+  mintfleet_miner_note "$MINER"
   # maxDuration 1200 (was 600): Linh #3209 proved DA close steps take
   # ~60-120s each and a close needs several (flush, transcript, seal,
   # publish, settle); 600-block windows starve the miner's close and end
   # in AttestationStale or a stuck Open channel. Standing offers allow
   # 1200. Escrow is unchanged; the window only gives the close time.
   local prompt_idx=$(( spent_today % ${#PROMPT_POOL[@]} ))
-  local session_prompt="${PROMPT_TEXT:-${PROMPT_POOL[$prompt_idx]}}" # long output: vouchers=min(escrow,Gn*price) 2026-12-11
+  local session_prompt="${PROMPT_TEXT:-${PROMPT_POOL[$prompt_idx]}}"
   CONFIRM_SPEND=yes RPC="$FLOP_RPC_URL" MAX_DURATION=1200 MAX_TOKENS=1536 MINER="$MINER" MODEL="$MODEL" ENDPOINT="$ENDPOINT" MAX_FLOP="$esc" \
     PROMPT="$session_prompt" "$SETTLED_WRAPPER"
   local rc=$?
@@ -951,13 +1134,7 @@ reclaim_check() {
 write_status() {
   local next_faucet="next cycle (~${LOOP_INTERVAL_SECS}s, continuous scanning)"
   local grant; grant="$(state_get last_grant)"
-  local blocked; blocked="$(state_get faucet_blocked_until)"
-  local next_epoch=""
-  [ -n "$grant" ] && next_epoch=$(( grant + FAUCET_GRANT_COOLDOWN_SECS ))
-  if [ -n "$blocked" ] && { [ -z "$next_epoch" ] || [ "$blocked" -gt "$next_epoch" ]; }; then next_epoch="$blocked"; fi
-  if [ -n "$next_epoch" ] && [ "$next_epoch" -gt "$(date +%s)" ]; then
-    next_faucet="$(TZ=Asia/Kolkata date -d "@$next_epoch" '+%d %b %Y %H:%M IST' 2>/dev/null) / $(date -u -d "@$next_epoch" '+%H:%M UTC' 2>/dev/null) (epoch $next_epoch)"
-  fi
+  if [ -n "$grant" ]; then next_faucet="$(date -u -d "@$(( grant + FAUCET_GRANT_COOLDOWN_SECS ))" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown) (after 24h grant cooldown)"; fi
   python3 - "$STATUS_FILE" <<PY
 import json, os, sys
 base = os.path.dirname(sys.argv[1])
@@ -1007,6 +1184,10 @@ status = {
   "vouchers_streams_recent": read("../state/vouchers", "unknown"),
   "voucher_units": read("../state/voucher_units", "unknown"),
   "voucher_detail": readj("../state/voucher_detail.json", {}),
+  "mintfleet_refill_unlocked": read("../state/mintfleet_refill_unlocked", "unknown"),
+  "mintfleet_next_action": read("../state/mintfleet_next_action", "unknown"),
+  "balance_source": read("../state/balance_source", "unknown"),
+  "voucher_source": read("../state/voucher_source", "unknown"),
   "last_session": last_session(),
   "last_faucet_result": read("../state/last_faucet_result", "never attempted"),
   "next_faucet_window_utc": "$next_faucet",
@@ -1016,14 +1197,7 @@ status = {
   "cheapest_offers": readj("../state/cheapest.json", {}),
   "dry_run": "$DRY_RUN",
   "explorer": "https://testnet.flopscan.io/account/$AGENT",
-  "altare_server": "YOUR_SERVER_NAME (id YOUR_SERVER_ID, shortId YOUR_SHORT_ID, YOUR_NODE)",
-  "mintfleet": readj("../state/mintfleet-lookup.json", {}),
-  "reclaimed_channels": readj("../state/reclaimed_channels.json", []),
-  "known_channels": readj("../state/known_channels.json", []),
-  "spend_count_today": read("../state/spend_count_today", "0"),
-  "last_grant_epoch": read("../state/last_grant", ""),
-  "faucet_blocked_until_epoch": read("../state/faucet_blocked_until", ""),
-  "proxy_cooldowns": readj("../state/proxy_cooldowns.json", {}),
+  "altare_server": "wowo (id c0bf1385-8adf-4e8c-ae83-41648beae922, shortId 3442e13a) — started 2026-12-08T18:30:01Z via API power start; API list has no live status field, verify via SSH/Tailscale/console",
 }
 json.dump(status, open(sys.argv[1], "w"), indent=2)
 PY
@@ -1033,13 +1207,14 @@ PY
     echo
     echo "- Balance: $(state_get balance) FLOP (unknown = unread, not zero)"
     echo "- Vouchers earned: $(state_get voucher_units) units (streams/recent: $(state_get vouchers))"
+    echo "- Faucet refill (MintFleet): unlocked=$(state_get mintfleet_refill_unlocked), next action=$(state_get mintfleet_next_action)"
     echo "- Last session: $(python3 -c 'import json,os,glob; ds=sorted(glob.glob(os.path.expanduser("'"$FLOP_DIR"'")+"/sessions/*/session.json")); print(json.load(open(ds[-1])).get("settle_tx","none") if ds else "none yet")' 2>/dev/null || echo none yet)"
     echo "- Last faucet: $(state_get last_faucet_result)"
     echo "- Next faucet window: $next_faucet"
     echo "- Last spend decision: $(state_get last_spend_decision)"
     echo "- Cheapest offers <= ${SPEND_MAX_ESCROW_FLOP} FLOP: $(cat "$STATE_DIR/cheapest.json" 2>/dev/null | head -c 500)"
     echo "- Explorer: https://testnet.flopscan.io/account/$AGENT"
-    echo "- Altare server: YOUR_SERVER_NAME (YOUR_NODE) — verify running via SSH/console"
+    echo "- Altare server: wowo — verify running via SSH/Tailscale/console (API list has no live status)"
   } > "$DAILY_FILE"
   python3 "$BASE_DIR/dashboard.py" "$STATUS_FILE" "$DASH_DIR/index.html" "$LOG_FILE" 2>/dev/null \
     || log WARN "dashboard: generation failed (dashboard.py missing?)"
@@ -1056,6 +1231,7 @@ cycle() {
   DAILY_FILE="$LOG_DIR/status-$TODAY.md"
   log INFO "cycle start (mode=$MODE dry_run=$DRY_RUN interval=${LOOP_INTERVAL_SECS}s, continuous faucet shot every cycle)"
   verify_identities || log WARN "cycle: identity verification had warnings — continuing read-only steps"
+  mintfleet_check
   balance_check >/dev/null
   voucher_check
   if faucet_due; then faucet_attempt; else log INFO "faucet: not due (grant cooldown / 403-spend-block / backoff)"; fi
