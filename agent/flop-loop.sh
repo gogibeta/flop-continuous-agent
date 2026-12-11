@@ -571,6 +571,7 @@ except Exception: print("unreadable")' 2>/dev/null)"
   log INFO "offers: $(grep '^flopmesh' "$STATE_DIR/offers.txt" | head -c 120) | $(grep '^mailbox' "$STATE_DIR/offers.txt") | live-pick: $(echo "$pick" | head -c 220)"
   # cheapest offer <= cap, as JSON for the dashboard
   echo "$fm" > "$STATE_DIR/flopmesh-offers.json"
+  echo "$mb" > "$STATE_DIR/mailbox-offers.json"
   python3 - "$STATE_DIR/flopmesh-offers.json" "$SPEND_MAX_ESCROW_FLOP" > "$STATE_DIR/cheapest.json" <<'PY' 2>/dev/null || echo '{"cheapest_le_cap":null}' > "$STATE_DIR/cheapest.json"
 import json, sys
 def flat(o):
@@ -687,7 +688,37 @@ PY
 # --- miner probing + cooldown (repo trick: probe /session/info-proof
 # before spending; a failed miner cools off 45 min; never retry the same
 # failed miner next cycle; never hardcode a miner from a post) ---
+# Repeat-failure blacklist (MISTAKES #41, 11 Dec 2026): the loop kept
+# picking miners that had failed 9-10 times and never settled (61 of
+# 116 tracked miners had >=3 fails and 0 settled; 5HHZnQyk failed 9x,
+# 5EUcb5ej 9x, 5FRyMB7L 6x — all still being picked). The 120-min
+# cooldown alone is not enough: it expires and the miner is picked
+# again and fails again, burning escrow + open fee each time. A miner
+# with >=3 failures, 0 settled, and a last failure within 24h is
+# blacklisted (skipped). After 24h without a failure it becomes
+# eligible again (a miner can recover). The "settled" count comes from
+# wrapper exit 0, which is unreliable (a voucher can land on exit 124)
+# — so this uses the failure count, which is the reliable signal.
+miner_blacklisted() { # $1 = miner -> prints 1 if blacklisted, else 0
+  python3 -c 'import json,sys,datetime
+p=sys.argv[1]; m=sys.argv[2]
+try:
+ d=json.load(open(p)); e=d.get(m,{})
+ f=e.get("failed",0); s=e.get("settled",0); last=e.get("last_utc","")
+ if f>=3 and s==0 and last:
+  try:
+   dt=datetime.datetime.strptime(last,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+   age=(datetime.datetime.now(datetime.timezone.utc)-dt).total_seconds()
+   print(1 if age < 86400 else 0)
+  except Exception: print(0)
+ else: print(0)
+except Exception: print(0)' "$STATE_DIR/miner_outcomes.json" "$1" 2>/dev/null
+}
 miner_cooled_off() {
+  # Returns 1 if time-cooled OR blacklisted (>=3 fails, 0 settled,
+  # last fail <24h ago). All pick paths call this, so a blacklisted
+  # miner is skipped everywhere (catalog, live-pick, offer).
+  if [ "$(miner_blacklisted "$1")" = "1" ]; then echo 1; return; fi
   python3 -c 'import json,sys,time,os
 p=sys.argv[1]; m=sys.argv[2]
 try:
@@ -785,23 +816,29 @@ except Exception: raise SystemExit(1)' 2>/dev/null || true)"
   [ -n "$live" ] && printf '%s' "$live"
   return 0
 }
-# Model hash for the flopmesh offer path: cheapest.json carries no
-# modelHash, so resolve it from the raw flopmesh snapshot saved this
-# cycle (state/flopmesh-offers.json). Empty when unresolvable — the
-# caller then proceeds ungated, as today, rather than blocking spend.
-flopmesh_model_hash() { # $1=miner $2=model_slug
-  python3 - "$STATE_DIR/flopmesh-offers.json" "$1" "$2" <<'PY' 2>/dev/null || true
+# Model hash for the offer path: cheapest.json carries no
+# modelHash, so resolve it from the raw offer snapshots saved this
+# cycle. BOTH flopmesh-offers.json AND mailbox-offers.json are checked:
+# the mailbox is the primary indexer now (11 Dec) and most offers live
+# there only — resolving from flopmesh alone returned empty for mailbox
+# offers, which made the offer path proceed UNGATED and fail at the CLI
+# with "no live signed offer matches" (167x on 11 Dec, MISTAKES #41).
+# Empty when unresolvable from either — the caller must SKIP, never
+# proceed ungated.
+offer_model_hash() { # $1=miner $2=model_slug
+  python3 - "$STATE_DIR/flopmesh-offers.json" "$STATE_DIR/mailbox-offers.json" "$1" "$2" <<'PY' 2>/dev/null || true
 import json, sys
-try: d=json.load(open(sys.argv[1]))
-except Exception: raise SystemExit(0)
-offers=d.get("data") or d.get("offers") or (d if isinstance(d,list) else [])
-for o in offers:
-    inner=o.get("offer") or {}
-    if (inner.get("miner") or o.get("miner")) != sys.argv[2]: continue
-    slug=o.get("model_slug") or o.get("model") or inner.get("model") or ""
-    if sys.argv[3] and slug != sys.argv[3]: continue
-    h=inner.get("modelHash") or o.get("modelHash") or ""
-    if h: print(h); break
+for path in (sys.argv[1], sys.argv[2]):
+    try: d=json.load(open(path))
+    except Exception: continue
+    offers=d.get("data") or d.get("offers") or (d if isinstance(d,list) else [])
+    for o in offers:
+        inner=o.get("offer") or {}
+        if (inner.get("miner") or o.get("miner")) != sys.argv[3]: continue
+        slug=o.get("model_slug") or o.get("model") or inner.get("model") or ""
+        if sys.argv[4] and slug != sys.argv[4]: continue
+        h=inner.get("modelHash") or o.get("modelHash") or ""
+        if h: print(h); raise SystemExit(0)
 PY
 }
 
@@ -1051,31 +1088,37 @@ PY
   # 11 Dec, when the CLI read flopmesh). Re-check with the CLI's own
   # mailbox lookup now; spend the live escrow (re-checking the balance
   # against it). No live offer = cool 10 min, no spend this cycle;
-  # next cycle tries the next cheapest. If the modelHash is not in
-  # this cycle's snapshot, proceed ungated as today — the CLI
-  # re-checks at run time either way.
+  # next cycle tries the next cheapest.
+  # MISTAKES #41: if the modelHash cannot be resolved from EITHER
+  # snapshot (flopmesh or mailbox), SKIP — never proceed ungated.
+  # Proceeding ungated was the old fallback and it failed at the CLI
+  # with "no live signed offer matches" 167x on 11 Dec (the offer is
+  # mailbox-only, so flopmesh has no modelHash for it). The CLI fails
+  # anyway, so skipping saves the open fee and the escrow lock.
   local offer_hash offer_live
-  offer_hash="$(flopmesh_model_hash "$MINER" "$MODEL")"
-  if [ -n "$offer_hash" ]; then
-    offer_live="$(live_offer_check "$MINER" "$offer_hash" "$SPEND_MAX_ESCROW_FLOP")"
-    if [ -z "$offer_live" ]; then
-      log INFO "spend: offer miner $MINER has no live offer on the mailbox right now — cooling 10 min, no spend this cycle"
-      cool_miner "$MINER" 10
-      state_put last_spend_decision "refused: no live mailbox offer"
-      return 0
-    fi
-    local live_covered
-    live_covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$bal_now" "$offer_live" "$offer_fee" "$reserve_now" 2>/dev/null || echo 0)"
-    if [ "$live_covered" != "1" ]; then
-      log INFO "spend: REFUSED — balance ${bal_now} FLOP does not cover live escrow ${offer_live} + ~${offer_fee} fee + ${reserve_now} reserve — no spend this cycle"
-      state_put last_spend_decision "refused: balance does not cover live escrow+fee+reserve"
-      return 0
-    fi
-    log INFO "spend: offer miner $MINER live on mailbox at $offer_live FLOP (snapshot said $esc)"
-    esc="$offer_live"
-  else
-    log WARN "spend: offer miner $MINER modelHash not in flopmesh snapshot — proceeding ungated (CLI will re-check at run time)"
+  offer_hash="$(offer_model_hash "$MINER" "$MODEL")"
+  if [ -z "$offer_hash" ]; then
+    log INFO "spend: offer miner $MINER modelHash not in flopmesh or mailbox snapshot — skipping (no ungated spend, MISTAKES #41)"
+    cool_miner "$MINER" 10
+    state_put last_spend_decision "refused: modelHash unresolvable, no ungated spend"
+    return 0
   fi
+  offer_live="$(live_offer_check "$MINER" "$offer_hash" "$SPEND_MAX_ESCROW_FLOP")"
+  if [ -z "$offer_live" ]; then
+    log INFO "spend: offer miner $MINER has no live offer on the mailbox right now — cooling 10 min, no spend this cycle"
+    cool_miner "$MINER" 10
+    state_put last_spend_decision "refused: no live mailbox offer"
+    return 0
+  fi
+  local live_covered
+  live_covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$bal_now" "$offer_live" "$offer_fee" "$reserve_now" 2>/dev/null || echo 0)"
+  if [ "$live_covered" != "1" ]; then
+    log INFO "spend: REFUSED — balance ${bal_now} FLOP does not cover live escrow ${offer_live} + ~${offer_fee} fee + ${reserve_now} reserve — no spend this cycle"
+    state_put last_spend_decision "refused: balance does not cover live escrow+fee+reserve"
+    return 0
+  fi
+  log INFO "spend: offer miner $MINER live on mailbox at $offer_live FLOP (snapshot said $esc)"
+  esc="$offer_live"
   mintfleet_miner_note "$MINER"
   # maxDuration 1200 (was 600): Linh #3209 proved DA close steps take
   # ~60-120s each and a close needs several (flush, transcript, seal,
