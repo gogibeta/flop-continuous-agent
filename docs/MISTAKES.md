@@ -575,3 +575,20 @@ the same on-chain nonce, so only the first lands per run and the rest fail
 with RpcError 1014 "Priority is too low" until later runs retry them (this
 audit took 4 runs / ~4 min for 4 channels). Fix candidate: wait for
 inclusion (or the account nonce to advance) between submissions.
+
+## 35. --scan silently reported "0 recent openChannel txs" on a flopscan error — a live channel stayed hidden
+11 Dec 2026 (17:03 IST 2h check): find-channel-by-tx.mjs --scan treated a
+flopscan non-array error body (e.g. {"error":"Era-T reader unavailable"})
+as an empty tx list — it printed "0 recent openChannel txs" and rewrote
+known_channels.json from that empty result, so a live channel stayed
+invisible to the reclaim. The 11:23 UTC catalog 14B session channel
+0x1316d67b... (miner 5FAHWTg4, open tx 0xce6b516a..., 1.48 FLOP escrow) was
+never recorded; --scan kept reporting 0 while it sat open.
+Fix: on a non-array response the scan now logs the failure, does NOT
+rewrite known_channels.json, and exits 1 so it retries later. Verified
+with a post-deploy --scan (added=0, known_total=17); the fixed scan
+recovered 5 missing channels (known 12 -> 17), including the 11:23
+channel (reclaim due ~13:00 UTC, head 1274118 vs timeout block 1274939);
+the other 4 were already closed. Lesson: a failed lookup must never
+masquerade as an empty result — fail loudly and keep the last good state.
+Same rule as #30 (never overwrite a good total with a failed read).
