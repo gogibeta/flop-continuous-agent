@@ -102,6 +102,49 @@ def _build_live_payload():
         "next_action": nxt,
     }
 
+def _build_fleet_payload():
+    """Multi-agent fleet summary (12 Dec 2026, 10 agents). Reads each
+    agent's loop-written dashboard/status.json (local files, no API
+    calls) so the fleet page costs nothing extra. An agent whose
+    status.json is missing or older than 10 min is reported as down."""
+    import glob as _g, os as _o
+    now = int(time.time())
+    agents = []
+    total_bal = 0.0; total_vouch = 0.0; up = 0
+    for n in range(1, 11):
+        num = f"{n:02d}"
+        base = "/opt/flop-agent" if n == 1 else f"/opt/flop-agent-{num}"
+        sp = f"{base}/dashboard/status.json"
+        a = {"num": num, "up": False}
+        try:
+            st = _json.load(open(sp))
+            a["up"] = True; up += 1
+            a["address"] = st.get("agent", "")
+            try: a["balance"] = float(st.get("balance_flop") or 0)
+            except Exception: a["balance"] = 0.0
+            try: a["vouchers"] = float(st.get("voucher_units") or 0)
+            except Exception: a["vouchers"] = 0.0
+            a["faucet"] = str(st.get("last_faucet_result", ""))[:120]
+            a["next_claim"] = str(st.get("next_faucet_window_utc", ""))
+            a["last_spend"] = str(st.get("last_spend_decision", ""))[:140]
+            a["next_action"] = str(st.get("mintfleet_next_action", ""))
+            a["generated_utc"] = str(st.get("generated_utc", ""))
+            try:
+                age = now - int(_o.path.getmtime(sp))
+                a["age_secs"] = age
+                # 40 min, not 10: a loop running a 1200s session (+600s
+                # wrapper overhead) does not rewrite status.json while the
+                # session runs, so 10 min falsely flags a busy agent down.
+                if age > 2400: a["up"] = False
+            except Exception:
+                a["age_secs"] = -1
+            total_bal += a["balance"]; total_vouch += a["vouchers"]
+        except Exception as e:
+            a["error"] = str(e)[:80]
+        agents.append(a)
+    return {"ts": now, "agents": agents, "up": up, "total": len(agents),
+            "total_balance": round(total_bal, 6), "total_vouchers": round(total_vouch, 2)}
+
 def _tail_lines(path, n=150):
     try:
         with open(path, "r", errors="replace") as f:
@@ -211,6 +254,15 @@ class AuthHandler(SimpleHTTPRequestHandler):
             return self._challenge()
         if self.path.split("?", 1)[0] == "/api/live":
             body = _json.dumps(_build_live_payload()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.split("?", 1)[0] == "/api/fleet":
+            body = _json.dumps(_build_fleet_payload()).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
