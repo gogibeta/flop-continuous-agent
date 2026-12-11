@@ -108,7 +108,16 @@ for (const entry of known) {
   } catch (e) { logLine({ channel: id, action: 'error', reason: 'submit failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
 }
 
-fs.writeFileSync(`${BASE}/state/known_channels.json`, JSON.stringify(kept, null, 2));
-fs.writeFileSync(`${BASE}/state/reclaimed_channels.json`, JSON.stringify(reclaimed, null, 2));
+// Merge under the shared lock semantics: re-read current file so ids
+// appended by a session/scan during this run are not clobbered.
+let current = [];
+try { current = JSON.parse(fs.readFileSync(`${BASE}/state/known_channels.json`, 'utf8')); } catch { current = []; }
+const doneIds = new Set(reclaimed.map((r) => r.id));
+const keptIds = new Set(kept.map((e) => e.id));
+for (const e of current) if (!doneIds.has(e.id) && !keptIds.has(e.id)) kept.push(e);
+fs.writeFileSync(`${BASE}/state/known_channels.json.tmp`, JSON.stringify(kept, null, 2));
+fs.renameSync(`${BASE}/state/known_channels.json.tmp`, `${BASE}/state/known_channels.json`);
+fs.writeFileSync(`${BASE}/state/reclaimed_channels.json.tmp`, JSON.stringify(reclaimed, null, 2));
+fs.renameSync(`${BASE}/state/reclaimed_channels.json.tmp`, `${BASE}/state/reclaimed_channels.json`);
 console.log(`reclaim: done — submitted=${submitted} kept=${kept.length} reclaimed_total=${reclaimed.length}`);
 await api.disconnect();
