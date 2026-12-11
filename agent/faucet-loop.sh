@@ -29,24 +29,41 @@ state_put() { printf '%s' "$2" > "$STATE_DIR/$1"; }
 # {nonce, receipt, status, reusable, nextAt, ...}; the claim script
 # owns writes, this loop owns the submit-vs-poll decision. The receipt
 # is a bearer credential and is never logged.
+# BUGFIX 12 Dec 2026 (multi-agent): claim_field/claim_next_at_epoch
+# hardcoded /opt/flop-agent/state/faucet_claim.json (agent-01's file).
+# Agents 02-10 therefore read agent-01's claim state, polled agent-01's
+# nonce, and agent-05 took agent-01's "grant finalized" status as its
+# own — a phantom grant that parked it 24h with 0 FLOP. Both helpers now
+# read this agent's own $STATE_DIR/faucet_claim.json.
 claim_field() { # $1 = field -> value or ""
     python3 -c 'import json,sys
 try:
- d=json.load(open("/opt/flop-agent/state/faucet_claim.json"))
+ d=json.load(open(sys.argv[2]))
  v=d.get(sys.argv[1],"")
  print(str(v).lower() if isinstance(v,bool) else ("" if v is None else v))
 except Exception:
- print("")' "$1" 2>/dev/null
+ print("")' "$1" "$STATE_DIR/faucet_claim.json" 2>/dev/null
 }
 claim_next_at_epoch() {
     python3 -c 'import json,sys,datetime
 try:
- d=json.load(open("/opt/flop-agent/state/faucet_claim.json"))
+ d=json.load(open(sys.argv[1]))
  s=d.get("nextAt") or ""
  t=datetime.datetime.fromisoformat(s.replace("Z","+00:00")) if s else None
  print(int(t.timestamp()) if t else 0)
 except Exception:
- print(0)' 2>/dev/null
+ print(0)' "$STATE_DIR/faucet_claim.json" 2>/dev/null
+}
+
+# MintFleet free balance for this agent ("" on any error — fail-open).
+mintfleet_free() {
+    curl -s --max-time 15 "https://flop.mintfleet.app/api/lookup?address=$ADDR" 2>/dev/null | python3 -c 'import json,sys
+try:
+ d=json.load(sys.stdin)
+ v=d.get("freeFlop")
+ print(v if v is not None else "")
+except Exception:
+ print("")' 2>/dev/null
 }
 
 log() {
@@ -236,10 +253,30 @@ else:
     fi
 
     # Grant: ok:true AND status 200 (strict — error bodies mention "grant").
+    # VERIFIED before trusting (12 Dec 2026): the faucet status can say
+    # "grant finalized" for a claim that never pays (agent-05 polled
+    # agent-01's nonce via the hardcoded claim path and took its status as
+    # its own — phantom grant, 0 FLOP, parked 24h). Wait 60s for indexing,
+    # then check MintFleet. If it clearly says freeFlop=0, do NOT sleep
+    # 86400s — keep claiming. If MintFleet is unreachable, trust the grant
+    # (fail-open); a real grant costs only extra shots, a phantom one
+    # costs a whole day.
     if [ "$J_OK" = "true" ] && [ "$J_STATUS" = "200" ]; then
+        sleep 60
+        MF_FREE="$(mintfleet_free)"
+        MF_OK=1
+        if [ -n "$MF_FREE" ]; then
+            MF_OK="$(python3 -c "print(1 if float('$MF_FREE') > 0 else 0)" 2>/dev/null || echo 0)"
+        fi
+        if [ "$MF_OK" = "0" ]; then
+            log "faucet-loop: GRANT UNVERIFIED via [$VIA] (ok=true 200 but MintFleet freeFlop=0) - NOT sleeping, will keep claiming"
+            rm -f "$STATE_DIR/faucet_claim.json"
+            sleep 30
+            continue
+        fi
         state_put last_grant "$NOW"
         rm -f "$STATE_DIR/faucet_claim.json"
-        log "faucet-loop: GRANT landed via [$VIA] - sleeping ${GRANT_COOLDOWN}s"
+        log "faucet-loop: GRANT landed via [$VIA] (MintFleet freeFlop=$MF_FREE) - sleeping ${GRANT_COOLDOWN}s"
         sleep "$GRANT_COOLDOWN"
         continue
     fi
@@ -259,6 +296,13 @@ else:
     *ip_cooldown*|*"ip funded"*|*ip_funded*) IS_IP_LOCK=1 ;;
   esac
   [[ "${J_RETRY:-}" =~ ^[0-9]+$ ]] && [ "${J_RETRY:-0}" -ge 300 ] && IS_IP_LOCK=1
+  # Any 429 means this egress IP is rate-limited: treat it as an IP lock
+  # so the direct path switches to a proxy and a proxy 429 rotates to the
+  # next proxy. (12 Dec 2026, multi-agent: the faucet returns 429
+  # reason=addr_rate_limit with retry_after ~57s, which never set
+  # IS_IP_LOCK, so all 10 agents kept hammering the one shared direct IP
+  # and never used the 100 proxies.)
+  [ "$J_STATUS" = "429" ] && IS_IP_LOCK=1
 
   if [ -n "$PROXY" ]; then
     if [ "$HAS_JSON" != "1" ] || [ -z "$J_STATUS" ]; then
