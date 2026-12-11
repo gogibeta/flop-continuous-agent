@@ -308,6 +308,8 @@ tee/redirect it (the command above redirects to
 `logs/loop-<today-UTC>.log`). If a log file is missing, read the pane:
 `tmux capture-pane -t flop-loop -p | tail -20`.
 
+Before step 8, read `docs/LESSONS-2026-12-11.md` — fresh-wallet bootstrap, faucet grant shapes (202), voucher formula, watchdog, and Altare SSH/domain quirks verified 11 Dec 2026. Start `agent/watchdog.sh` in tmux `flop-watchdog` after step 7 so dead services revive within 60s.
+
 ## 8. Public dashboard: extra port + domain + password
 
 This is console-only (the API token cannot do it) and it costs bolts.
@@ -364,13 +366,7 @@ This is console-only (the API token cannot do it) and it costs bolts.
   only backs off 5 minutes. A grant returns `"ok": true` +
   `"status": 200` and starts a 24-hour cooldown. Claims use the async
   lane (sign + POST `async:true`, poll receipt); proxy rotation is
-  claim-only while the direct IP is locked. One claim stays pending
-  at a time (`state/faucet_claim.json` holds its nonce + receipt):
-  the loop polls the receipt (GET `.../status`, Bearer receipt)
-  instead of submitting a fresh claim every shot, reuses the same
-  nonce on a queue-busy refusal, mints a fresh nonce only on a
-  definitive refusal, and waits until `nextEligibleAt` / `nextFreeAt`
-  when a refusal carries one.
+  claim-only while the direct IP is locked.
 - The dashboard shows balance, **vouchers earned in units** (with an
   EARNED badge once > 0, UNKNOWN if a read fails — a failed read is
   "unknown", never "none"), a stream table, a voucher-economics line
