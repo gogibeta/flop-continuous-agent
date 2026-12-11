@@ -12,6 +12,16 @@ from datetime import datetime, timezone
 
 status_path, out_path, log_path = sys.argv[1], sys.argv[2], sys.argv[3]
 
+# Agent dir + label derived from the output path (not hardcoded to
+# agent-01). BUGFIX 12 Dec 2026 (MISTAKES #51): dashboard.py labelled
+# every page "flop-agent-01" and its faucet fallback globbed agent-01's
+# logs. out_path is <agent_dir>/dashboard/index.html, so the agent dir
+# is two levels up; "flop-agent" (agent-01) maps to "flop-agent-01".
+AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(out_path)))
+AGENT_LABEL = os.path.basename(AGENT_DIR)
+if AGENT_LABEL == "flop-agent":
+    AGENT_LABEL = "flop-agent-01"
+
 try:
     st = json.load(open(status_path))
 except Exception as e:
@@ -20,7 +30,7 @@ except Exception as e:
 
 def _static_faucet_fallback():
     import glob as _g, json as _j
-    files = sorted(_g.glob("/opt/flop-agent/logs/faucet-loop-*.log"))
+    files = sorted(_g.glob(os.path.join(AGENT_DIR, "logs", "faucet-loop-*.log")))
     if not files:
         return "[]"
     try:
@@ -203,14 +213,14 @@ tabsEl.querySelectorAll(".tab-btn").forEach(b=>b.addEventListener("click",()=>{c
 metaEl.textContent=`Fleet total: ${fleet.total_balance!=null?fleet.total_balance.toFixed(4):"-"} FLOP · ${fleet.total_vouchers!=null?fleet.total_vouchers.toFixed(2):"-"} vouchers · updated ${new Date(fleet.ts*1000).toLocaleTimeString()}`;
 if(cur==="overview"){bodyEl.innerHTML=`<table><tr><th>Agent</th><th>Status</th><th>Balance</th><th>Vouchers</th><th>Next action</th><th>Next claim</th></tr>`+ags.map(a=>`<tr><td>Agent ${a.num}<br><code style="font-size:0.7rem">${esc((a.address||"").slice(0,12))}…</code></td><td>${a.up?"🟢":"🔴"}</td><td>${a.balance!=null?a.balance.toFixed(4):"-"}</td><td>${a.vouchers!=null?a.vouchers.toFixed(2):"-"}</td><td>${esc(a.next_action||"-")}</td><td style="font-size:0.8rem">${esc(a.next_claim||"-")}</td></tr>`).join("")+`</table>`;}
 else{const a=ags.find(x=>x.num===cur);bodyEl.innerHTML=a?`<h3 style="margin:8px 0">Agent ${a.num}</h3>`+card(a):"<p>No data for this agent yet.</p>";}}
-async function poll(){try{const r=await fetch("/api/fleet",{credentials:"same-origin",cache:"no-store"});if(!r.ok)throw new Error("HTTP "+r.status);fleet=await r.json();render();}catch(e){metaEl.textContent="Fleet unavailable ("+e.message+") — static page still shows agent-01 below.";}}
+async function poll(){try{const r=await fetch("/api/fleet",{credentials:"same-origin",cache:"no-store"});if(!r.ok)throw new Error("HTTP "+r.status);fleet=await r.json();render();}catch(e){metaEl.textContent="Fleet unavailable ("+e.message+") — static page still shows {esc(AGENT_LABEL)} below.";}}
 poll();setInterval(poll,10000);})();</script>'''
 
 doc = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="120">
-<title>FLOP agent — flop-agent-01 status</title>
+<title>FLOP agent — {esc(AGENT_LABEL)} status</title>
 <style>
 :root{{color-scheme:dark}}
 *{{box-sizing:border-box}}
@@ -230,7 +240,7 @@ th{{color:#9db3a4}} .log{{background:#0d1117;border:1px solid #21262d;border-rad
 </style>{live_style}
 </head><body>
 <h1>🌊 FLOP testnet agent</h1>
-<p class="muted">flop-agent-01 · auto-refreshes every 2 min · generated {esc(now)} · dry-run: {esc(st.get('dry_run', '?'))}</p>
+<p class="muted">{esc(AGENT_LABEL)} · auto-refreshes every 2 min · generated {esc(now)} · dry-run: {esc(st.get('dry_run', '?'))}</p>
 
 <div class="card hero" style="border:2px solid rgba(245,214,123,.65)"><h2>Next faucet claim</h2>
 <p style="font-size:1.6rem;font-weight:800">{esc(st.get('next_faucet_window_utc','unknown'))}</p>
