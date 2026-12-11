@@ -17,7 +17,13 @@ from functools import partial
 PORT = int(sys.argv[1])
 BIND = sys.argv[2]
 DIRECTORY = sys.argv[3]
-HASH_FILE = "/opt/flop-agent/.dashboard_pw_hash"
+# BASE is this script's own directory (not a hardcoded /opt/flop-agent).
+# BUGFIX 12 Dec 2026 (MISTAKES #51): the old hardcoded paths meant
+# agents 02-10 read agent-01's password hash, balance, vouchers and
+# logs. Only the fleet endpoint used per-agent paths. Now every path
+# resolves from the script's own dir, so the file works for any agent.
+BASE = os.path.dirname(os.path.abspath(__file__))
+HASH_FILE = os.path.join(BASE, ".dashboard_pw_hash")
 USER = "flop"
 
 
@@ -39,7 +45,7 @@ if not SALT:
 import json as _json, re as _re
 import urllib.request as _urlreq
 
-AGENT_SS58 = "5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ"
+AGENT_SS58 = "YOUR_WALLET_ADDRESS"
 
 def _fetch_json(url, timeout=10):
     try:
@@ -81,13 +87,13 @@ def _build_live_payload():
         except Exception:
             pass
     if bal is None:
-        t = _read_text("/opt/flop-agent/state/balance")
+        t = _read_text(os.path.join(BASE, "state/balance"))
         try:
             bal = float(t); bal_src = "state-file"
         except Exception:
             pass
     if vouch is None:
-        t = _read_text("/opt/flop-agent/state/vouchers")
+        t = _read_text(os.path.join(BASE, "state/vouchers"))
         try:
             vouch = float(t.split()[-1]); vouch_src = "state-file"
         except Exception:
@@ -106,7 +112,7 @@ def _build_fleet_payload():
     """Multi-agent fleet summary (12 Dec 2026, 10 agents). Reads each
     agent's loop-written dashboard/status.json (local files, no API
     calls) so the fleet page costs nothing extra. An agent whose
-    status.json is missing or older than 10 min is reported as down."""
+    status.json is missing or older than 40 min is reported as down."""
     import glob as _g, os as _o
     now = int(time.time())
     agents = []
@@ -118,7 +124,6 @@ def _build_fleet_payload():
         a = {"num": num, "up": False}
         try:
             st = _json.load(open(sp))
-            a["up"] = True; up += 1
             a["address"] = st.get("agent", "")
             try: a["balance"] = float(st.get("balance_flop") or 0)
             except Exception: a["balance"] = 0.0
@@ -135,10 +140,17 @@ def _build_fleet_payload():
                 # 40 min, not 10: a loop running a 1200s session (+600s
                 # wrapper overhead) does not rewrite status.json while the
                 # session runs, so 10 min falsely flags a busy agent down.
-                if age > 2400: a["up"] = False
+                a["up"] = age <= 2400
             except Exception:
                 a["age_secs"] = -1
-            total_bal += a["balance"]; total_vouch += a["vouchers"]
+                a["up"] = False
+            # MISTAKES #51 (B4-1): `up` and the totals used to be
+            # incremented BEFORE the age check, so a stale agent showed
+            # red in its own card but still counted toward fleet.up and
+            # both totals. Now only up-to-date agents count.
+            if a["up"]:
+                up += 1
+                total_bal += a["balance"]; total_vouch += a["vouchers"]
         except Exception as e:
             a["error"] = str(e)[:80]
         agents.append(a)
@@ -161,7 +173,7 @@ def _read_text(path):
 def _build_logs_payload():
     now = int(time.time())
     day = time.strftime("%Y-%m-%d", time.gmtime(now))
-    base = "/opt/flop-agent"
+    base = BASE
     fl_path = f"{base}/logs/faucet-loop-{day}.log"
     stats = {"total_shots": 0, "grants_200": 0, "busy_503": 0, "ip_lock_429": 0, "addr_rate_429": 0, "spend_403": 0, "timeouts": 0}
     try:
