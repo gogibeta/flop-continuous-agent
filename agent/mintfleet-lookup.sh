@@ -11,7 +11,7 @@
 # back to this lookup instead of keeping last-good silently.
 #
 # Verified live 11 Dec 2026 ~02:20 IST for our agent
-# 5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ:
+# YOUR_WALLET_ADDRESS:
 #   GET /api/lookup?address=<ss58> -> freeFlop 2.1461, agentVoucher
 #   6.77, refillUnlocked true, nextAction "claim_daily_refill" —
 #   agreeing with flopscan (balance 2.146137, vouchers 6.77).
@@ -44,7 +44,7 @@
 #     flopmesh.com; switching is a separate decision).
 #   - The starter lane (lookup says eligible false, openNow false).
 set -u
-AGENT="${AGENT:-5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ}"
+AGENT="${AGENT:-YOUR_WALLET_ADDRESS}"
 BASE="https://flop.mintfleet.app"
 
 lookup() {
@@ -56,6 +56,12 @@ lookup() {
   # python's stdin, and a pipe would override it.
   tmp="$(mktemp)"
   printf '%s' "$raw" > "$tmp"
+  # MISTAKES #51: the loop's fee guard (fee_too_high) reads
+  # state/mintfleet-lookup.json for feeMultiplier, but nothing ever
+  # wrote that file — the guard was dead. When MINTFLEET_RAW_FILE is
+  # set (the loop sets it to $STATE_DIR/mintfleet-lookup.json), save
+  # the raw lookup JSON there so the fee guard goes live.
+  if [ -n "${MINTFLEET_RAW_FILE:-}" ]; then printf '%s' "$raw" > "$MINTFLEET_RAW_FILE" 2>/dev/null || true; fi
   python3 - "$tmp" <<'PY' 2>/dev/null || echo "unknown"
 import json, sys
 try:
