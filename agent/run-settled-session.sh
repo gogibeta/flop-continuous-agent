@@ -195,7 +195,7 @@ curl -fsS --max-time 30 "https://testnet.flopscan.io/api/accounts/$AGENT/transac
 # --- Record any channel id the CLI printed, for the loop's reclaim check ---
 # (known_channels.json: the loop tracks these per-channel instead of
 # relying on `flop channel list`, which times out / returns empty.)
-python3 - "$OUT_DIR/session.json" "$FLOP_DIR/state/known_channels.json" <<'PY' 2>/dev/null || true
+flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/session.json" "$FLOP_DIR/state/known_channels.json" <<'PY' 2>/dev/null || true
 import json, re, sys, time, os
 src, dst = sys.argv[1], sys.argv[2]
 try: text = open(src, errors="ignore").read()
@@ -243,7 +243,7 @@ PY
   if [ -n "$OPEN_TX" ]; then
     set -- $OPEN_TX
     timeout 90 node "$FLOP_DIR/find-channel-by-tx.mjs" "$1" "$AGENT" "$2" > "$OUT_DIR/.events.tmp" 2>/dev/null
-    python3 - "$OUT_DIR/.events.tmp" "$FLOP_DIR/state/known_channels.json" "$AGENT" <<'PY' 2>/dev/null || true
+    flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/.events.tmp" "$FLOP_DIR/state/known_channels.json" "$AGENT" <<'PY' 2>/dev/null || true
 import json, re, sys, time, os
 events_file, dst, agent = sys.argv[1], sys.argv[2], sys.argv[3]
 try: text = open(events_file, errors="ignore").read()
@@ -271,7 +271,7 @@ fi
 # 2 channels, 0x1d530852 and 0xba945d95, sat in stderr but never reached
 # known_channels.json). Silent no-op if none found.
 if ! grep -qE '0x[0-9a-fA-F]{64}' "$OUT_DIR/session.json" 2>/dev/null; then
-  python3 - "$OUT_DIR/session.stderr.log" "$FLOP_DIR/state/known_channels.json" <<'PY' 2>/dev/null || true
+  flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/session.stderr.log" "$FLOP_DIR/state/known_channels.json" <<'PY' 2>/dev/null || true
 import json, re, sys, time, os
 src, dst = sys.argv[1], sys.argv[2]
 try: text = open(src, errors="ignore").read()
