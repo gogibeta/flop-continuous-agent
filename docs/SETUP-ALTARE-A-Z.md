@@ -310,6 +310,15 @@ tee/redirect it (the command above redirects to
 
 Before step 8, read `docs/LESSONS-2026-12-11.md` — fresh-wallet bootstrap, faucet grant shapes (202), voucher formula, watchdog, and Altare SSH/domain quirks verified 11 Dec 2026. Start `agent/watchdog.sh` in tmux `flop-watchdog` after step 7 so dead services revive within 60s.
 
+## MUST: claim the dashboard website — it shows everything
+After setup you **must** claim/set up the dashboard website (public
+domain + Basic Auth, see SETUP-ALTARE-A-Z step 8) and open it. It is
+the single place to see all things: next faucet claim time + live
+countdown, claim/refill status (spend gate, next action), refunds /
+reclaimed escrow, balance & vouchers, last session, cheapest offers,
+latest FLOP tweets, and live logs/telemetry tabs. Do not judge the
+agent from log files alone — check the website first.
+
 ## 8. Public dashboard: extra port + domain + password
 
 This is console-only (the API token cannot do it) and it costs bolts.

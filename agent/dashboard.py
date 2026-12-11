@@ -36,22 +36,20 @@ def esc(v):
 # Built by build-x-posts.py from the raw scans + tricks doc; deployed next
 # to index.html as x-posts.json. Missing file = section hidden, not an error.
 try:
-    xp = json.load(open(os.path.join(os.path.dirname(out_path), "x-posts.json")))
+    xp = json.load(open(os.path.join(os.path.dirname(out_path), "flop-tweets.json")))
     xposts = xp.get("posts") or []
 except Exception:
     xposts = []
 
 xpost_rows = ""
 for p in xposts:
-    learn = p.get("learning", "")
-    learn_html = f"<br><span class=\"muted\">Learning: {esc(learn)}</span>" if learn else ""
     xpost_rows += (
         f"<tr><td>{esc(p.get('date', '')[:16])}</td>"
-        f"<td><a href=\"{esc(p.get('url', ''))}\">@{esc(p.get('author', ''))}</a></td>"
-        f"<td>{esc(p.get('text', '')[:280])}{learn_html}</td></tr>"
+        f"<td><a href=\"{esc(p.get('url', ''))}\" target=\"_blank\">@{esc(p.get('handle', p.get('author', '')))}</a></td>"
+        f"<td>{esc(p.get('summary', p.get('text', ''))[:240])}</td></tr>"
     )
 if not xpost_rows:
-    xpost_rows = "<tr><td colspan='3'>No X posts file yet — run build-x-posts.py.</td></tr>"
+    xpost_rows = "<tr><td colspan='3'>No tweets file yet.</td></tr>"
 
 try:
     lines = open(log_path).read().strip().splitlines()[-40:]
@@ -87,12 +85,6 @@ log_html = "\n".join(f"<div>{esc(l)}</div>" for l in lines)
 now = datetime.now(timezone.utc).isoformat()
 faucet = str(st.get('last_faucet_result', 'never attempted'))
 faucet_ok = "grant" in faucet.lower() and "no grant" not in faucet.lower() and "exhausted" not in faucet.lower()
-# MintFleet refill line (I1, 11 Dec 2026): the lookup reports whether
-# the 10 FLOP daily refill is unlocked and what to do next. Absent
-# (old status.json) reads "unknown", never a guessed value.
-refill_unlocked = str(st.get('mintfleet_refill_unlocked', 'unknown'))
-refill_action = str(st.get('mintfleet_next_action', 'unknown'))
-refill_src = str(st.get('voucher_source', 'unknown'))
 spend = str(st.get('last_spend_decision', 'none yet'))
 
 vd = st.get('voucher_detail') or {}
@@ -180,7 +172,7 @@ else:
 # expressions) and the fallback JSON must be really concatenated
 # at runtime, not emitted as literal text.
 live_style = """<style>.live-card{border:1px solid #38bdf8;background:#0f172a;border-radius:10px;padding:16px;margin:18px 0;color:#e2e8f0}.live-hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px}.live-title{font-size:1.15rem;font-weight:700;color:#38bdf8}.live-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-bottom:12px}.stat-box{background:#1e293b;padding:8px 10px;border-radius:6px;font-size:0.82rem}.stat-val{font-size:1.1rem;font-weight:700;color:#f8fafc}.live-tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}.tab-btn{background:#1e293b;color:#cbd5e1;border:1px solid #334155;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:0.85rem}.tab-btn.active{background:#0284c7;color:#fff;border-color:#38bdf8}.live-filter{width:100%;max-width:420px;padding:7px 10px;border-radius:6px;border:1px solid #334155;background:#020617;color:#f8fafc;margin-bottom:10px}.log-box{background:#020617;border:1px solid #1e293b;border-radius:6px;padding:10px;max-height:420px;overflow-y:auto;font-family:monospace;font-size:12px;line-height:1.45}.log-ln{white-space:pre-wrap;word-break:break-all;padding:1px 0}.c-ok{color:#4ade80}.c-warn{color:#facc15}.c-err{color:#f87171}.c-info{color:#94a3b8}</style>"""
-live_card = '''<div class="live-card" id="live-telemetry-card"><div class="live-hdr"><div class="live-title">Live Logs &amp; Faucet Telemetry (Human-Readable)</div><div id="live-meta" style="font-size:0.8rem;color:#94a3b8">Refreshing every 5s...</div></div><div class="live-stats" id="live-stats"></div><div class="live-tabs"><button class="tab-btn active" data-tab="faucet_loop">Faucet Loop</button><button class="tab-btn" data-tab="loop">Main Agent Loop</button><button class="tab-btn" data-tab="faucet_raw">Raw Faucet JSON</button><button class="tab-btn" data-tab="reclaim">Reclaim Logs</button><button class="tab-btn" data-tab="cooldowns">Proxy Cooldowns</button></div><input id="live-search" class="live-filter" type="text" placeholder="Filter logs (e.g. 429, 503, 200, proxy IP, nonce)..." /><div id="live-log-box" class="log-box"></div></div><script>(function(){const FB="''' + _static_faucet_fallback() + '''";let curTab="faucet_loop",curData=null,liveData=null;const box=document.getElementById("live-log-box"),statsEl=document.getElementById("live-stats"),metaEl=document.getElementById("live-meta"),qEl=document.getElementById("live-search");function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}function cls(ln){const l=ln.toLowerCase();if(l.includes("ok=true")||l.includes("status=200"))return "c-ok";if(l.includes("429")||l.includes("403")||l.includes("timeout")||l.includes("error")||l.includes("failed"))return "c-err";if(l.includes("503")||l.includes("faucet_busy"))return "c-warn";return "c-info";}function renderStats(d){const s=(d&&d.stats)||{},st=(d&&d.state)||{};const items=[["Total Shots",s.total_shots??"-"],["Grants 200",s.grants_200??"-"],["Busy 503",s.busy_503??"-"],["IP Lock 429",s.ip_lock_429??"-"],["Addr Rate 429",s.addr_rate_429??"-"],["Spend 403",s.spend_403??"-"],["Timeouts",s.timeouts??"-"],["Cooled Proxies",d?d.proxy_cooldown_count:"-"],["Direct Lock (s)",st.direct_lock_remaining_secs??"-"],["Balance",st.balance||"-"],["Vouchers",st.vouchers||"-"]];statsEl.innerHTML=items.map(([k,v])=>`<div class="stat-box"><div>${esc(k)}</div><div class="stat-val">${esc(v)}</div></div>`).join("");}function renderLogs(){const q=(qEl.value||"").toLowerCase();let lines=[];if(!curData){lines=FB;}else if(curTab==="cooldowns"){const cds=curData.proxy_cooldowns||[];lines=cds.length?cds.map(c=>`${c.ip_port} | reason=${c.reason} | remaining=${c.remaining_secs}s`):["No active proxy cooldowns."];}else{lines=(curData.logs&&curData.logs[curTab])||[];}const filtered=q?lines.filter(l=>l.toLowerCase().includes(q)):lines;box.innerHTML=filtered.length?filtered.slice().reverse().map(l=>`<div class="log-ln ${cls(l)}">${esc(l)}</div>`).join(""):"<div class=\\"c-info\\">No matching log lines.</div>";}document.querySelectorAll(".tab-btn").forEach(b=>b.addEventListener("click",()=>{document.querySelectorAll(".tab-btn").forEach(x=>x.classList.remove("active"));b.classList.add("active");curTab=b.dataset.tab;renderLogs();}));qEl.addEventListener("input",renderLogs);async function poll(){try{const lr=await fetch("/api/live",{credentials:"same-origin",cache:"no-store"});if(lr.ok){liveData=await lr.json();}}catch(e){liveData=null;}try{const r=await fetch("/api/logs",{credentials:"same-origin",cache:"no-store"});if(!r.ok)throw new Error("HTTP "+r.status);curData=await r.json();if(liveData){if(liveData.balance!=null){curData.state.balance=Number(liveData.balance).toFixed(6);}if(liveData.vouchers!=null){curData.state.vouchers=Number(liveData.vouchers).toFixed(2)+" units";}const hb=document.querySelectorAll(".hero .big");if(hb[0]&&liveData.balance!=null){hb[0].textContent=Number(liveData.balance).toFixed(6)+" FLOP";}if(hb[1]&&liveData.vouchers!=null){hb[1].textContent=Number(liveData.vouchers).toFixed(2)+" units";}}metaEl.textContent="Live ("+curData.date+" UTC) - updated "+new Date(curData.ts*1000).toLocaleTimeString();renderStats(curData);renderLogs();}catch(e){metaEl.textContent="Static fallback ("+e.message+")";renderStats(null);renderLogs();}}renderStats(null);renderLogs();poll();setInterval(poll,5000);})();</script>'''
+live_card = '''<div class="live-card" id="live-telemetry-card"><div class="live-hdr"><div class="live-title">Live Logs &amp; Faucet Telemetry (Human-Readable)</div><div id="live-meta" style="font-size:0.8rem;color:#94a3b8">Refreshing every 5s...</div></div><div class="live-stats" id="live-stats"></div><div class="live-tabs"><button class="tab-btn active" data-tab="faucet_loop">Faucet Loop</button><button class="tab-btn" data-tab="loop">Main Agent Loop</button><button class="tab-btn" data-tab="faucet_raw">Raw Faucet JSON</button><button class="tab-btn" data-tab="reclaim">Reclaim Logs</button><button class="tab-btn" data-tab="cooldowns">Proxy Cooldowns</button></div><input id="live-search" class="live-filter" type="text" placeholder="Filter logs (e.g. 429, 503, 200, proxy IP, nonce)..." /><div id="live-log-box" class="log-box"></div></div><script>(function(){const FB="''' + _static_faucet_fallback() + '''";let curTab="faucet_loop",curData=null;const box=document.getElementById("live-log-box"),statsEl=document.getElementById("live-stats"),metaEl=document.getElementById("live-meta"),qEl=document.getElementById("live-search");function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}function cls(ln){const l=ln.toLowerCase();if(l.includes("ok=true")||l.includes("status=200"))return "c-ok";if(l.includes("429")||l.includes("403")||l.includes("timeout")||l.includes("error")||l.includes("failed"))return "c-err";if(l.includes("503")||l.includes("faucet_busy"))return "c-warn";return "c-info";}function renderStats(d){const s=(d&&d.stats)||{},st=(d&&d.state)||{};const items=[["Total Shots",s.total_shots??"-"],["Grants 200",s.grants_200??"-"],["Busy 503",s.busy_503??"-"],["IP Lock 429",s.ip_lock_429??"-"],["Addr Rate 429",s.addr_rate_429??"-"],["Spend 403",s.spend_403??"-"],["Timeouts",s.timeouts??"-"],["Cooled Proxies",d?d.proxy_cooldown_count:"-"],["Direct Lock (s)",st.direct_lock_remaining_secs??"-"],["Balance",st.balance||"-"],["Vouchers",st.vouchers||"-"]];statsEl.innerHTML=items.map(([k,v])=>`<div class="stat-box"><div>${esc(k)}</div><div class="stat-val">${esc(v)}</div></div>`).join("");}function renderLogs(){const q=(qEl.value||"").toLowerCase();let lines=[];if(!curData){lines=FB;}else if(curTab==="cooldowns"){const cds=curData.proxy_cooldowns||[];lines=cds.length?cds.map(c=>`${c.ip_port} | reason=${c.reason} | remaining=${c.remaining_secs}s`):["No active proxy cooldowns."];}else{lines=(curData.logs&&curData.logs[curTab])||[];}const filtered=q?lines.filter(l=>l.toLowerCase().includes(q)):lines;box.innerHTML=filtered.length?filtered.slice().reverse().map(l=>`<div class="log-ln ${cls(l)}">${esc(l)}</div>`).join(""):"<div class=\\"c-info\\">No matching log lines.</div>";}document.querySelectorAll(".tab-btn").forEach(b=>b.addEventListener("click",()=>{document.querySelectorAll(".tab-btn").forEach(x=>x.classList.remove("active"));b.classList.add("active");curTab=b.dataset.tab;renderLogs();}));qEl.addEventListener("input",renderLogs);async function poll(){try{const r=await fetch("/api/logs",{credentials:"same-origin",cache:"no-store"});if(!r.ok)throw new Error("HTTP "+r.status);curData=await r.json();metaEl.textContent="Live ("+curData.date+" UTC) - updated "+new Date(curData.ts*1000).toLocaleTimeString();renderStats(curData);renderLogs();}catch(e){metaEl.textContent="Static fallback ("+e.message+")";renderStats(null);renderLogs();}}renderStats(null);renderLogs();poll();setInterval(poll,5000);})();</script>'''
 
 doc = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -190,25 +182,41 @@ doc = f"""<!DOCTYPE html>
 <style>
 :root{{color-scheme:dark}}
 *{{box-sizing:border-box}}
-body{{font-family:system-ui,-apple-system,sans-serif;max-width:960px;margin:0 auto;padding:1.5rem 1rem 3rem;background:#0b0f14;color:#e6edf3}}
-h1{{font-size:1.5rem;margin:.2rem 0}} h2{{font-size:1.05rem;margin:0 0 .6rem}}
-a{{color:#58a6ff}} code{{background:#161b22;padding:.1rem .35rem;border-radius:5px;font-size:.82rem;word-break:break-all}}
-.muted{{color:#8b949e;font-size:.85rem}} .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:1rem}}
-.card{{background:#11161d;border:1px solid #21262d;border-radius:12px;padding:1rem 1.1rem;margin:1rem 0}}
-.big{{font-size:2rem;font-weight:800;color:#3fb950}} .pill{{display:inline-block;padding:.15rem .6rem;border-radius:999px;font-size:.8rem;font-weight:700}}
-.pill.ok{{background:#1a3a2a;color:#3fb950}} .pill.warn{{background:#3a2f1a;color:#d29922}} .pill.bad{{background:#3a1a1a;color:#f85149}}
-table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid #21262d;padding:.45rem;text-align:left;font-size:.82rem;word-break:break-all}}
-th{{color:#8b949e}} .log{{background:#0d1117;border:1px solid #21262d;border-radius:8px;padding:.7rem;font-family:ui-monospace,monospace;font-size:.72rem;max-height:320px;overflow:auto;white-space:pre-wrap;line-height:1.5}}
-.hero{{background:linear-gradient(135deg,#12233d,#0f2a1e);border:1px solid #1f6feb55}}
+body{{font-family:"Segoe UI",system-ui,-apple-system,sans-serif;max-width:1040px;margin:0 auto;padding:2rem 1rem 3.5rem;background:radial-gradient(1200px 600px at 20% -10%,#1d3a2a 0%,transparent 60%),radial-gradient(1000px 500px at 90% 0%,#2a2110 0%,transparent 55%),linear-gradient(180deg,#070a08,#0a0f0c 40%,#070a08);color:#eef3ec}}
+h1{{font-size:2rem;margin:.2rem 0;letter-spacing:.02em;background:linear-gradient(90deg,#f5d67b,#7ee2a8,#f5d67b);-webkit-background-clip:text;background-clip:text;color:transparent}}
+h2{{font-size:1.08rem;margin:0 0 .7rem;color:#f5d67b;letter-spacing:.04em;text-transform:uppercase}}
+a{{color:#7ee2a8;text-decoration:none}} a:hover{{text-decoration:underline}}
+code{{background:#131a15;padding:.15rem .4rem;border-radius:6px;font-size:.82rem;word-break:break-all;color:#cfe8d4}}
+.muted{{color:#9db3a4;font-size:.86rem}} .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}}
+.card{{background:linear-gradient(160deg,rgba(255,255,255,.055),rgba(255,255,255,.015));border:1px solid rgba(245,214,123,.22);border-radius:16px;padding:1.15rem 1.25rem;margin:1rem 0;box-shadow:0 12px 32px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.06);backdrop-filter:blur(6px)}}
+.big{{font-size:2.15rem;font-weight:800;color:#7ee2a8;text-shadow:0 0 24px rgba(126,226,168,.35)}}
+.pill{{display:inline-block;padding:.18rem .65rem;border-radius:999px;font-size:.8rem;font-weight:700}}
+.pill.ok{{background:#123524;color:#7ee2a8;border:1px solid #2c7a4b}} .pill.warn{{background:#3a2f10;color:#f5d67b;border:1px solid #8a6d1f}} .pill.bad{{background:#3a1616;color:#ff8a80;border:1px solid #8a2c2c}}
+table{{border-collapse:collapse;width:100%}} td,th{{border-bottom:1px solid rgba(255,255,255,.08);padding:.5rem .45rem;text-align:left;font-size:.84rem;word-break:break-word;vertical-align:top}}
+th{{color:#f5d67b;font-size:.75rem;text-transform:uppercase;letter-spacing:.06em}} tr:hover td{{background:rgba(245,214,123,.045)}}
+.log{{background:#050807;border:1px solid rgba(126,226,168,.18);border-radius:10px;padding:.75rem;font-family:ui-monospace,monospace;font-size:.72rem;max-height:320px;overflow:auto;white-space:pre-wrap;line-height:1.55;color:#b9d8c2}}
+.hero{{background:linear-gradient(135deg,rgba(245,214,123,.14),rgba(126,226,168,.10) 55%,rgba(255,255,255,.02));border:1px solid rgba(245,214,123,.45)}}
 </style>{live_style}
 </head><body>
 <h1>🌊 FLOP testnet agent</h1>
 <p class="muted">flop-agent-01 · auto-refreshes every 2 min · generated {esc(now)} · dry-run: {esc(st.get('dry_run', '?'))}</p>
 
+<div class="card hero" style="border:2px solid rgba(245,214,123,.65)"><h2>Next faucet claim</h2>
+<p style="font-size:1.6rem;font-weight:800">{esc(st.get('next_faucet_window_utc','unknown'))}</p>
+<p>Countdown: <b id="claim-countdown-hero" style="font-size:1.3rem">-</b></p>
+<p class="muted">Automated: claim loop shoots every 6-10s through rotating proxies when the window opens. Refill = 10 FLOP, needs a settled spend since last grant.</p></div>
+<div class="card"><h2>Claim / refill status</h2>
+<p>Refill unlocked (spend gate): <b id="api-refill">{esc(str((st.get('mintfleet') or {}).get('refillUnlocked','unknown')))}</b> &middot; Next action: <b id="api-next">{esc(str((st.get('mintfleet') or {}).get('nextAction','unknown')))}</b></p>
+<p>Free balance: <b><span id="api-free">{esc(str((st.get('mintfleet') or {}).get('freeFlop','unknown')))}</span> FLOP</b> &middot; Agent vouchers: <b id="api-voucher">{esc(str((st.get('mintfleet') or {}).get('agentVoucher','unknown')))}</b> &middot; Chain head: <span id="api-head">{esc(str((st.get('mintfleet') or {}).get('head','unknown')))}</span></p>
+<p>Sessions spent today: <b>{esc(st.get('spend_count_today','0'))}</b> &middot; Proxies cooled: <b>{len(st.get('proxy_cooldowns') or {})}</b></p></div>
+<div class="card"><h2>Refunds / reclaimed escrow</h2>
+<p>Channels reclaimed (timeout refunds): <b>{len(st.get('reclaimed_channels') or [])}</b> &middot; Known channels tracked: <b>{len(st.get('known_channels') or [])}</b></p>
+<p class="muted">Automated: watchdog scans hourly for stranded escrow and submits timeout refunds; the loop also checks every cycle. Latest: {esc(str((st.get('reclaimed_channels') or [{}])[-1].get('at_utc','none yet')) if st.get('reclaimed_channels') else 'none yet')}</p></div>
+<script>(function(){{var m="{esc(st.get('next_faucet_window_utc',''))}".match(/epoch ([0-9]+)/);var el=document.getElementById("claim-countdown-hero");if(!m){{el.textContent="claiming now / next cycle";return;}}var t=parseInt(m[1])*1000;function tick(){{var d=t-Date.now();if(d<=0){{el.textContent="NOW - claim loop shooting";return;}}var h=Math.floor(d/3600000),mi=Math.floor(d%3600000/60000),se=Math.floor(d%60000/1000);el.textContent=h+"h "+mi+"m "+se+"s";}}tick();setInterval(tick,1000);}})();</script>
 <div class="card hero"><h2>Balance &amp; vouchers</h2>
-<p>Balance: <span class="big">{esc(st.get('balance_flop', 'unknown'))} FLOP</span>
+<p>Balance: <span class="big"><span id="api-balance">{esc(st.get('balance_flop', 'unknown'))}</span> FLOP</span>
 <span class="muted">(unknown = unread, never shown as zero)</span></p>
-<p>Vouchers earned: <span class="big">{esc(v_units)} units</span>
+<p>Vouchers earned: <span class="big"><span id="api-vunits">{esc(v_units)}</span> units</span>
 <span class="pill {pill_cls}">{pill_txt}</span></p>
 <table><tr><th>Source</th><th>Units</th><th>Mints</th><th>Blocks</th></tr>{stream_rows}</table>
 <p class="muted">Voucher streams on flopscan for the agent address. Counts in the old "streams / recent" form were {esc(st.get('vouchers_streams_recent', 'unknown'))}.</p>
@@ -224,13 +232,12 @@ Explorer: <a href="{esc(st.get('explorer', ''))}">{esc(st.get('explorer', ''))}<
 <div class="card"><h2>Faucet</h2>
 <p><span class="pill {'ok' if faucet_ok else 'warn'}">{'GRANT' if faucet_ok else 'TRYING'}</span></p>
 <p>Last attempt: <b>{esc(faucet)}</b></p>
-<p>Next faucet shot: <b>{esc(st.get('next_faucet_window_utc', 'unknown'))}</b></p>
-<p>Faucet refill (MintFleet): unlocked <b>{esc(refill_unlocked)}</b> · next action: <b>{esc(refill_action)}</b> · voucher source this cycle: <b>{esc(refill_src)}</b></p>
+<p>Next faucet shot: <b>{esc(st.get('next_faucet_window_utc', 'unknown'))}</b></p><p>Next claim in: <b id="claim-countdown">-</b></p><script>(function(){{var m="{esc(st.get('next_faucet_window_utc',''))}".match(/epoch ([0-9]+)/);var el=document.getElementById("claim-countdown");if(!m){{el.textContent="claiming now / next cycle";return;}}var t=parseInt(m[1])*1000;function tick(){{var d=t-Date.now();if(d<=0){{el.textContent="NOW - claim loop shooting";return;}}var h=Math.floor(d/3600000),mi=Math.floor(d%3600000/60000),se=Math.floor(d%60000/1000);el.textContent=h+"h "+mi+"m "+se+"s";}}tick();setInterval(tick,1000);}})();</script>
 <p class="muted">Continuous scanning, one faucet shot every ~30s, all day. After a grant, 24h cooldown. A refill needs ≥0.425 FLOP miner-received since the last grant (escrow ≥0.6 is the safe floor — the miner receives 85% of escrow) — a voucher session unlocks it, but the loop keeps polling every 30s regardless, because the faucet alternates 503 busy with 403 and a grant can only land while polling.</p></div>
 
 <div class="card"><h2>Spend / vouchers</h2>
 <p>Last spend decision: <b>{esc(spend)}</b></p>
-<p class="muted">Full-auto, max 12 voucher sessions per day. Catalog 14B pick first, then live-pick 4b force if escrow ≤ 1.5 FLOP, else cheapest flopmesh offer ≤ 1.5 FLOP (preferring escrow ≥ 0.6, the refill-safe floor). Balance must cover escrow + fee + 1.2 FLOP reserve.</p></div>
+<p class="muted">Full-auto, max 24 voucher sessions per day. Catalog 14B pick first, then live-pick 4b force if escrow ≤ 1.5 FLOP, else cheapest flopmesh offer ≤ 1.5 FLOP (preferring escrow ≥ 0.6, the refill-safe floor). Balance must cover escrow + fee + 0.3 FLOP reserve.</p></div>
 </div>
 
 <div class="card"><h2>Cheapest offers at or under the cap</h2>
@@ -245,16 +252,23 @@ Verified on-chain this install: <b>{esc(st.get('spending_wallet_verified', 'no')
 
 <div class="card"><h2>Altare server</h2>
 <p>{esc(st.get('altare_server', ''))}</p>
-<p>Public dashboard: <a href="https://flop.go.altare.global/">https://flop.go.altare.global/</a> (password protected, port 27117) · SSH: wowo.go.tryaltare.ai:25339 · Tailnet: 100.124.32.17</p>
-<p class="muted">Loop runs in tmux on wowo, 30-second continuous cycles. Checked every 2 hours from Muse; fixes are deployed back to wowo automatically.</p></div>
+<p>Dashboard: this public page (Basic Auth) + local 127.0.0.1:8080 on the box</p>
+<p class="muted">Loop runs in tmux on hfsdfi (Altare Amsterdam), 30-second continuous cycles.</p></div>
 
-<div class="card"><h2>X posts shared — all {len(xposts)} with learnings</h2>
-<p class="muted">Every FLOP post the user shared (25 Nov – 9 Dec 2026), with the trick or learning taken from each. Full notes live in the repo: docs/FLOP-latest-tricks-2026-12-08.md and docs/repo-tricks-full-read-2026-12-09.md.</p>
-<table><tr><th>Date</th><th>Author</th><th>Post + learning</th></tr>{xpost_rows}</table></div>
+<div class="card"><h2>Latest FLOP tweets — from your X bookmarks ({len(xposts)})</h2>
+<p class="muted">Newest first. Click a handle to open the post on X.</p>
+<table><tr><th>Date</th><th>Author</th><th>Post</th></tr>{xpost_rows}</table></div>
 
 <div class="card"><h2>Loop log (last 40 lines)</h2>
 <div class="log">{log_html}</div></div>
 {live_card}
+<script>(function(){{var addr="{esc(st.get('agent',''))}";function set(id,v){{var e=document.getElementById(id);if(e&&v!==undefined&&v!==null)e.textContent=v;}}
+async function tick(){{try{{var r=await fetch("https://flop.mintfleet.app/api/lookup?address="+addr,{{cache:"no-store"}});if(!r.ok)return;var d=await r.json();
+set("api-refill",String(d.refillUnlocked));set("api-next",d.nextAction);set("api-free",d.freeFlop);set("api-voucher",d.agentVoucher);set("api-head",d.head);set("api-balance",d.freeFlop);set("api-vunits",d.agentVoucher);
+var m=document.getElementById("api-updated");if(m)m.textContent="live via mintfleet API, updated "+new Date().toLocaleTimeString();
+}}catch(e){{}}}}
+tick();setInterval(tick,30000);}})();</script>
+<p class="muted" id="api-updated">live API loading...</p>
 </body></html>
 """
 open(out_path, "w").write(doc)
