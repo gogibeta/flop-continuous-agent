@@ -14,7 +14,7 @@
 #
 #   CONFIRM_SPEND=yes \
 #   MINER=<ss58> MODEL=<slug> ENDPOINT=<https-origin> \
-#   MAX_FLOP=<escrow> PROMPT='<real job>' [MAX_TOKENS=2048] \
+#   MAX_FLOP=<escrow> PROMPT='<real job>' [MAX_TOKENS=8192] \
 #   ~/workspace/flop-testnet/run-settled-session.sh
 #
 # Dry run (prints the exact command, reads no password, spends nothing):
@@ -50,10 +50,14 @@ if [ -z "${FEE_ESTIMATE+x}" ]; then
   if [ "$VIA" = "force" ]; then FEE_ESTIMATE="0.10"; else FEE_ESTIMATE="0.77"; fi
 fi
 TIMEOUT_SECS="${TIMEOUT_SECS:-600}"
-# Default 2048 (was 96): the loop's long prompt-pool jobs need the full
-# window; 96 truncated replies to "length". Synced from the box 10 Dec 2026
-# (box had been running 2048 since an unsynced 12:11 IST edit that day).
-MAX_TOKENS="${MAX_TOKENS:-2048}"
+# Default 8192 (was 2048, before that 96): the loop's long-output
+# prompt-pool jobs ask for ~5000-word answers, and under the new voucher
+# formula (vouchers = min(escrow, G_n x fixed price)) the session earns
+# on the compute it actually delivers — more generated tokens = more
+# G_n. 96 truncated replies to "length"; 2048 capped the output at
+# ~1400 words. 8192 fits the 1200s session window at typical 14B
+# generation speeds and stays well inside the model's context.
+MAX_TOKENS="${MAX_TOKENS:-8192}"
 DRY_RUN="${DRY_RUN:-0}"
 # Chain RPC for the CLI's channel open/settle reads. The network's own
 # wss://testnet.flop.network 429s ("Too many connections") from wowo's
@@ -80,8 +84,13 @@ case "$ENDPOINT" in
 esac
 
 # The exact session command. Password travels only via --password-env.
+# Indexer is the MAILBOX (switched from flopmesh 11 Dec 2026, neko_smg):
+# the mailbox is where miners post offers, it honors the SDK's
+# /api/session-offers params, and the loop validates picks on it too —
+# so the pick and the CLI's lookup finally read the same index.
+# Verified live 11 Dec: mailbox returns the same row shape as flopmesh.
 CMD=(
-  env "FLOP_INDEXER_URL=https://flopmesh.com"
+  env "FLOP_INDEXER_URL=https://mailbox.testnet.flop.network"
   "$CLI" --network testnet
 )
 [ -n "$RPC" ] && CMD+=( --rpc "$RPC" )
