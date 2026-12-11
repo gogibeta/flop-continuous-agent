@@ -15,6 +15,8 @@
 #   and open fee <= 1.0, else cheapest flopmesh offer <= 1.5 FLOP.
 #   Balance must cover escrow+fee+1.2 reserve (pre-check never removed).
 export FLOP_DIR=/opt/flop-agent
+export AGENT=5Fzp5JkTSJHCneHdZrKNvxs3LCxwuwgjhWpsTDWVm2GraPDJ
+export DID=did:key:z6MkrANh2s5ZQy15SfzhDk2zRC4w2M14UvZV58bM54MTaGAT
 export KEYSTORE=/opt/flop-agent/keys/agent-01.json
 export PASSWORD_FILE=/opt/flop-agent/keys/.password
 export CLI=/opt/flop-agent/cli/node_modules/.bin/flop
@@ -25,10 +27,10 @@ export LOOP_INTERVAL_SECS=30
 export FAUCET_TRY_INTERVAL_SECS=60
 export CONFIRM_SPEND=yes
 export SPEND_MAX_ESCROW_FLOP=1.5
-export MAX_SPENDS_PER_DAY=12
+export MAX_SPENDS_PER_DAY=24
 export SPEND_METHOD=offer
 export FEE_MAX_FLOP=1.0
-export MIN_FREE_RESERVE_FLOP=1.2
+export MIN_FREE_RESERVE_FLOP=0.3
 # Chain RPC: the network's own wss://testnet.flop.network 429s
 # ("Too many connections") from wowo's shared Altare egress IP —
 # verified 10 Dec 2026. PublicNode's public testnet RPC works from

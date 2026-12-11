@@ -87,12 +87,6 @@ log_html = "\n".join(f"<div>{esc(l)}</div>" for l in lines)
 now = datetime.now(timezone.utc).isoformat()
 faucet = str(st.get('last_faucet_result', 'never attempted'))
 faucet_ok = "grant" in faucet.lower() and "no grant" not in faucet.lower() and "exhausted" not in faucet.lower()
-# MintFleet refill line (I1, 11 Dec 2026): the lookup reports whether
-# the 10 FLOP daily refill is unlocked and what to do next. Absent
-# (old status.json) reads "unknown", never a guessed value.
-refill_unlocked = str(st.get('mintfleet_refill_unlocked', 'unknown'))
-refill_action = str(st.get('mintfleet_next_action', 'unknown'))
-refill_src = str(st.get('voucher_source', 'unknown'))
 spend = str(st.get('last_spend_decision', 'none yet'))
 
 vd = st.get('voucher_detail') or {}
@@ -224,8 +218,7 @@ Explorer: <a href="{esc(st.get('explorer', ''))}">{esc(st.get('explorer', ''))}<
 <div class="card"><h2>Faucet</h2>
 <p><span class="pill {'ok' if faucet_ok else 'warn'}">{'GRANT' if faucet_ok else 'TRYING'}</span></p>
 <p>Last attempt: <b>{esc(faucet)}</b></p>
-<p>Next faucet shot: <b>{esc(st.get('next_faucet_window_utc', 'unknown'))}</b></p>
-<p>Faucet refill (MintFleet): unlocked <b>{esc(refill_unlocked)}</b> · next action: <b>{esc(refill_action)}</b> · voucher source this cycle: <b>{esc(refill_src)}</b></p>
+<p>Next faucet shot: <b>{esc(st.get('next_faucet_window_utc', 'unknown'))}</b></p><p>Next claim in: <b id="claim-countdown">-</b></p><script>(function(){{var m="{esc(st.get('next_faucet_window_utc',''))}".match(/epoch (\d+)/);var el=document.getElementById("claim-countdown");if(!m){{el.textContent="claiming now / next cycle";return;}}var t=parseInt(m[1])*1000;function tick(){{var d=t-Date.now();if(d<=0){{el.textContent="NOW - claim loop shooting";return;}}var h=Math.floor(d/3600000),mi=Math.floor(d%3600000/60000),se=Math.floor(d%60000/1000);el.textContent=h+"h "+mi+"m "+se+"s";}}tick();setInterval(tick,1000);}})();</script>
 <p class="muted">Continuous scanning, one faucet shot every ~30s, all day. After a grant, 24h cooldown. A refill needs ≥0.425 FLOP miner-received since the last grant (escrow ≥0.6 is the safe floor — the miner receives 85% of escrow) — a voucher session unlocks it, but the loop keeps polling every 30s regardless, because the faucet alternates 503 busy with 403 and a grant can only land while polling.</p></div>
 
 <div class="card"><h2>Spend / vouchers</h2>
@@ -245,8 +238,8 @@ Verified on-chain this install: <b>{esc(st.get('spending_wallet_verified', 'no')
 
 <div class="card"><h2>Altare server</h2>
 <p>{esc(st.get('altare_server', ''))}</p>
-<p>Public dashboard: <a href="https://flop.go.altare.global/">https://flop.go.altare.global/</a> (password protected, port 27117) · SSH: wowo.go.tryaltare.ai:25339 · Tailnet: 100.124.32.17</p>
-<p class="muted">Loop runs in tmux on wowo, 30-second continuous cycles. Checked every 2 hours from Muse; fixes are deployed back to wowo automatically.</p></div>
+<p>Dashboard: local only on the box (127.0.0.1:8080) · SSH: nl-ams03.altare.global:25514</p>
+<p class="muted">Loop runs in tmux on hfsdfi (Altare Amsterdam), 30-second continuous cycles.</p></div>
 
 <div class="card"><h2>X posts shared — all {len(xposts)} with learnings</h2>
 <p class="muted">Every FLOP post the user shared (25 Nov – 9 Dec 2026), with the trick or learning taken from each. Full notes live in the repo: docs/FLOP-latest-tricks-2026-12-08.md and docs/repo-tricks-full-read-2026-12-09.md.</p>
