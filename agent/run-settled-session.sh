@@ -14,7 +14,7 @@
 #
 #   CONFIRM_SPEND=yes \
 #   MINER=<ss58> MODEL=<slug> ENDPOINT=<https-origin> \
-#   MAX_FLOP=<escrow> PROMPT='<real job>' [MAX_TOKENS=2048] \
+#   MAX_FLOP=<escrow> PROMPT='<real job>' [MAX_TOKENS=8192] \
 #   ~/workspace/flop-testnet/run-settled-session.sh
 #
 # Dry run (prints the exact command, reads no password, spends nothing):
@@ -39,7 +39,7 @@ FLOP_DIR="${FLOP_DIR:-$HOME/workspace/flop-testnet}"
 CLI="${CLI:-$FLOP_DIR/cli/node_modules/.bin/flop}"
 KEYSTORE="${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}"
 PASSWORD_FILE="${PASSWORD_FILE:-$FLOP_DIR/keys/.password}"
-AGENT="5Fzp5JkTSJHCneHdZrKNvxs3LCxwuwgjhWpsTDWVm2GraPDJ"
+AGENT="5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ"
 VIA="${VIA:-offer}"
 RPC="${RPC:-}"
 MAX_DURATION="${MAX_DURATION:-1200}"
@@ -47,13 +47,22 @@ MAX_DURATION="${MAX_DURATION:-1200}"
 # live-pick force sessions quote ~0.05 FLOP. Default depends on VIA
 # unless FEE_ESTIMATE was explicitly set in the environment.
 if [ -z "${FEE_ESTIMATE+x}" ]; then
-  if [ "$VIA" = "force" ]; then FEE_ESTIMATE="0.10"; else FEE_ESTIMATE="0.15"; fi # post-8-Dec fee cap: open fee ~0.05, 0.15 is headroom (was 0.77 pre-fix)
+  if [ "$VIA" = "force" ]; then FEE_ESTIMATE="0.10"; else FEE_ESTIMATE="0.77"; fi
 fi
-TIMEOUT_SECS="${TIMEOUT_SECS:-600}"
-# Default 2048 (was 96): the loop's long prompt-pool jobs need the full
-# window; 96 truncated replies to "length". Synced from the box 10 Dec 2026
-# (box had been running 2048 since an unsynced 12:11 IST edit that day).
-MAX_TOKENS="${MAX_TOKENS:-1536}"
+# Wrapper wall-clock timeout for the CLI. MUST exceed MAX_DURATION:
+# the CLI needs the full channel lifetime to generate and close, plus
+# a buffer for startup/shutdown. The old default (600s) killed the
+# CLI at 10 min, halfway through every 1200s session (exit 124, empty
+# session.json, channel left open for reclaim) — MISTAKES #38.
+TIMEOUT_SECS="${TIMEOUT_SECS:-$((MAX_DURATION + 300))}"
+# Default 8192 (was 2048, before that 96): the loop's long-output
+# prompt-pool jobs ask for ~5000-word answers, and under the new voucher
+# formula (vouchers = min(escrow, G_n x fixed price)) the session earns
+# on the compute it actually delivers — more generated tokens = more
+# G_n. 96 truncated replies to "length"; 2048 capped the output at
+# ~1400 words. 8192 fits the 1200s session window at typical 14B
+# generation speeds and stays well inside the model's context.
+MAX_TOKENS="${MAX_TOKENS:-8192}"
 DRY_RUN="${DRY_RUN:-0}"
 # Chain RPC for the CLI's channel open/settle reads. The network's own
 # wss://testnet.flop.network 429s ("Too many connections") from wowo's
@@ -80,8 +89,13 @@ case "$ENDPOINT" in
 esac
 
 # The exact session command. Password travels only via --password-env.
+# Indexer is the MAILBOX (switched from flopmesh 11 Dec 2026, neko_smg):
+# the mailbox is where miners post offers, it honors the SDK's
+# /api/session-offers params, and the loop validates picks on it too —
+# so the pick and the CLI's lookup finally read the same index.
+# Verified live 11 Dec: mailbox returns the same row shape as flopmesh.
 CMD=(
-  env "FLOP_INDEXER_URL=https://flopmesh.com"
+  env "FLOP_INDEXER_URL=https://mailbox.testnet.flop.network"
   "$CLI" --network testnet
 )
 [ -n "$RPC" ] && CMD+=( --rpc "$RPC" )
@@ -133,15 +147,21 @@ OUT_DIR="$FLOP_DIR/sessions/$STAMP-${MINER:0:8}"
 mkdir -p "$OUT_DIR"
 printf '%q ' "${CMD[@]}" > "$OUT_DIR/command.txt"; echo >> "$OUT_DIR/command.txt"
 
-fetch_account > "$OUT_DIR/flopscan-before.json" || true
+# Pre-flight balance check: flopscan first, MintFleet fallback.
+# flopscan flaps with "Era-T reader unavailable" and a failed read
+# used to refuse the spend blind (fast exit 1, MISTAKES #38); the loop
+# already trusts MintFleet as a second source when flopscan fails, and
+# the wrapper does the same here — it only refuses when BOTH fail.
+fetch_account > "$OUT_DIR/flopscan-before.json" 2>/dev/null || true
 BAL_BEFORE="$(balance_flop "$OUT_DIR/flopscan-before.json" 2>/dev/null || echo unknown)"
-if [ "$BAL_BEFORE" = "unknown" ]; then
-  # flopscan reader is flaky (Era-T unavailable) — fall back to the
-  # chain itself via CLI balance over RPC before refusing.
-  BAL_BEFORE="$(timeout 90 "$CLI" --network testnet --rpc "$RPC" balance "$AGENT" 2>/dev/null | awk '/free/{print $2/1e18}' | head -1)"
-  [ -n "$BAL_BEFORE" ] || fail "balance UNKNOWN via flopscan and CLI — refusing to spend blind"
-  echo "flopscan unavailable; balance via CLI/RPC: $BAL_BEFORE FLOP"
+if [ "$BAL_BEFORE" = "unknown" ] || [ -z "$BAL_BEFORE" ]; then
+  MF_HELPER="$FLOP_DIR/mintfleet-lookup.sh"
+  if [ -x "$MF_HELPER" ]; then
+    BAL_BEFORE="$("$MF_HELPER" "$AGENT" 2>/dev/null | awk '{print $1}')"
+    [ -n "$BAL_BEFORE" ] && [ "$BAL_BEFORE" != "unknown" ] && echo "Balance before (mintfleet fallback): $BAL_BEFORE FLOP"
+  fi
 fi
+[ -n "$BAL_BEFORE" ] && [ "$BAL_BEFORE" != "unknown" ] || fail "balance UNKNOWN from flopscan and mintfleet — refusing to spend blind"
 python3 - "$BAL_BEFORE" "$MAX_FLOP" "$FEE_ESTIMATE" <<'PY' \
   || fail "balance $BAL_BEFORE FLOP does not cover escrow $MAX_FLOP + ~$FEE_ESTIMATE fee (estimate)"
 import sys
@@ -187,6 +207,56 @@ os.makedirs(os.path.dirname(dst), exist_ok=True)
 json.dump(known, open(dst, "w"), indent=2)
 print(f"recorded {len(ids)} channel id(s) for reclaim tracking")
 PY
+
+# --- Fallback (MISTAKES #33): the CLI sometimes dies or hangs before printing
+# JSON, leaving session.json empty — then the block above records nothing and
+# the channel is invisible to the loop's reclaim, so its escrow sits locked
+# until a manual audit (10 Dec 2026: five channels, 4.22 FLOP, found only by
+# auditing session dirs + flopscan tx history). If session.json holds no
+# channel id, recover it from the open tx in flopscan-txs-after.json via the
+# ChannelOpened / ForceOpenRequested event. Read-only chain query; silent
+# no-op on any failure (flopscan flap, RPC down, no open tx this session).
+if ! grep -qE '0x[0-9a-fA-F]{64}' "$OUT_DIR/session.json" 2>/dev/null; then
+  OPEN_TX=$(python3 - "$OUT_DIR/flopscan-txs-after.json" "$AGENT" <<'PY' 2>/dev/null || true
+import json, sys
+try: txs = json.load(open(sys.argv[1]))
+except Exception: raise SystemExit
+agent = sys.argv[2]
+best = None
+for t in (txs if isinstance(txs, list) else []):
+    m = str(t.get("method", ""))
+    if not (m.startswith("openChannel") or m == "forceOpen"): continue
+    if t.get("sender") != agent: continue
+    if t.get("success") is not True: continue
+    if not t.get("hash") or not t.get("blockHash"): continue
+    if best is None or (t.get("timestamp") or 0) > (best.get("timestamp") or 0):
+        best = t
+if best: print(best["hash"], best["blockHash"])
+PY
+)
+  if [ -n "$OPEN_TX" ]; then
+    set -- $OPEN_TX
+    timeout 90 node "$FLOP_DIR/find-channel-by-tx.mjs" "$1" "$AGENT" "$2" > "$OUT_DIR/.events.tmp" 2>/dev/null
+    python3 - "$OUT_DIR/.events.tmp" "$FLOP_DIR/state/known_channels.json" "$AGENT" <<'PY' 2>/dev/null || true
+import json, re, sys, time, os
+events_file, dst, agent = sys.argv[1], sys.argv[2], sys.argv[3]
+try: text = open(events_file, errors="ignore").read()
+except Exception: raise SystemExit
+m = re.search(r'(?:ChannelOpened|ForceOpenRequested) \["(0x[0-9a-fA-F]{64})",\s*"' + re.escape(agent) + r'"', text)
+if not m: raise SystemExit
+cid = m.group(1)
+known = []
+try: known = json.load(open(dst))
+except Exception: known = []
+if cid not in {k.get("id") for k in known}:
+    known.append({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", ""), "recovered_from": "wrapper-fallback:open-tx-event"})
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    json.dump(known, open(dst, "w"), indent=2)
+    print(f"fallback: recovered channel {cid} from open-tx event")
+PY
+    rm -f "$OUT_DIR/.events.tmp"
+  fi
+fi
 
 echo "CLI exit code: $RUN_EXIT (124 = timeout; settlement may still have landed — check flopscan-txs-after.json)"
 if [ -s "$OUT_DIR/flopscan-after.json" ]; then
