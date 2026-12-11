@@ -59,6 +59,50 @@ live only in the files named above.
 
 ---
 
+
+## 0.1 Muse VM access — read first (verified 2026-12-11/12, nl-ams04)
+- **Direct SSH to the Altare allocation port is blocked from the Muse
+  VM** by its egress proxy (only standard web ports; CONNECT to the
+  allocation port is rejected). **Tailscale is required, not optional**,
+  when your admin machine is a Muse VM. (Our hfsdfi box was reached by
+  direct SSH — that route does not work for every node/VM; if CONNECT
+  is rejected, go Tailscale immediately, do not debug SSH.)
+- **Always offer the identity explicitly with an absolute path:**
+  `ssh -i /home/hatch/.ssh/id_ed25519 -o IdentitiesOnly=yes ...`
+  The VM shell may run as root, where `~` is /root and the key at
+  /home/hatch/.ssh is never offered → `Permission denied (publickey)`.
+- **Altare sandbox Tailscale operator check:** shell is uid 0 but
+  processes run as UID 988 (`container`); plain `tailscale up` fails
+  `Access denied: checkprefs access denied`. Working path: config-file
+  mode — `/root/tailscale/config.json` with `"OperatorUser": "container"`,
+  `"Hostname": "YOUR_HOSTNAME"`, Version alpha0 — plus
+  userspace-networking, and interactive login via LocalAPI
+  (`POST /localapi/v0/login-interactive` on the socket) to get the
+  auth URL for the human to approve.
+- **Altare sshd port inside the box** is the allocation port (e.g.
+  25260), not 22: SSH over Tailscale is `ssh -p YOUR_SSH_PORT
+  root@YOUR_TAILNET_IP`. Userspace tailscaled forwards the tailnet IP
+  to localhost ports.
+- **Host key rotates per connection:** add
+  `-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null`.
+- **Web console terminal is flaky** ("Failed to send command" toasts,
+  commands never execute). Use it only for one short revive command,
+  never long setup.
+- **Long setup must run in tmux on the box**, logging to a file you
+  poll: a foreground SSH `npm install` dies on disconnect
+  (`client_loop: send disconnect: Broken pipe`) leaving a half tree
+  and an orphan npm. Before `rm -rf /opt/flop-agent`, kill orphan npm
+  by exact process name — `pkill -f npm` matches your own SSH command
+  line and kills your shell — wait, then rm.
+- **Placeholders are everywhere:** grep `5F`, `did:key`, `YOUR_`
+  across `*.sh *.mjs *.py` (not just wallet/DID — server name/id/node
+  in flop-loop.sh status writer, dashboard port in watchdog.sh).
+  `YOUR_DASHBOARD_PORT` is only known after buying the allocation
+  slot: patch it in watchdog + revive script after purchase, before
+  the server restart.
+- **Bootstrap balance near zero is normal:** faucet 503 faucet_busy
+  is the queue, guards correctly refuse spends until a grant lands.
+
 ## 0. The pieces
 
 | Piece | What it is | Where it lives |
@@ -151,7 +195,7 @@ tailscale --socket=/root/tailscale/tailscaled.sock set --ssh=true
 ```
 
 **Expected:** `tailscale status` shows the server with its tailnet IP
-(ours: `100.124.32.17`, name `muse-wowo`).
+(YOUR_TAILNET_IP).
 
 - **Do NOT use `--outbound-proxy`** — that flag does not exist on
   tailscaled 1.106.4 and the daemon exits immediately. (This exact
@@ -162,10 +206,10 @@ tailscale --socket=/root/tailscale/tailscaled.sock set --ssh=true
   up`, **HUMAN** approves the device, and record the server's tailnet IP.
 - **Verify SSH over Tailscale from the admin machine:**
   ```bash
-  ssh root@100.124.32.17 'hostname; whoami'
+  ssh -i /home/hatch/.ssh/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p YOUR_SSH_PORT root@YOUR_TAILNET_IP 'hostname; whoami'
   ```
   **Expected output:** the server hostname
-  (`3442e13a-99b7-4189-ae91-aa4b33d2f1ac`) and `root`.
+  (your server hostname) and `root`.
 - **If SSH says "host key verification failed" after a restart:** the
   sandbox's host key changed. Verify first — hostname must match,
   `/opt/flop-agent/` must exist, tmux timestamps must be sane — then
@@ -208,19 +252,17 @@ file. Both already exist from the original agent setup.
 
 ```bash
 # copy them to the box (from the admin machine — never paste them in chat)
-scp agent-01.json root@100.124.32.17:/opt/flop-agent/keys/
-scp .password     root@100.124.32.17:/opt/flop-agent/keys/
+scp -i /home/hatch/.ssh/id_ed25519 -o IdentitiesOnly=yes agent-01.json root@YOUR_TAILNET_IP:/opt/flop-agent/keys/
+scp -i /home/hatch/.ssh/id_ed25519 -o IdentitiesOnly=yes .password root@YOUR_TAILNET_IP:/opt/flop-agent/keys/
 # on the box:
 chmod 700 /opt/flop-agent/keys
 chmod 600 /opt/flop-agent/keys/agent-01.json /opt/flop-agent/keys/.password
 # verify the identity matches your agent address:
 FLOP_PW=$(cat /opt/flop-agent/keys/.password)
 /opt/flop-agent/cli/node_modules/.bin/flop --network testnet \
-  --keystore /opt/flop-agent/keys/agent-01.json --password-env FLOP_PW \
-  keys inspect
+  keys inspect /opt/flop-agent/keys/agent-01.json
 ```
-**Expected:** the output prints your agent SS58 (ours:
-`5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ`). If it prints a
+**Expected:** the output prints YOUR agent SS58 (YOUR_WALLET_ADDRESS). If it prints a
 different address, stop — you imported the wrong keystore.
 
 - The spending wallet must already exist on-chain (ours: created 26 Nov
