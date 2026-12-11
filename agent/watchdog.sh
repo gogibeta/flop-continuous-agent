@@ -28,7 +28,12 @@ while true; do
   now=$(date +%s)
   if [ $(( now - last_reclaim )) -ge 3600 ]; then
     last_reclaim=$now
-    ( timeout 120 node find-channel-by-tx.mjs --scan >/dev/null 2>&1; timeout 120 node reclaim-timeout.mjs --live >> "logs/watchdog-$(date -u +%F).log" 2>&1 ) &
+    # MISTAKES #43: the scan and the reclaim both read+write
+    # state/known_channels.json. Run them under one flock so they cannot
+    # clobber the loop's reclaim or the wrapper's channel recording
+    # (a lost update strands escrow). Lock file is the SAME one the loop
+    # and the wrapper use: /opt/flop-agent/state/known_channels.lock.
+    ( flock -w 120 /opt/flop-agent/state/known_channels.lock -c "timeout 120 node find-channel-by-tx.mjs --scan >/dev/null 2>&1; timeout 120 node reclaim-timeout.mjs --live" >> "logs/watchdog-$(date -u +%F).log" 2>&1 ) &
   fi
   sleep 60
 done
