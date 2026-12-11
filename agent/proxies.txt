@@ -1,0 +1,17 @@
+# proxies.txt — YOUR proxies for faucet claims only. This file ships EMPTY.
+# Add your own proxies, one per line, in this format:
+#   user:pass@host:port
+# Example (replace with your real proxy, do not commit real credentials
+# to a public repo — on the server keep this file mode 600):
+#   YOUR_PROXY_USER:YOUR_PROXY_PASS@YOUR_PROXY_HOST:YOUR_PROXY_PORT
+#
+# How claiming works with this file:
+# - Faucet claims rotate through these proxies one by one.
+# - If a proxy fails or its IP hits the faucet cooldown (429 ip lock),
+#   that proxy is cooled down and the NEXT proxy is tried immediately.
+# - agent_daily_cap is an agent cap, not an IP lock: the loop blocks
+#   the agent until reset instead of cooling every proxy.
+# - Proxies are used for faucet claims ONLY, never for sessions/RPC.
+# - No proxies? Leave this file empty/comment-only and claims go direct
+#   (works, but the shared server IP lock can block you for ~24h
+#   after a grant).
