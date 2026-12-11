@@ -605,7 +605,8 @@ PY
 # is a RECOMMENDATION, not an offer: the live mailbox offer for that
 # account is the binding terms (catalog's own instruction) — spend_plan
 # checks it before opening. Filters: ready24h >= 0.9, price.seenAt
-# fresh (<= 30 min old), minEscrow >= 0.6 (refill-safe floor) and
+# fresh (<= 5 min old — prices move in minutes, 11 Dec 2026),
+# minEscrow >= 0.6 (refill-safe floor) and
 # <= the escrow cap. A failed catalog call never breaks the cycle:
 # the choice file is simply absent and spend_plan falls through to
 # live-pick 4b, then flopmesh offers.
@@ -646,7 +647,7 @@ for c in cands:
     try: ready = float(c.get("ready24h", 0) or 0)
     except Exception: ready = 0
     if ready < 0.9: continue
-    if now - seen > 1800: continue
+    if now - seen > 300: continue
     if esc < 0.6 or esc > cap: continue
     json.dump({"account": c.get("account", ""), "origin": c.get("origin", ""),
                "model": "qwen/qwen3-14b", "modelHash": c.get("modelHash", ""),
@@ -721,6 +722,71 @@ probe_miner() {
   echo "$resp" | grep -qi '"ready": *true'
 }
 
+# --- flopmesh pre-spend gate (11 Dec 2026, stale-offer diagnosis) ---
+# The catalog branch validates on the mailbox, but the CLI resolves the
+# signed offer ONLY from flopmesh, and flopmesh lists a small,
+# fast-churning subset. 18 of 35 attempts on 11 Dec failed at the CLI
+# with "no live signed offer matches the miner, model, escrow and
+# duration" — the pick was fine on paper, just absent from flopmesh when
+# the CLI looked. Gate every --via offer spend on the CLI's own
+# read-only lookup, immediately before executing, and spend the LIVE
+# offer's escrow — not the catalog/mailbox/snapshot price.
+#   flopmesh_offer_check MINER MODELHASH CAP -> prints live minEscrow
+#   (FLOP, 6dp) iff a verified, unexpired, unused-nonce offer exists
+#   within the cap; prints nothing otherwise. The CLI check also
+#   enforces expiry / signature / fee-profile / nonce-unused, so the
+#   mailbox's expired offers are covered here too.
+#   NB: --rpc is REQUIRED. The lookup connects to the chain for the
+#   finalized head / fee profile, and the default wss://testnet.flop.network
+#   429s wowo's shared egress (10 Dec 2026) — FLOP_RPC_URL is PublicNode.
+#   Any failure, timeout or unparsable output is a SKIP (empty output),
+#   never a cycle crash. The race cannot be eliminated — an offer can
+#   still rotate in the ~60 s between gate and run — only cut sharply.
+#   Verified 11 Dec 2026: `flop session offers` exists in CLI 0.11.1
+#   (--miner/--model-hash/--precision/--max-flop/--indexer/--json);
+#   its JSON shape was NOT verifiable from this sandbox (both RPCs
+#   unreachable here), so the parser accepts {offers|data|list} rows
+#   with or without an inner "offer" wrapper and bails to empty on
+#   anything else. First live gate run on wowo should be watched in
+#   the loop log before trusting the parse.
+flopmesh_offer_check() { # $1=miner $2=modelHash $3=max-flop-cap
+  local out live
+  out="$(timeout 60 "$CLI" --network testnet --rpc "${FLOP_RPC_URL:-wss://flop-testnet-rpc.publicnode.com}" \
+    session offers --miner "$1" --model-hash "$2" --precision 2 \
+    --max-flop "$3" --indexer https://flopmesh.com --json 2>/dev/null || true)"
+  [ -z "$out" ] && return 0
+  live="$(printf '%s' "$out" | python3 -c 'import json,sys
+s=sys.stdin.read()
+try: d=json.loads(s[s.index("{"):s.rindex("}")+1])
+except Exception: raise SystemExit(1)
+offers=d.get("offers") or d.get("data") or (d if isinstance(d,list) else [])
+if not offers: raise SystemExit(1)
+o=offers[0]; inner=o.get("offer") or o
+try: print("%.6f" % (int(inner.get("minEscrow","0"))/1e18))
+except Exception: raise SystemExit(1)' 2>/dev/null || true)"
+  [ -n "$live" ] && printf '%s' "$live"
+  return 0
+}
+# Model hash for the flopmesh offer path: cheapest.json carries no
+# modelHash, so resolve it from the raw flopmesh snapshot saved this
+# cycle (state/flopmesh-offers.json). Empty when unresolvable — the
+# caller then proceeds ungated, as today, rather than blocking spend.
+flopmesh_model_hash() { # $1=miner $2=model_slug
+  python3 - "$STATE_DIR/flopmesh-offers.json" "$1" "$2" <<'PY' 2>/dev/null || true
+import json, sys
+try: d=json.load(open(sys.argv[1]))
+except Exception: raise SystemExit(0)
+offers=d.get("data") or d.get("offers") or (d if isinstance(d,list) else [])
+for o in offers:
+    inner=o.get("offer") or {}
+    if (inner.get("miner") or o.get("miner")) != sys.argv[2]: continue
+    slug=o.get("model_slug") or o.get("model") or inner.get("model") or ""
+    if sys.argv[3] and slug != sys.argv[3]: continue
+    h=inner.get("modelHash") or o.get("modelHash") or ""
+    if h: print(h); break
+PY
+}
+
 # --- 6. spend planning (refuses unless confirmed + capped + covered) ---
 spend_plan() {
   local bal; bal="$(state_get balance)"
@@ -789,6 +855,21 @@ for o in offers:
 PY
 )"
     if [ -n "$cat_escrow" ] && [ -n "$cat_origin" ]; then
+      # Flopmesh gate (11 Dec 2026): the mailbox check above is NOT what
+      # the CLI trusts. Run the CLI's own flopmesh lookup now and spend
+      # the LIVE escrow. No live offer, or live escrow outside the
+      # 0.6-cap window = skip this miner (cool 10 min — it may rotate
+      # back in — fall through to live-pick), never call the wrapper.
+      local cat_live cat_gated=0
+      cat_live="$(flopmesh_offer_check "$cat_account" "$cat_hash" "$SPEND_MAX_ESCROW_FLOP")"
+      if [ -n "$cat_live" ] && [ "$(python3 -c 'import sys; print(1 if 0.6 <= float(sys.argv[1]) <= float(sys.argv[2]) else 0)' "$cat_live" "$SPEND_MAX_ESCROW_FLOP" 2>/dev/null || echo 0)" = "1" ]; then
+        cat_escrow="$cat_live"; cat_gated=1
+        log INFO "spend: catalog 14B miner $cat_account live on flopmesh at $cat_live FLOP"
+      else
+        log INFO "spend: catalog 14B miner $cat_account has no live flopmesh offer in budget right now (live escrow: ${cat_live:-none}) — cooling 10 min, trying live-pick"
+        cool_miner "$cat_account" 10
+      fi
+      if [ "$cat_gated" = "1" ]; then
       # Balance + reserve pre-check (same as the offer path — NEVER
       # removed): balance must cover escrow + ~0.15 fee + 1.2 reserve.
       local cat_bal cat_fee cat_covered
@@ -813,6 +894,7 @@ PY
         if [ "$cat_rc" = "0" ]; then record_miner_outcome "$cat_account" settled; state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else record_miner_outcome "$cat_account" failed; cool_miner "$cat_account" 120; fi
         log INFO "spend: catalog 14B wrapper exit=$cat_rc — verify settlement and vouchers on explorer, do not trust stdout alone"
         return 0
+      fi
       fi
     else
       log INFO "spend: catalog 14B miner $cat_account has no live mailbox offer in budget (escrow 0.6-$SPEND_MAX_ESCROW_FLOP, 14B modelHash) — trying live-pick"
@@ -941,6 +1023,36 @@ PY
     cool_miner "$MINER" 45
     state_put last_spend_decision "refused: offer miner not ready"
     return 0
+  fi
+  # Flopmesh gate (11 Dec 2026): the cheapest.json snapshot can be
+  # minutes old — the offer may have rotated off flopmesh or been
+  # nonce-consumed by another agent by CLI time (3 such failures on
+  # 11 Dec). Re-check with the CLI's own lookup now; spend the live
+  # escrow (re-checking the balance against it). No live offer = cool
+  # 10 min, no spend this cycle; next cycle tries the next cheapest.
+  # If the modelHash is not in this cycle's snapshot, proceed ungated
+  # as today — the CLI re-checks at run time either way.
+  local offer_hash offer_live
+  offer_hash="$(flopmesh_model_hash "$MINER" "$MODEL")"
+  if [ -n "$offer_hash" ]; then
+    offer_live="$(flopmesh_offer_check "$MINER" "$offer_hash" "$SPEND_MAX_ESCROW_FLOP")"
+    if [ -z "$offer_live" ]; then
+      log INFO "spend: offer miner $MINER has no live offer on flopmesh right now — cooling 10 min, no spend this cycle"
+      cool_miner "$MINER" 10
+      state_put last_spend_decision "refused: no live flopmesh offer"
+      return 0
+    fi
+    local live_covered
+    live_covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$bal_now" "$offer_live" "$offer_fee" "$MIN_FREE_RESERVE_FLOP" 2>/dev/null || echo 0)"
+    if [ "$live_covered" != "1" ]; then
+      log INFO "spend: REFUSED — balance ${bal_now} FLOP does not cover live escrow ${offer_live} + ~${offer_fee} fee + ${MIN_FREE_RESERVE_FLOP} reserve — no spend this cycle"
+      state_put last_spend_decision "refused: balance does not cover live escrow+fee+reserve"
+      return 0
+    fi
+    log INFO "spend: offer miner $MINER live on flopmesh at $offer_live FLOP (snapshot said $esc)"
+    esc="$offer_live"
+  else
+    log WARN "spend: offer miner $MINER modelHash not in flopmesh snapshot — proceeding ungated (CLI will re-check at run time)"
   fi
   mintfleet_miner_note "$MINER"
   # maxDuration 1200 (was 600): Linh #3209 proved DA close steps take
