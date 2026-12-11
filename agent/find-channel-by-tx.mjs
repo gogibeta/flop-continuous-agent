@@ -17,9 +17,16 @@
 //     (called every cycle, timeout 180) does the actual timeout reclaim.
 //     Run on demand or from the 2h health check, not every cycle.
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 
-const ADDR = process.argv[3] || 'YOUR_WALLET_ADDRESS';
-const BASE = '/opt/flop-agent';
+// BASE resolves from this script's own directory (not a hardcoded
+// /opt/flop-agent). FLOP_BASE env still overrides. BUGFIX 12 Dec 2026
+// (MISTAKES #51): the old hardcoded BASE meant agents 02-10 read/wrote
+// agent-01's known_channels.json and logs and loaded agent-01's
+// claim-deps. ADDR is overridable via argv[3] or FLOP_ADDR env.
+const ADDR = process.argv[3] || process.env.FLOP_ADDR || 'YOUR_WALLET_ADDRESS';
+const BASE = process.env.FLOP_BASE || path.dirname(fileURLToPath(import.meta.url));
 const modPath = BASE + '/claim-deps/node_modules';
 const { ApiPromise, WsProvider } = await import(modPath + '/@polkadot/api/index.js');
 // WS connect can stall indefinitely (same class of stall that wedged the
@@ -68,7 +75,17 @@ if (process.argv[2] === '--scan') {
   const have = new Set(known.map((e) => e.id));
   const res = await fetch(`https://testnet.flopscan.io/api/accounts/${ADDR}/transactions`, { signal: AbortSignal.timeout(30000) });
   const txs = await res.json();
-  const opens = (Array.isArray(txs) ? txs : []).filter(
+  // flopscan's Era-T reader flaps ("Era-T reader unavailable" as a
+  // non-array error body) — a failed lookup must NOT masquerade as
+  // "0 recent openChannel txs" (11 Dec 2026: the first scan of the
+  // day printed 0 and hid a live 1.48 FLOP channel; the re-run found
+  // it). Bail out without touching known_channels.json.
+  if (!Array.isArray(txs)) {
+    console.log(`scan: flopscan transactions lookup failed — non-array response: ${JSON.stringify(txs).slice(0, 200)} — NOT rewriting known_channels.json, retry later`);
+    await api.disconnect();
+    process.exit(1);
+  }
+  const opens = txs.filter(
     (t) => t.section === 'computeChannel' && (String(t.method || '').startsWith('openChannel') || String(t.method || '') === 'forceOpen') && t.sender === ADDR,
   ).slice(0, maxTxs);
   console.log(`scan: ${opens.length} recent openChannel txs for ${ADDR.slice(0, 12)}..., ${have.size} ids already known`);
@@ -85,14 +102,16 @@ if (process.argv[2] === '--scan') {
     added++;
     console.log(`scan: recovered ${found.id} (miner ${(found.miner || '').slice(0, 12)}..., tx ${tx.hash.slice(0, 18)}...)`);
   }
-  // Merge re-read: ids appended during the scan must not be clobbered.
-  let current = [];
-  try { current = JSON.parse(fs.readFileSync(knownPath, 'utf8')); } catch { current = []; }
-  const haveNow = new Set(known.map((e) => e.id));
-  for (const e of current) if (!haveNow.has(e.id)) known.push(e);
-  fs.writeFileSync(knownPath + '.tmp', JSON.stringify(known, null, 2));
-  fs.renameSync(knownPath + '.tmp', knownPath);
-  console.log(`scan: done — added=${added} already-known=${skipped} known_total=${known.length}`);
+  // Merge-on-write (MISTAKES #51, B5-4): re-read known_channels.json at
+  // write time and merge, so a concurrent reclaim run's removals are not
+  // clobbered by this scan's start-of-run snapshot.
+  let diskKnown = [];
+  try { diskKnown = JSON.parse(fs.readFileSync(knownPath, 'utf8')); } catch { diskKnown = []; }
+  if (!Array.isArray(diskKnown)) diskKnown = [];
+  const diskIds = new Set(diskKnown.map((e) => e.id).filter(Boolean));
+  for (const e of known) { if (e.id && !diskIds.has(e.id)) { diskKnown.push(e); diskIds.add(e.id); } }
+  fs.writeFileSync(knownPath, JSON.stringify(diskKnown, null, 2));
+  console.log(`scan: done — added=${added} already-known=${skipped} known_total=${diskKnown.length}`);
   await api.disconnect();
   process.exit(0);
 }
