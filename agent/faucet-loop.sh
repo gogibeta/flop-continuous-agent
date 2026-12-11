@@ -7,14 +7,14 @@
 # flop-loop.sh kept shooting its own CLI shots in parallel. Grant now
 # needs ok:true AND status 200, per the strict grant rule.
 set -u
-cd /opt/flop-agent || exit 1
-BASE_DIR="/opt/flop-agent"
+cd "$(dirname "$0")" || exit 1
+BASE_DIR="${BASE_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 STATE_DIR="$BASE_DIR/state"
 LOG_DIR="$BASE_DIR/logs"
 PROXY_FILE="$BASE_DIR/proxies.txt"
 PROXY_COOLDOWN_FILE="$STATE_DIR/proxy_cooldowns.json"
 PW="$(cat "$BASE_DIR/keys/.password")"
-ADDR="YOUR_WALLET_ADDRESS"
+ADDR="${ADDR:-5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ}"
 CLI="$BASE_DIR/cli/node_modules/.bin/flop"
 GRANT_COOLDOWN=86400
 PROXY_PACE_SECS=4
@@ -83,11 +83,16 @@ PY
 }
 
 proxy_next() {
+    # RANDOM proxy pick (12 Dec 2026, multi-agent): the old round-robin
+    # (proxy_index) made 10 agents walk the same list in lockstep and
+    # collide on the same proxy. Now each agent picks a uniform-random
+    # proxy among the non-cooled ones. Cooldowns are still honoured
+    # (a cooled proxy is never picked), and the index file is unused.
     [ -f "$PROXY_FILE" ] || return 1
     local now; now="$(now_epoch)"
-    python3 - "$PROXY_FILE" "$STATE_DIR/proxy_index" "$PROXY_COOLDOWN_FILE" "$now" << 'PY'
-import json, os, sys
-proxy_file, idx_file, cd_file, now = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+    python3 - "$PROXY_FILE" "$PROXY_COOLDOWN_FILE" "$now" << 'PY'
+import json, os, random, sys
+proxy_file, cd_file, now = sys.argv[1], sys.argv[2], int(sys.argv[3])
 try:
     with open(proxy_file, "r") as f:
         proxies = [ln.strip() for ln in f if ln.strip()]
@@ -95,11 +100,6 @@ except Exception:
     proxies = []
 if not proxies:
     sys.exit(1)
-try:
-    with open(idx_file, "r") as f:
-        idx = int(f.read().strip() or "0")
-except Exception:
-    idx = 0
 cooldowns = {}
 try:
     with open(cd_file, "r") as f:
@@ -108,19 +108,11 @@ try:
             cooldowns = {str(k): (int(v.get("until", 0)) if isinstance(v, dict) else int(v)) for k, v in loaded.items()}
 except Exception:
     cooldowns = {}
-n = len(proxies)
-for offset in range(n):
-    i = (idx + offset) % n
-    p = proxies[i]
-    key = p.split("@")[-1]
-    if cooldowns.get(key, 0) <= now:
-        tmp = idx_file + ".tmp"
-        with open(tmp, "w") as f:
-            f.write(str((i + 1) % n))
-        os.replace(tmp, idx_file)
-        sys.stdout.write(p)
-        sys.exit(0)
-sys.exit(1)
+avail = [p for p in proxies if cooldowns.get(p.split("@")[-1], 0) <= now]
+if not avail:
+    sys.exit(1)
+sys.stdout.write(random.choice(avail))
+sys.exit(0)
 PY
 }
 
