@@ -12,7 +12,19 @@
 // loop proved same-nonce + fresh signature works).
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
-const BASE = process.env.FLOP_BASE || "/opt/flop-agent";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+// BASE resolves from this script's own directory (not a hardcoded
+// /opt/flop-agent). FLOP_BASE env still overrides. BUGFIX 12 Dec 2026
+// (MISTAKES #50): the old default "/opt/flop-agent" meant ALL 10 agents'
+// claim-async wrote to agent-01's state/faucet_claim.json — a shared
+// last-writer-wins scratchpad. Agents 02-10 never saw their own queued
+// claim (their loops read their OWN state dir), so 7 granted 202s were
+// never polled and the agents shot forever; agent-01's file also held
+// other agents' nonces, and agent-05 once polled agent-02's receipt as
+// its own grant. Resolving from the script dir makes STATE_FILE,
+// modPath, keystore default and password fallback all per-agent.
+const BASE = process.env.FLOP_BASE || path.dirname(fileURLToPath(import.meta.url));
 const STATE_FILE = `${BASE}/state/faucet_claim.json`;
 const CLAIM_URL = "https://faucet.flop.network/v1/testnet/agent-claims";
 const STATUS_URL = `${CLAIM_URL}/status`;
@@ -181,6 +193,11 @@ try {
     out({ ok: false, status: res.httpStatus, reason: r.reason || "unknown", retry_after_seconds: r.retryAfterSeconds, claim_status: "unknown", reusable: false, next_eligible_at: "", next_free_at: "" });
   }
 } catch (err) {
-  out({ ok: false, status: 0, reason: String(err?.message || err), retry_after_seconds: 0, claim_status: "unknown", reusable: false, next_eligible_at: "", next_free_at: "" });
+  // Never include err.message: execFileSync embeds the full curl command
+  // line in it, including the Authorization: Bearer <receipt> header and
+  // the --data-binary signature. Only the short error code is safe to
+  // report (e.g. ENOENT/ETIMEDOUT); the receipt must never reach a log.
+  const code = String(err?.code || "curl_error").replace(/[^A-Za-z0-9_]/g, "").slice(0, 32) || "curl_error";
+  out({ ok: false, status: 0, reason: "transport_error_" + code, retry_after_seconds: 0, claim_status: "unknown", reusable: false, next_eligible_at: "", next_free_at: "" });
   process.exit(1);
 }
