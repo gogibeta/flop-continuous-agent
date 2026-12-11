@@ -20,7 +20,7 @@ while true; do
   ensure flop-loop "cd /opt/flop-agent && bash run-loop.sh --daemon >> logs/loop-\$(date -u +%F).log 2>&1"
   ensure flop-faucet "cd /opt/flop-agent && bash faucet-loop.sh >> logs/faucet-loop-\$(date -u +%F).log 2>&1"
   ensure flop-dash "cd /opt/flop-agent && bash serve-dashboard.sh"
-  ensure flop-dash-pub "cd /opt/flop-agent && python3 serve-dashboard-auth.py 28606 0.0.0.0 dashboard"
+  ensure flop-dash-pub "cd /opt/flop-agent && python3 serve-dashboard-auth.py YOUR_DASHBOARD_PORT 0.0.0.0 dashboard"
   now=$(date +%s)
   if [ $(( now - last_reclaim )) -ge 3600 ]; then
     last_reclaim=$now

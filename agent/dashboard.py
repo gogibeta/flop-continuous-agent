@@ -199,6 +199,18 @@ th{{color:#8b949e}} .log{{background:#0d1117;border:1px solid #21262d;border-rad
 <h1>🌊 FLOP testnet agent</h1>
 <p class="muted">flop-agent-01 · auto-refreshes every 2 min · generated {esc(now)} · dry-run: {esc(st.get('dry_run', '?'))}</p>
 
+<div class="card hero" style="border:2px solid #38bdf8"><h2>Next faucet claim</h2>
+<p style="font-size:1.6rem;font-weight:800">{esc(st.get('next_faucet_window_utc','unknown'))}</p>
+<p>Countdown: <b id="claim-countdown-hero" style="font-size:1.3rem">-</b></p>
+<p class="muted">Automated: claim loop shoots every 6-10s through rotating proxies when the window opens. Refill = 10 FLOP, needs a settled spend since last grant.</p></div>
+<div class="card"><h2>Claim / refill status</h2>
+<p>Refill unlocked (spend gate): <b>{esc(str((st.get('mintfleet') or {}).get('refillUnlocked','unknown')))}</b> &middot; Next action: <b>{esc(str((st.get('mintfleet') or {}).get('nextAction','unknown')))}</b></p>
+<p>Free balance: <b>{esc(str((st.get('mintfleet') or {}).get('freeFlop','unknown')))} FLOP</b> &middot; Agent vouchers: <b>{esc(str((st.get('mintfleet') or {}).get('agentVoucher','unknown')))}</b> &middot; Chain head: {esc(str((st.get('mintfleet') or {}).get('head','unknown')))}</p>
+<p>Sessions spent today: <b>{esc(st.get('spend_count_today','0'))}</b> &middot; Proxies cooled: <b>{len(st.get('proxy_cooldowns') or {})}</b></p></div>
+<div class="card"><h2>Refunds / reclaimed escrow</h2>
+<p>Channels reclaimed (timeout refunds): <b>{len(st.get('reclaimed_channels') or [])}</b> &middot; Known channels tracked: <b>{len(st.get('known_channels') or [])}</b></p>
+<p class="muted">Automated: watchdog scans hourly for stranded escrow and submits timeout refunds; the loop also checks every cycle. Latest: {esc(str((st.get('reclaimed_channels') or [{}])[-1].get('at_utc','none yet')) if st.get('reclaimed_channels') else 'none yet')}</p></div>
+<script>(function(){{var m="{esc(st.get('next_faucet_window_utc',''))}".match(/epoch ([0-9]+)/);var el=document.getElementById("claim-countdown-hero");if(!m){{el.textContent="claiming now / next cycle";return;}}var t=parseInt(m[1])*1000;function tick(){{var d=t-Date.now();if(d<=0){{el.textContent="NOW - claim loop shooting";return;}}var h=Math.floor(d/3600000),mi=Math.floor(d%3600000/60000),se=Math.floor(d%60000/1000);el.textContent=h+"h "+mi+"m "+se+"s";}}tick();setInterval(tick,1000);}})();</script>
 <div class="card hero"><h2>Balance &amp; vouchers</h2>
 <p>Balance: <span class="big">{esc(st.get('balance_flop', 'unknown'))} FLOP</span>
 <span class="muted">(unknown = unread, never shown as zero)</span></p>
@@ -218,7 +230,7 @@ Explorer: <a href="{esc(st.get('explorer', ''))}">{esc(st.get('explorer', ''))}<
 <div class="card"><h2>Faucet</h2>
 <p><span class="pill {'ok' if faucet_ok else 'warn'}">{'GRANT' if faucet_ok else 'TRYING'}</span></p>
 <p>Last attempt: <b>{esc(faucet)}</b></p>
-<p>Next faucet shot: <b>{esc(st.get('next_faucet_window_utc', 'unknown'))}</b></p><p>Next claim in: <b id="claim-countdown">-</b></p><script>(function(){{var m="{esc(st.get('next_faucet_window_utc',''))}".match(/epoch (\d+)/);var el=document.getElementById("claim-countdown");if(!m){{el.textContent="claiming now / next cycle";return;}}var t=parseInt(m[1])*1000;function tick(){{var d=t-Date.now();if(d<=0){{el.textContent="NOW - claim loop shooting";return;}}var h=Math.floor(d/3600000),mi=Math.floor(d%3600000/60000),se=Math.floor(d%60000/1000);el.textContent=h+"h "+mi+"m "+se+"s";}}tick();setInterval(tick,1000);}})();</script>
+<p>Next faucet shot: <b>{esc(st.get('next_faucet_window_utc', 'unknown'))}</b></p><p>Next claim in: <b id="claim-countdown">-</b></p><script>(function(){{var m="{esc(st.get('next_faucet_window_utc',''))}".match(/epoch ([0-9]+)/);var el=document.getElementById("claim-countdown");if(!m){{el.textContent="claiming now / next cycle";return;}}var t=parseInt(m[1])*1000;function tick(){{var d=t-Date.now();if(d<=0){{el.textContent="NOW - claim loop shooting";return;}}var h=Math.floor(d/3600000),mi=Math.floor(d%3600000/60000),se=Math.floor(d%60000/1000);el.textContent=h+"h "+mi+"m "+se+"s";}}tick();setInterval(tick,1000);}})();</script>
 <p class="muted">Continuous scanning, one faucet shot every ~30s, all day. After a grant, 24h cooldown. A refill needs ≥0.425 FLOP miner-received since the last grant (escrow ≥0.6 is the safe floor — the miner receives 85% of escrow) — a voucher session unlocks it, but the loop keeps polling every 30s regardless, because the faucet alternates 503 busy with 403 and a grant can only land while polling.</p></div>
 
 <div class="card"><h2>Spend / vouchers</h2>

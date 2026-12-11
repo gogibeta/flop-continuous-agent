@@ -9,8 +9,8 @@
 //   Safe to run daily: the faucet enforces 10 FLOP / 24h per address.
 import fs from 'node:fs';
 
-const ADDR = '5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ';
-const DID = 'did:key:z6MkruSoTXAiQkzv3CcYWWLzy22RfNs6s5VViDPxtX3SbKV5';
+const ADDR = 'YOUR_WALLET_ADDRESS';
+const DID = 'YOUR_DID';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
 const ROOM = 'flop-testnet-faucet';
 const BOT_DID = 'did:key:z6MktjwdcBkwC6xo9wi4KY4ckWvn1GQHdQ1qzkaZtWqHAoxs';
