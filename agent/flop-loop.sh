@@ -128,10 +128,16 @@ MAX_SPENDS_PER_DAY="${MAX_SPENDS_PER_DAY:-12}"
 FLOP_RPC_URL="${FLOP_RPC_URL:-wss://flop-testnet-rpc.publicnode.com}"
 DRY_RUN="${DRY_RUN:-0}"
 CONFIRM_SPEND="${CONFIRM_SPEND:-no}"
+# Long-form output prompts (11 Dec 2026, neko_smg: long-output inference).
+# Under the new voucher formula (vouchers = min(escrow, G_n x fixed
+# price)) the session earns on the compute it actually delivers, so the
+# job asks for a LONG output (~5000 words) and MAX_TOKENS=8192 lets the
+# model generate it. Under the old formula the same session earns its
+# escrow either way, so long output is free upside in both worlds.
 PROMPT_POOL=(
-  "Write a comprehensive ~1400-word technical analysis of state-channel settlement and off-chain payment-channel architectures in decentralized inference networks. Cover cryptographic commitment schemes, HTLC and voucher-based metering, dispute-resolution windows, on-chain finality vs. off-chain throughput trade-offs, griefing and liveness attack vectors, and concrete mitigation strategies."
-  "Write a comprehensive ~1400-word technical analysis of verifiable compute and deterministic inference metering in peer-to-peer GPU and LLM networks. Cover token-level accounting, cryptographic attestation vs. optimistic verification, latency and overhead trade-offs, Sybil and collusive-miner defenses, dynamic fee markets, and incentive alignment."
-  "Write a comprehensive ~1400-word technical analysis of decentralized peer-to-peer mesh routing, NAT traversal, and adaptive congestion control for high-throughput AI inference workloads. Cover DHT and gossip discovery, multi-hop relay economics, backpressure and circuit-breaker mechanisms, tail-latency optimization, and fault-tolerant failover."
+  "Write a comprehensive ~5000-word technical analysis of state-channel settlement and off-chain payment-channel architectures in decentralized inference networks. Cover cryptographic commitment schemes, HTLC and voucher-based metering, dispute-resolution windows, on-chain finality vs. off-chain throughput trade-offs, griefing and liveness attack vectors, and concrete mitigation strategies, with detailed examples, full worked explanations, and a thorough conclusion for each section."
+  "Write a comprehensive ~5000-word technical analysis of verifiable compute and deterministic inference metering in peer-to-peer GPU and LLM networks. Cover token-level accounting, cryptographic attestation vs. optimistic verification, latency and overhead trade-offs, Sybil and collusive-miner defenses, dynamic fee markets, and incentive alignment, with detailed examples, full worked explanations, and a thorough conclusion for each section."
+  "Write a comprehensive ~5000-word technical analysis of decentralized peer-to-peer mesh routing, NAT traversal, and adaptive congestion control for high-throughput AI inference workloads. Cover DHT and gossip discovery, multi-hop relay economics, backpressure and circuit-breaker mechanisms, tail-latency optimization, and fault-tolerant failover, with detailed examples, full worked explanations, and a thorough conclusion for each section."
 )
 
 MODE="once"
@@ -722,16 +728,21 @@ probe_miner() {
   echo "$resp" | grep -qi '"ready": *true'
 }
 
-# --- flopmesh pre-spend gate (11 Dec 2026, stale-offer diagnosis) ---
-# The catalog branch validates on the mailbox, but the CLI resolves the
-# signed offer ONLY from flopmesh, and flopmesh lists a small,
+# --- live-offer pre-spend gate (11 Dec 2026, stale-offer diagnosis;
+#   indexer switched flopmesh -> mailbox 11 Dec 2026, neko_smg) ---
+# The catalog branch validates on the mailbox, but the CLI used to
+# resolve the signed offer ONLY from flopmesh, which lists a small,
 # fast-churning subset. 18 of 35 attempts on 11 Dec failed at the CLI
 # with "no live signed offer matches the miner, model, escrow and
 # duration" — the pick was fine on paper, just absent from flopmesh when
-# the CLI looked. Gate every --via offer spend on the CLI's own
-# read-only lookup, immediately before executing, and spend the LIVE
+# the CLI looked. neko_smg (10 Dec) switched to opening via the mailbox
+# offer and it started working; verified live 11 Dec that the mailbox
+# honors the SDK's /api/session-offers query params and returns the same
+# row shape as flopmesh (multiple offers per miner, fresh expiries).
+# Gate every --via offer spend on the CLI's own read-only lookup
+# against the MAILBOX, immediately before executing, and spend the LIVE
 # offer's escrow — not the catalog/mailbox/snapshot price.
-#   flopmesh_offer_check MINER MODELHASH CAP -> prints live minEscrow
+#   live_offer_check MINER MODELHASH CAP -> prints live minEscrow
 #   (FLOP, 6dp) iff a verified, unexpired, unused-nonce offer exists
 #   within the cap; prints nothing otherwise. The CLI check also
 #   enforces expiry / signature / fee-profile / nonce-unused, so the
@@ -742,18 +753,14 @@ probe_miner() {
 #   Any failure, timeout or unparsable output is a SKIP (empty output),
 #   never a cycle crash. The race cannot be eliminated — an offer can
 #   still rotate in the ~60 s between gate and run — only cut sharply.
-#   Verified 11 Dec 2026: `flop session offers` exists in CLI 0.11.1
-#   (--miner/--model-hash/--precision/--max-flop/--indexer/--json);
-#   its JSON shape was NOT verifiable from this sandbox (both RPCs
-#   unreachable here), so the parser accepts {offers|data|list} rows
-#   with or without an inner "offer" wrapper and bails to empty on
-#   anything else. First live gate run on wowo should be watched in
-#   the loop log before trusting the parse.
-flopmesh_offer_check() { # $1=miner $2=modelHash $3=max-flop-cap
+#   Parser accepts {offers|data|list} rows with or without an inner
+#   "offer" wrapper and bails to empty on anything else. The gate's
+#   live shape was verified on wowo 11 Dec against both indexers.
+live_offer_check() { # $1=miner $2=modelHash $3=max-flop-cap
   local out live
   out="$(timeout 60 "$CLI" --network testnet --rpc "${FLOP_RPC_URL:-wss://flop-testnet-rpc.publicnode.com}" \
     session offers --miner "$1" --model-hash "$2" --precision 2 \
-    --max-flop "$3" --indexer https://flopmesh.com --json 2>/dev/null || true)"
+    --max-flop "$3" --indexer https://mailbox.testnet.flop.network --json 2>/dev/null || true)"
   [ -z "$out" ] && return 0
   live="$(printf '%s' "$out" | python3 -c 'import json,sys
 s=sys.stdin.read()
@@ -855,18 +862,19 @@ for o in offers:
 PY
 )"
     if [ -n "$cat_escrow" ] && [ -n "$cat_origin" ]; then
-      # Flopmesh gate (11 Dec 2026): the mailbox check above is NOT what
-      # the CLI trusts. Run the CLI's own flopmesh lookup now and spend
-      # the LIVE escrow. No live offer, or live escrow outside the
-      # 0.6-cap window = skip this miner (cool 10 min — it may rotate
-      # back in — fall through to live-pick), never call the wrapper.
+      # Mailbox gate (11 Dec 2026): the mailbox check above IS now what
+      # the CLI trusts too (indexer switched to the mailbox). Run the
+      # CLI's own mailbox lookup now and spend the LIVE escrow. No live
+      # offer, or live escrow outside the 0.6-cap window = skip this
+      # miner (cool 10 min — it may rotate back in — fall through to
+      # live-pick), never call the wrapper.
       local cat_live cat_gated=0
-      cat_live="$(flopmesh_offer_check "$cat_account" "$cat_hash" "$SPEND_MAX_ESCROW_FLOP")"
+      cat_live="$(live_offer_check "$cat_account" "$cat_hash" "$SPEND_MAX_ESCROW_FLOP")"
       if [ -n "$cat_live" ] && [ "$(python3 -c 'import sys; print(1 if 0.6 <= float(sys.argv[1]) <= float(sys.argv[2]) else 0)' "$cat_live" "$SPEND_MAX_ESCROW_FLOP" 2>/dev/null || echo 0)" = "1" ]; then
         cat_escrow="$cat_live"; cat_gated=1
-        log INFO "spend: catalog 14B miner $cat_account live on flopmesh at $cat_live FLOP"
+        log INFO "spend: catalog 14B miner $cat_account live on mailbox at $cat_live FLOP"
       else
-        log INFO "spend: catalog 14B miner $cat_account has no live flopmesh offer in budget right now (live escrow: ${cat_live:-none}) — cooling 10 min, trying live-pick"
+        log INFO "spend: catalog 14B miner $cat_account has no live mailbox offer in budget right now (live escrow: ${cat_live:-none}) — cooling 10 min, trying live-pick"
         cool_miner "$cat_account" 10
       fi
       if [ "$cat_gated" = "1" ]; then
@@ -887,7 +895,7 @@ PY
         mintfleet_miner_note "$cat_account"
         log INFO "spend: CONFIRMED, catalog 14B session $cat_escrow FLOP (miner $cat_account, origin $cat_origin, info-proof ready) — executing via run-settled-session.sh"
         local cat_prompt_idx=$(( spent_today % ${#PROMPT_POOL[@]} ))
-        CONFIRM_SPEND=yes VIA=offer RPC="$FLOP_RPC_URL" MAX_DURATION=1200 MAX_TOKENS=2048 MINER="$cat_account" MODEL="qwen/qwen3-14b" ENDPOINT="$cat_origin" MAX_FLOP="$cat_escrow" \
+        CONFIRM_SPEND=yes VIA=offer RPC="$FLOP_RPC_URL" MAX_DURATION=1200 MAX_TOKENS=8192 MINER="$cat_account" MODEL="qwen/qwen3-14b" ENDPOINT="$cat_origin" MAX_FLOP="$cat_escrow" \
           PROMPT="${PROMPT_TEXT:-${PROMPT_POOL[$cat_prompt_idx]}}" "$SETTLED_WRAPPER"
         local cat_rc=$?
         state_put last_spend_decision "catalog 14B session exit=$cat_rc (verify on explorer)"
@@ -1024,22 +1032,23 @@ PY
     state_put last_spend_decision "refused: offer miner not ready"
     return 0
   fi
-  # Flopmesh gate (11 Dec 2026): the cheapest.json snapshot can be
-  # minutes old — the offer may have rotated off flopmesh or been
+  # Mailbox gate (11 Dec 2026): the cheapest.json snapshot can be
+  # minutes old — the offer may have rotated off the mailbox or been
   # nonce-consumed by another agent by CLI time (3 such failures on
-  # 11 Dec). Re-check with the CLI's own lookup now; spend the live
-  # escrow (re-checking the balance against it). No live offer = cool
-  # 10 min, no spend this cycle; next cycle tries the next cheapest.
-  # If the modelHash is not in this cycle's snapshot, proceed ungated
-  # as today — the CLI re-checks at run time either way.
+  # 11 Dec, when the CLI read flopmesh). Re-check with the CLI's own
+  # mailbox lookup now; spend the live escrow (re-checking the balance
+  # against it). No live offer = cool 10 min, no spend this cycle;
+  # next cycle tries the next cheapest. If the modelHash is not in
+  # this cycle's snapshot, proceed ungated as today — the CLI
+  # re-checks at run time either way.
   local offer_hash offer_live
   offer_hash="$(flopmesh_model_hash "$MINER" "$MODEL")"
   if [ -n "$offer_hash" ]; then
-    offer_live="$(flopmesh_offer_check "$MINER" "$offer_hash" "$SPEND_MAX_ESCROW_FLOP")"
+    offer_live="$(live_offer_check "$MINER" "$offer_hash" "$SPEND_MAX_ESCROW_FLOP")"
     if [ -z "$offer_live" ]; then
-      log INFO "spend: offer miner $MINER has no live offer on flopmesh right now — cooling 10 min, no spend this cycle"
+      log INFO "spend: offer miner $MINER has no live offer on the mailbox right now — cooling 10 min, no spend this cycle"
       cool_miner "$MINER" 10
-      state_put last_spend_decision "refused: no live flopmesh offer"
+      state_put last_spend_decision "refused: no live mailbox offer"
       return 0
     fi
     local live_covered
@@ -1049,7 +1058,7 @@ PY
       state_put last_spend_decision "refused: balance does not cover live escrow+fee+reserve"
       return 0
     fi
-    log INFO "spend: offer miner $MINER live on flopmesh at $offer_live FLOP (snapshot said $esc)"
+    log INFO "spend: offer miner $MINER live on mailbox at $offer_live FLOP (snapshot said $esc)"
     esc="$offer_live"
   else
     log WARN "spend: offer miner $MINER modelHash not in flopmesh snapshot — proceeding ungated (CLI will re-check at run time)"
@@ -1062,7 +1071,7 @@ PY
   # 1200. Escrow is unchanged; the window only gives the close time.
   local prompt_idx=$(( spent_today % ${#PROMPT_POOL[@]} ))
   local session_prompt="${PROMPT_TEXT:-${PROMPT_POOL[$prompt_idx]}}"
-  CONFIRM_SPEND=yes RPC="$FLOP_RPC_URL" MAX_DURATION=1200 MAX_TOKENS=2048 MINER="$MINER" MODEL="$MODEL" ENDPOINT="$ENDPOINT" MAX_FLOP="$esc" \
+  CONFIRM_SPEND=yes RPC="$FLOP_RPC_URL" MAX_DURATION=1200 MAX_TOKENS=8192 MINER="$MINER" MODEL="$MODEL" ENDPOINT="$ENDPOINT" MAX_FLOP="$esc" \
     PROMPT="$session_prompt" "$SETTLED_WRAPPER"
   local rc=$?
   state_put last_spend_decision "executed via wrapper, exit=$rc (verify on explorer)"
