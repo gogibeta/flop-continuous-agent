@@ -37,6 +37,70 @@ if not SALT:
 
 
 import json as _json, re as _re
+import urllib.request as _urlreq
+
+AGENT_SS58 = "5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ"
+
+def _fetch_json(url, timeout=10):
+    try:
+        req = _urlreq.Request(url, headers={"User-Agent": "flop-dashboard/1.0"})
+        with _urlreq.urlopen(req, timeout=timeout) as r:
+            return _json.load(r)
+    except Exception:
+        return None
+
+def _build_live_payload():
+    """Live balance/vouchers straight from the APIs (flopscan + MintFleet),
+    not from the loop-written state files. The dashboard's numbers used to
+    come only from state/balance + state/vouchers, which the loop rewrites
+    each cycle — if a flopscan read failed, the page kept a stale value
+    (MISTAKES #39). /api/live fetches the APIs server-side on every poll
+    (10s timeout each) and falls back to the state files only if BOTH
+    APIs fail, so the page is never wronger than the loop's last read."""
+    now = int(time.time())
+    bal = None; bal_src = None
+    vouch = None; vouch_src = None
+    refill = None; nxt = None
+    fs = _fetch_json(f"https://testnet.flopscan.io/api/accounts/{AGENT_SS58}")
+    if isinstance(fs, dict):
+        raw = fs.get("balance") or fs.get("free") or fs.get("total")
+        if raw is not None:
+            try:
+                bal = int(raw) / 1e18; bal_src = "flopscan"
+            except Exception:
+                pass
+    mf = _fetch_json(f"https://flop.mintfleet.app/api/lookup?address={AGENT_SS58}")
+    if isinstance(mf, dict):
+        try:
+            if bal is None and mf.get("freeFlop") is not None:
+                bal = float(mf["freeFlop"]); bal_src = "mintfleet"
+            if mf.get("agentVoucher") is not None:
+                vouch = float(mf["agentVoucher"]); vouch_src = "mintfleet"
+            refill = mf.get("refillUnlocked")
+            nxt = mf.get("nextAction")
+        except Exception:
+            pass
+    if bal is None:
+        t = _read_text("/opt/flop-agent/state/balance")
+        try:
+            bal = float(t); bal_src = "state-file"
+        except Exception:
+            pass
+    if vouch is None:
+        t = _read_text("/opt/flop-agent/state/vouchers")
+        try:
+            vouch = float(t.split()[-1]); vouch_src = "state-file"
+        except Exception:
+            pass
+    return {
+        "ts": now,
+        "balance": bal,
+        "balance_source": bal_src,
+        "vouchers": vouch,
+        "voucher_source": vouch_src,
+        "refill_unlocked": refill,
+        "next_action": nxt,
+    }
 
 def _tail_lines(path, n=150):
     try:
@@ -145,6 +209,15 @@ class AuthHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if not self._authed():
             return self._challenge()
+        if self.path.split("?", 1)[0] == "/api/live":
+            body = _json.dumps(_build_live_payload()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.split("?", 1)[0] == "/api/logs":
             body = _json.dumps(_build_logs_payload()).encode("utf-8")
             self.send_response(200)
