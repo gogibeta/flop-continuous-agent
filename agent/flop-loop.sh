@@ -640,6 +640,31 @@ json.dump(d, open(p,"w"))' "$STATE_DIR/cooled_miners.json" "$1" "$2" 2>/dev/null
 # failed here; settle failures cool the miner 120 min (probe failures
 # stay 45 min) — the cool file is the enforcement, this file is the
 # record the dashboard and future ranking read.
+# kriptolia/flop-agent guards: stop after 3 failures in a row.
+note_session_result() { # $1=settled|failed
+  local n; n="$(state_get consec_failures)"; n="${n:-0}"
+  if [ "$1" = "settled" ]; then state_put consec_failures 0
+  else n=$(( n + 1 )); state_put consec_failures "$n"
+    if [ "$n" -ge 3 ]; then state_put spend_paused_until "$(( $(date +%s) + 1800 ))"; state_put consec_failures 0
+      log WARN "spend: 3 consecutive failures — pausing spends 30 min (kriptolia guard)"; fi
+  fi
+}
+spend_paused() {
+  local until; until="$(state_get spend_paused_until)"; until="${until:-0}"
+  [ "$(date +%s)" -lt "$until" ]
+}
+# Fee guard: skip session when fee multiplier makes est. fee >25% escrow.
+fee_too_high() { # $1=escrow
+  python3 - "$STATE_DIR/mintfleet-lookup.json" "$1" <<'PY' 2>/dev/null
+import json,sys
+try:
+    d=json.load(open(sys.argv[1])); esc=float(sys.argv[2])
+    mult=float(d.get("feeMultiplier") or 1)
+    # base session fee ~0.03 FLOP at multiplier 1 (observed)
+    print(1 if 0.03*mult > 0.25*esc else 0)
+except Exception: print(0)
+PY
+}
 record_miner_outcome() { # $1=miner $2=settled|failed
   python3 - "$STATE_DIR/miner_outcomes.json" "$1" "$2" <<'PY' 2>/dev/null || true
 import json, sys, time
@@ -655,6 +680,21 @@ e["last_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 d[miner] = e
 json.dump(d, open(p, "w"))
 PY
+}
+
+# kriptolia/flop-agent flopscanGate: never pay blacklisted/inactive/
+# unavailable miners, or miners whose refunds >= payments in last 2h.
+miner_gate_ok() { # $1=miner -> 1 ok, 0 skip (flopscan down = ok, do not stall earning)
+  curl -fsS --max-time 15 "https://testnet.flopscan.io/api/miners/$1" 2>/dev/null | python3 -c '
+import json,sys,time
+try: r=json.load(sys.stdin)
+except Exception: print(1); raise SystemExit
+if r.get("blacklisted") or r.get("isActive") is False or r.get("availability")=="unavailable": print(0); raise SystemExit
+now=time.time()*1000; sess=(r.get("work") or {}).get("recentSessions") or []
+paid=[x for x in sess if x.get("paymentStatus")=="PAID" and now-float(x.get("updatedAt") or 0)<2*3600e3]
+minpaid=min((int(x.get("escrow") or 0) for x in paid),default=None)
+ref=[x for x in sess if x.get("paymentStatus")=="REFUNDED" and now-float(x.get("updatedAt") or 0)<2*3600e3 and (minpaid is None or int(x.get("escrow") or 0)>=minpaid)]
+print(0 if ref and len(ref)>=len(paid) else 1)' 2>/dev/null || echo 1
 }
 probe_miner() {
   # POST a fresh random challenge to <endpoint>/session/info-proof;
@@ -675,6 +715,16 @@ spend_plan() {
   if [ "$DRY_RUN" = "1" ]; then
     log INFO "spend: REFUSED (dry-run) — plan only. Cheapest <= ${SPEND_MAX_ESCROW_FLOP} FLOP offers: $(cat "$STATE_DIR/cheapest.json" | head -c 400)"
     state_put last_spend_decision "refused: dry-run"
+    return 0
+  fi
+  if spend_paused; then
+    log INFO "spend: PAUSED (3 consecutive failures guard, until $(state_get spend_paused_until))"
+    state_put last_spend_decision "paused: consecutive failures"
+    return 0
+  fi
+  if [ "$(fee_too_high 0.9)" = "1" ]; then
+    log WARN "spend: REFUSED fee guard — est. fee >25% of escrow (feeMultiplier high)"
+    state_put last_spend_decision "refused: fee guard"
     return 0
   fi
   if [ "$CONFIRM_SPEND" != "yes" ]; then
@@ -715,6 +765,10 @@ spend_plan() {
   # Funded (bal>=7.1): mintfleet 5.0 force session first (5 vouchers/tx);
   # catalog 0.75 escrow wastes the cycle. Skip catalog in funded mode.
   if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1] or 0) >= 999 else 1)' "$bal" 2>/dev/null; then cat_account=""; fi
+  if [ -n "$cat_account" ] && [ "$(miner_gate_ok "$cat_account")" != "1" ]; then
+    log INFO "spend: catalog miner $cat_account gated out (flopscan: blacklisted/inactive/mostly-refunded) — cooling 120m"
+    cool_miner "$cat_account" 120; cat_account=""
+  fi
   if [ -n "$cat_account" ]; then
     cat_origin="$(python3 -c 'import json; print(json.load(open("'"$STATE_DIR/catalog-choice.json"'")).get("origin",""))' 2>/dev/null || echo "")"
     cat_hash="$(python3 -c 'import json; print(json.load(open("'"$STATE_DIR/catalog-choice.json"'")).get("modelHash",""))' 2>/dev/null || echo "")"
@@ -765,7 +819,7 @@ PY
           PROMPT="${PROMPT_TEXT:-${PROMPT_POOL[$cat_prompt_idx]}}" "$SETTLED_WRAPPER"
         local cat_rc=$?
         state_put last_spend_decision "catalog 14B session exit=$cat_rc (verify on explorer)"
-        if [ "$cat_rc" = "0" ]; then record_miner_outcome "$cat_account" settled; state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else record_miner_outcome "$cat_account" failed; cool_miner "$cat_account" 120; fi
+        if [ "$cat_rc" = "0" ]; then record_miner_outcome "$cat_account" settled; note_session_result settled; state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else record_miner_outcome "$cat_account" failed; note_session_result failed; cool_miner "$cat_account" 120; fi
         log INFO "spend: catalog 14B wrapper exit=$cat_rc — verify settlement and vouchers on explorer, do not trust stdout alone"
         return 0
       fi
@@ -823,7 +877,7 @@ PY
       PROMPT="${PROMPT_TEXT:-${PROMPT_POOL[$(( spent_today % ${#PROMPT_POOL[@]} ))]}}" "$SETTLED_WRAPPER"
     local rc=$?
     state_put last_spend_decision "force session exit=$rc (verify on explorer)"
-    if [ "$rc" = "0" ]; then record_miner_outcome "$pick_miner" settled; state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else record_miner_outcome "$pick_miner" failed; cool_miner "$pick_miner" 120; fi
+    if [ "$rc" = "0" ]; then record_miner_outcome "$pick_miner" settled; note_session_result settled; state_put last_spend_date "$today"; state_put spend_count_today "$(( spent_today + 1 ))"; rm -f "$STATE_DIR/faucet_needs_spend"; else record_miner_outcome "$pick_miner" failed; note_session_result failed; cool_miner "$pick_miner" 120; fi
     log INFO "spend: force wrapper exit=$rc — verify settlement and vouchers on explorer, do not trust stdout alone"
     return 0
     fi

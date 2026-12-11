@@ -89,6 +89,38 @@ for (const entry of known) {
   if (ch.isEmpty) { logLine({ channel: id, action: 'drop', reason: 'not a channel on-chain (stale id, e.g. a tx hash)' }); continue; }
   const j = ch.toJSON();
   if (j.agent !== ADDR) { logLine({ channel: id, action: 'skip', reason: 'agent is not ours: ' + j.agent }); kept.push(entry); continue; }
+  // kriptolia/flop-agent recovery model: pendingAck past ackDeadline ->
+  // expireForceOpen (refund), challenge window ended -> finalize,
+  // closed -> drop from tracking instead of keeping forever.
+  const st = j.state || {};
+  if (st.closed !== undefined) { logLine({ channel: id, action: 'drop', reason: 'channel closed' }); continue; }
+  if (st.pendingAck !== undefined) {
+    const dl = (st.pendingAck && st.pendingAck.ackDeadline) || 0;
+    if (head <= dl) { logLine({ channel: id, action: 'skip', reason: `pendingAck until ${dl}, head ${head}` }); kept.push(entry); continue; }
+    if (!LIVE || submitted >= MAX_PER_RUN) { logLine({ channel: id, action: 'would-expireForceOpen', reason: `ackDeadline ${dl} passed, head ${head}` }); kept.push(entry); continue; }
+    try {
+      const tx = api.tx.computeChannel.expireForceOpen(id);
+      const hash = await tx.signAndSend(pair);
+      logLine({ channel: id, action: 'expireForceOpen-submitted', txHash: hash.toString() });
+      console.log(`reclaim: expireForceOpen submitted for ${id} tx=${hash.toString()}`);
+      reclaimed.push({ id, txHash: hash.toString(), at_utc: new Date().toISOString(), head, via: 'expireForceOpen' });
+      submitted++;
+    } catch (e) { logLine({ channel: id, action: 'error', reason: 'expireForceOpen failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
+    continue;
+  }
+  const chalEnd = st.challengeEnd || (st.challenging && st.challenging.challengeEnd) || (st.finalizing && st.finalizing.challengeEnd);
+  if (chalEnd !== undefined && chalEnd !== null) {
+    if (head < chalEnd) { logLine({ channel: id, action: 'skip', reason: `challenge window until ${chalEnd}, head ${head}` }); kept.push(entry); continue; }
+    if (!LIVE || submitted >= MAX_PER_RUN) { logLine({ channel: id, action: 'would-finalize', reason: `challenge ended ${chalEnd}, head ${head}` }); kept.push(entry); continue; }
+    try {
+      const tx = api.tx.computeChannel.finalize(id);
+      const hash = await tx.signAndSend(pair);
+      logLine({ channel: id, action: 'finalize-submitted', txHash: hash.toString() });
+      reclaimed.push({ id, txHash: hash.toString(), at_utc: new Date().toISOString(), head, via: 'finalize' });
+      submitted++;
+    } catch (e) { logLine({ channel: id, action: 'error', reason: 'finalize failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
+    continue;
+  }
   if (!j.state || j.state.open === undefined) { logLine({ channel: id, action: 'skip', reason: 'state is not open: ' + JSON.stringify(j.state) }); kept.push(entry); continue; }
   const timeoutAt = (j.openedAt || 0) + ((j.sla && j.sla.maxDuration) || 0);
   if (head <= timeoutAt) { logLine({ channel: id, action: 'skip', reason: `not past timeout yet (head ${head} <= ${timeoutAt})` }); kept.push(entry); continue; }
