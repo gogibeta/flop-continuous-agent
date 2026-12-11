@@ -1169,7 +1169,13 @@ reclaim_check() {
   # on the WS connect (seen 10 Dec 2026 — reclaim hung 73 min at 10:22
   # UTC, no cycle logged after, daemon wedged behind the $( ) subshell).
   # timeout 180 kills a stuck reclaim; the cycle logs it and continues.
-  out="$(cd "$BASE_DIR" && timeout 180 node reclaim-timeout.mjs --live 2>&1 | tail -6)"
+  # MISTAKES #43: known_channels.json is read+written by the reclaim,
+  # the --scan, and the wrapper's channel recording. Two of them running
+  # at once clobber each other (one reads, the other writes, the first
+  # writes its stale copy — a channel is lost). Serialize ALL of them
+  # with flock on state/known_channels.lock (wait up to 120s, then skip
+  # this cycle's reclaim rather than wedge the daemon).
+  out="$(cd "$BASE_DIR" && flock -w 120 "$BASE_DIR/state/known_channels.lock" timeout 180 node reclaim-timeout.mjs --live 2>&1 | tail -6)"
   log INFO "reclaim: $out"
 }
 
