@@ -56,7 +56,11 @@ fi
 # a buffer for startup/shutdown. The old default (600s) killed the
 # CLI at 10 min, halfway through every 1200s session (exit 124, empty
 # session.json, channel left open for reclaim) — MISTAKES #38.
-TIMEOUT_SECS="${TIMEOUT_SECS:-$((MAX_DURATION + 300))}"
+# Raised 300 -> 600 buffer (1800s total) 11 Dec 2026, MISTAKES #41:
+# a 1200s session plus open/close overhead can exceed 1500s, and a
+# timeout kill before the CLI prints JSON means no voucher even if the
+# miner delivered.
+TIMEOUT_SECS="${TIMEOUT_SECS:-$((MAX_DURATION + 600))}"
 # Default 1536 (was 8192, before that 2048, before that 96): the
 # friend's fresh-wallet deploy (docs/LESSONS-2026-12-11.md) verified
 # live that --max-tokens 4096 makes every offer session fail matching
@@ -258,6 +262,32 @@ if cid not in {k.get("id") for k in known}:
 PY
     rm -f "$OUT_DIR/.events.tmp"
   fi
+fi
+# --- Second fallback (MISTAKES #41): the CLI prints the channel id in
+# session.stderr.log when a session fails (e.g. SESSION_FAILED "offer
+# open outcome unknown ... (channel 0x...)"). If session.json STILL has
+# no channel id after the open-tx fallback, grep stderr for a 64-hex
+# channel id and record it — otherwise the escrow is stranded (11 Dec:
+# 2 channels, 0x1d530852 and 0xba945d95, sat in stderr but never reached
+# known_channels.json). Silent no-op if none found.
+if ! grep -qE '0x[0-9a-fA-F]{64}' "$OUT_DIR/session.json" 2>/dev/null; then
+  python3 - "$OUT_DIR/session.stderr.log" "$FLOP_DIR/state/known_channels.json" <<'PY' 2>/dev/null || true
+import json, re, sys, time, os
+src, dst = sys.argv[1], sys.argv[2]
+try: text = open(src, errors="ignore").read()
+except Exception: raise SystemExit
+m = re.search(r'0x[0-9a-fA-F]{64}', text)
+if not m: raise SystemExit
+cid = m.group(0)
+known = []
+try: known = json.load(open(dst))
+except Exception: known = []
+if cid not in {k.get("id") for k in known}:
+    known.append({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", ""), "recovered_from": "wrapper-fallback:stderr-channel-id"})
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    json.dump(known, open(dst, "w"), indent=2)
+    print(f"fallback: recovered channel {cid} from session stderr")
+PY
 fi
 
 echo "CLI exit code: $RUN_EXIT (124 = timeout; settlement may still have landed — check flopscan-txs-after.json)"
