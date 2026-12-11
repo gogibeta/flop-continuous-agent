@@ -12,7 +12,7 @@
 // loop proved same-nonce + fresh signature works).
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
-const BASE = "/opt/flop-agent";
+const BASE = process.env.FLOP_BASE || "/opt/flop-agent";
 const STATE_FILE = `${BASE}/state/faucet_claim.json`;
 const CLAIM_URL = "https://faucet.flop.network/v1/testnet/agent-claims";
 const STATUS_URL = `${CLAIM_URL}/status`;
