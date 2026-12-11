@@ -4,8 +4,8 @@
 # What it does, every cycle (default 120s, see LOOP_INTERVAL_SECS):
 #   1. Verify the IMPORTED identities (never creates a wallet/DID):
 #      keystore ~/workspace/flop-testnet/keys/agent-01.json,
-#      SS58 5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ,
-#      DID did:key:z6MkruSoTXAiQkzv3CcYWWLzy22RfNs6s5VViDPxtX3SbKV5,
+#      SS58 YOUR_WALLET_ADDRESS,
+#      DID YOUR_DID,
 #      spending wallet created on-chain 26 Nov 2026 (caps 50/day, 5/tx).
 #   2. Balance check (flopscan API, CLI fallback, MintFleet lookup
 #      fallback). Unknown is logged as unknown, never as zero.
@@ -74,8 +74,13 @@ DASH_DIR="${DASH_DIR:-$BASE_DIR/dashboard}"
 mkdir -p "$STATE_DIR" "$LOG_DIR" "$DASH_DIR"
 
 # --- config (env overrides; see config.env.example) ---
-AGENT="${AGENT:-5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ}"
-DID="${DID:-did:key:z6MkruSoTXAiQkzv3CcYWWLzy22RfNs6s5VViDPxtX3SbKV5}"
+AGENT="${AGENT:-YOUR_WALLET_ADDRESS}"
+DID="${DID:-YOUR_DID}"
+# Keystore default globs keys/agent-*.json (exactly one per agent dir) so
+# the file works for any agent with no per-agent sed (MISTAKES #51: the
+# old agent-01.json default survived unsedded on 02-10; live env covered
+# it, but a direct ./flop-loop.sh run would have used agent-01's key).
+KEYSTORE="${KEYSTORE:-$(ls "$FLOP_DIR"/keys/agent-*.json 2>/dev/null | head -1)}"
 KEYSTORE="${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}"
 PASSWORD_FILE="${PASSWORD_FILE:-$FLOP_DIR/keys/.password}"
 SPENDING_WALLET_TX="${SPENDING_WALLET_TX:-0xa4b422094620900430f5b21a0f3ac005c89862b41cc309f435a5a1cec6d47852}"
@@ -372,7 +377,11 @@ except Exception: pass' "$STATE_DIR/voucher_detail.json" 2>/dev/null || true
 mintfleet_check() {
   [ -x "$MINTFLEET_HELPER" ] || return 0
   local out
-  out="$("$MINTFLEET_HELPER" 2>/dev/null || echo unknown)"
+  # MINTFLEET_RAW_FILE makes the helper save the raw lookup JSON to
+  # state/mintfleet-lookup.json, which the fee guard (fee_too_high)
+  # reads for feeMultiplier (MISTAKES #51 — the guard was dead because
+  # nothing wrote that file).
+  out="$(MINTFLEET_RAW_FILE="$STATE_DIR/mintfleet-lookup.json" "$MINTFLEET_HELPER" 2>/dev/null || echo unknown)"
   if [ "$out" = "unknown" ] || [ -z "$out" ]; then
     log WARN "mintfleet: lookup fetch failed — keeping last-good cache"
     return 0
@@ -1057,7 +1066,11 @@ PY
     # It now uses effective_reserve() like the catalog/offer paths
     # (0.05 while balance < 3 FLOP), so 1.0 >= 0.8+0.05+0.05 passes.
     local pick_reserve; pick_reserve="$(effective_reserve "$(state_get balance)")"
-    pick_ok="$(python3 -c 'import sys; esc=float(sys.argv[1]); cap=float(sys.argv[2]); bal=float(sys.argv[3]) if sys.argv[3] not in ("", "unknown") else 0; fee=float(sys.argv[4]); res=float(sys.argv[6]); print(1 if esc<=cap and bal>=esc+fee+res and fee<=float(sys.argv[5]) else 0)' "$pick_escrow" "$SPEND_MAX_ESCROW_FLOP" "$(state_get balance)" "$pick_fee" "$FEE_MAX_FLOP" "$pick_reserve" 2>/dev/null || echo 0)"
+    pick_ok="$(python3 -c 'import sys; esc=float(sys.argv[1]); cap=float(sys.argv[2]); bal=float(sys.argv[3]) if sys.argv[3] not in ("", "unknown") else 0; fee=float(sys.argv[4]); res=float(sys.argv[6]); print(1 if 0.6<=esc<=cap and bal>=esc+fee+res and fee<=float(sys.argv[5]) else 0)' "$pick_escrow" "$SPEND_MAX_ESCROW_FLOP" "$(state_get balance)" "$pick_fee" "$FEE_MAX_FLOP" "$pick_reserve" 2>/dev/null || echo 0)"
+    # MISTAKES #51: the force check had no 0.6 escrow floor — a live-pick
+    # returning e.g. 0.5 escrow would have been spent (miner receives
+    # 85% -> 0.425, at/below the faucet refill gate). The floor is now
+    # enforced here, matching the catalog path.
   fi
   # Occupancy filter (P5, congge918 10 Dec 2026): live-pick reports
   # waiting/in_progress per pick — a miner at 12+ concurrent sessions
@@ -1088,7 +1101,11 @@ PY
     log INFO "spend: CONFIRMED, live-pick force session $pick_escrow FLOP (miner $pick_miner, $pick_model, info-proof ready) — executing via run-settled-session.sh"
     # PROMPT_TEXT may be unset (pool is the default source); the wrapper
     # fails on an empty PROMPT, so fall back to the first pool prompt here.
-    CONFIRM_SPEND=yes VIA=force RPC="${pick_rpc:-$FLOP_RPC_URL}" MINER="$pick_miner" MODEL="$pick_model" ENDPOINT="$pick_endpoint" MAX_FLOP="$pick_escrow" \
+    # MISTAKES #51: the force call previously omitted MAX_DURATION and
+    # MAX_TOKENS (catalog/offer pass both); it relied on wrapper defaults
+    # (identical today) but any default drift would change force sessions
+    # silently. Pass them explicitly now.
+    CONFIRM_SPEND=yes VIA=force RPC="${pick_rpc:-$FLOP_RPC_URL}" MAX_DURATION=1200 MAX_TOKENS=1536 MINER="$pick_miner" MODEL="$pick_model" ENDPOINT="$pick_endpoint" MAX_FLOP="$pick_escrow" \
       PROMPT="${PROMPT_TEXT:-${PROMPT_POOL[0]}}" "$SETTLED_WRAPPER"
     local rc=$?
     state_put last_spend_decision "force session exit=$rc (verify on explorer)"
@@ -1108,18 +1125,40 @@ PY
   # Pick the first cheapest offer whose miner is not cooled off and
   # answers /session/info-proof ready:true. Never spend on an unprobed
   # miner; never retry a failed miner next cycle.
-  local m; m="$(python3 - "$STATE_DIR/cheapest.json" "$STATE_DIR/cooled_miners.json" <<'PY' 2>/dev/null
-import json, sys, time
+  # MISTAKES #51: this selection previously checked ONLY the time-cool
+  # (cooled_miners.json) and never miner_blacklisted() (>=3 fails, 0
+  # settled, last fail <24h) — so a blacklisted miner whose 120-min
+  # cool had expired was re-picked from the cheapest list (5DHiixKY 10
+  # fails, 5D2NVCVZX 11 fails, both 0 settled, both in cheapest_le_cap).
+  # The blacklist is now enforced here too, matching catalog/force.
+  local m; m="$(python3 - "$STATE_DIR/cheapest.json" "$STATE_DIR/cooled_miners.json" "$STATE_DIR/miner_outcomes.json" <<'PY' 2>/dev/null
+import json, sys, time, datetime
 d = json.load(open(sys.argv[1]))
 try:
     cooled = json.load(open(sys.argv[2]))
 except Exception:
     cooled = {}
+try:
+    outcomes = json.load(open(sys.argv[3]))
+except Exception:
+    outcomes = {}
 now = time.time()
+def blacklisted(miner):
+    e = outcomes.get(miner, {})
+    if e.get("failed", 0) >= 3 and e.get("settled", 0) == 0 and e.get("last_utc"):
+        try:
+            dt = datetime.datetime.strptime(e["last_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+            return (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds() < 86400
+        except Exception:
+            return False
+    return False
 for o in (d.get("cheapest_le_cap") or []):
-    if cooled.get(o.get("miner",""), 0) > now:
+    miner = o.get("miner", "")
+    if cooled.get(miner, 0) > now:
         continue
-    print(o.get("miner",""), o.get("model_slug", o.get("model","")), o.get("endpoint",""), o.get("minEscrow", o.get("escrow","")))
+    if blacklisted(miner):
+        continue
+    print(miner, o.get("model_slug", o.get("model","")), o.get("endpoint",""), o.get("minEscrow", o.get("escrow","")))
     break
 PY
 )"
@@ -1155,7 +1194,7 @@ PY
   bal_now="$(state_get balance)"
   offer_fee="${FEE_ESTIMATE:-0.15}"
   reserve_now="$(effective_reserve "$bal_now")"
-  covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$bal_now" "$esc" "$offer_fee" "$reserve_now" 2>/dev/null || echo 0)"
+  covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and esc>=0.6 and float(bal) >= esc+fee+res else 0)' "$bal_now" "$esc" "$offer_fee" "$reserve_now" 2>/dev/null || echo 0)"
   if [ "$covered" != "1" ]; then
     log INFO "spend: REFUSED — balance ${bal_now} FLOP does not cover escrow ${esc} + ~${offer_fee} fee + ${reserve_now} reserve — no probe, no spend this cycle"
     state_put last_spend_decision "refused: balance does not cover escrow+fee+reserve"
@@ -1202,7 +1241,7 @@ PY
     return 0
   fi
   local live_covered
-  live_covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and float(bal) >= esc+fee+res else 0)' "$bal_now" "$offer_live" "$offer_fee" "$reserve_now" 2>/dev/null || echo 0)"
+  live_covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and esc>=0.6 and float(bal) >= esc+fee+res else 0)' "$bal_now" "$offer_live" "$offer_fee" "$reserve_now" 2>/dev/null || echo 0)"
   if [ "$live_covered" != "1" ]; then
     log INFO "spend: REFUSED — balance ${bal_now} FLOP does not cover live escrow ${offer_live} + ~${offer_fee} fee + ${reserve_now} reserve — no spend this cycle"
     state_put last_spend_decision "refused: balance does not cover live escrow+fee+reserve"
@@ -1383,6 +1422,18 @@ cycle() {
 }
 
 if [ "$MODE" = "daemon" ]; then
+  # Single-instance guard (MISTAKES #51): a restart that does not kill
+  # the old daemon first leaves two daemons running concurrently, and
+  # their cycles share spend_count_today / consec_failures /
+  # cooled_miners.json with no locking (both can pass the 12/day check
+  # and both invoke the wrapper). Hold an exclusive non-blocking flock
+  # on a per-agent lock file for the daemon's lifetime; a second daemon
+  # exits immediately instead of overlapping.
+  exec 9>"$STATE_DIR/loop.lock"
+  if ! flock -n 9; then
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) flop-loop: another daemon already holds $STATE_DIR/loop.lock — exiting" >&2
+    exit 1
+  fi
   while true; do
     # A single cycle must never kill the daemon: run it in a subshell so
     # a `set -u` abort or any other fatal error inside one cycle only
