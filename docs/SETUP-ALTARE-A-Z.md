@@ -108,7 +108,7 @@ live only in the files named above.
 | Piece | What it is | Where it lives |
 |---|---|---|
 | Altare server `wowo` | Ubuntu 24.04 sandbox, 1.25 vCPU / 4.4 GiB / 15 GiB, Always Free, node `nl-ams03` Amsterdam | Altare console |
-| Tailscale | Private network between admin machine and server; SSH goes over it | `100.124.32.17` (`muse-wowo`) |
+| Tailscale | Private network between admin machine and server; SSH goes over it | `YOUR_TAILNET_IP` (`YOUR_HOSTNAME`) |
 | `flop-loop.sh` | The loop (30 s cycles) | `/opt/flop-agent/flop-loop.sh` |
 | `run-settled-session.sh` | One settled session (the only thing that spends) | `/opt/flop-agent/run-settled-session.sh` |
 | `claim-agent-faucet.mjs` | 2-step faucet claim | `/opt/flop-agent/claim-agent-faucet.mjs` |
@@ -280,7 +280,7 @@ different address, stop — you imported the wrong keystore.
 ```bash
 # from the admin machine (rsync may not exist on your admin box — tar works)
 tar czf /tmp/flop-agent.tar.gz -C /path/to/this/repo agent
-scp /tmp/flop-agent.tar.gz root@100.124.32.17:/opt/
+scp /tmp/flop-agent.tar.gz root@YOUR_TAILNET_IP:/opt/
 # on the box:
 cd /opt/flop-agent && tar xzf /tmp/flop-agent.tar.gz
 # the claim + reclaim scripts need their polkadot deps ON THE BOX:
