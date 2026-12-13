@@ -1071,6 +1071,16 @@ PY
 # candidates are gated/probed per cycle to bound cycle time under load.
 # Returns 0 if a session ran, 1 if none did.
 flopmesh_force_fallback() { # $1=today $2=spent_today $3=fee estimate
+  # DISABLED by default (13 Dec 2026 live evidence): 6/6 flopmesh-force
+  # sessions failed miner acknowledgement (ACK_TIMEOUT / wrapper 124,
+  # escrow expired/refunded, fees lost, zero settlements) — flopmesh
+  # miners serve signed offers, not force opens. Kept behind an opt-in
+  # env flag in case miner behaviour changes; do not enable without
+  # fresh ack evidence from a single-agent test.
+  if [ "${FLOPMESH_FORCE:-0}" != "1" ]; then
+    log INFO "spend: flopmesh-force disabled (miners ack-timeout on force opens, 13 Dec evidence) — no spend this cycle"
+    return 1
+  fi
   local today="$1" spent_today="$2" fee="${3:-0.05}" esc="0.8"
   local bal_now reserve_now covered
   bal_now="$(state_get balance)"
@@ -1493,7 +1503,7 @@ PY
     local live_covered
     live_covered="$(python3 -c 'import sys; bal=sys.argv[1]; esc=float(sys.argv[2]); fee=float(sys.argv[3]); res=float(sys.argv[4]); print(1 if bal not in ("", "unknown") and esc>=0.6 and float(bal) >= esc+fee+res else 0)' "$bal_now" "$offer_live" "$offer_fee" "$reserve_now" 2>/dev/null || echo 0)"
     if [ "$live_covered" != "1" ]; then
-      log INFO "spend: offer miner $MINER skipped — balance ${bal_now} does not cover live escrow ${offer_live} + ~${offer_fee} fee + ${reserve_now} reserve"
+      log INFO "spend: offer miner $MINER skipped — live escrow ${offer_live} below 0.6 floor or balance ${bal_now} does not cover it + ~${offer_fee} fee + ${reserve_now} reserve"
       continue
     fi
     if ! fleet_claim_miner "$MINER"; then
