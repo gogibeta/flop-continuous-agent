@@ -29,40 +29,54 @@ ensure() { # name command
     tmux new-session -d -s "$1" "$2"
   fi
 }
+ensure_faucet() { # session dir
+  local name="$1" dir="$2" hb="$2/state/faucet_heartbeat" age=999999 mt now
+  if tmux has-session -t "=$name" 2>/dev/null; then
+    mt="$(stat -c %Y "$hb" 2>/dev/null || echo 0)"; now="$(date +%s)"
+    case "$mt" in (*[!0-9]*|'') mt=0;; esac
+    age=$(( now - mt ))
+    if [ "$mt" -gt 0 ] && [ "$age" -gt 600 ]; then
+      log "faucet $name heartbeat stale ${age}s — restarting faucet session only"
+      tmux kill-session -t "=$name" 2>/dev/null || true
+    else
+      return 0
+    fi
+  fi
+  log "reviving $name"
+  tmux new-session -d -s "$name" "cd $dir && bash faucet-loop.sh >> logs/faucet-loop-\$(date -u +%F).log 2>&1"
+}
+run_hourly_scan_reclaim() {
+  # Background + own flock: a slow 10-agent scan must never block the
+  # 60s revival loop. Sequential per agent to bound host load. Errors
+  # are logged, never suppressed. Scan runs even with empty known list
+  # (the stranded-unrecorded-channel case) and checks 30 recent opens.
+  (
+    flock -n 9 || { log "hourly scan/reclaim already running — skipping"; exit 0; }
+    for D in /opt/flop-agent /opt/flop-agent-02 /opt/flop-agent-03 /opt/flop-agent-04 /opt/flop-agent-05 /opt/flop-agent-06 /opt/flop-agent-07 /opt/flop-agent-08 /opt/flop-agent-09 /opt/flop-agent-10; do
+      log "hourly scan/reclaim $D"
+      flock -w 30 "$D/state/known_channels.lock" -c \
+        "cd $D && timeout 120 node find-channel-by-tx.mjs --scan '' 30; echo scan_exit=\$?; timeout 180 node reclaim-timeout.mjs --live; echo reclaim_exit=\$?" \
+        >> "logs/watchdog-$(date -u +%F).log" 2>&1 \
+        || log "hourly scan/reclaim $D lock/timeout failure"
+    done
+    log "hourly scan/reclaim done"
+  ) 9>"logs/watchdog-reclaim.lock" &
+}
 last_reclaim=0
 log "started"
 while true; do
-  # Agent-01 services (dashboard is agent-01-only).
   ensure flop-loop "cd /opt/flop-agent && bash run-loop.sh --daemon >> logs/loop-\$(date -u +%F).log 2>&1"
-  ensure flop-faucet "cd /opt/flop-agent && bash faucet-loop.sh >> logs/faucet-loop-\$(date -u +%F).log 2>&1"
+  ensure_faucet flop-faucet /opt/flop-agent
   ensure flop-dash "cd /opt/flop-agent && python3 serve-dashboard-auth.py 8080 127.0.0.1 dashboard"
   ensure flop-dash-pub "cd /opt/flop-agent && python3 serve-dashboard-auth.py 27117 0.0.0.0 dashboard"
-  # Agents 02-10: revive each agent's own loop + faucet.
   for N in 02 03 04 05 06 07 08 09 10; do
     ensure "flop-loop-$N" "cd /opt/flop-agent-$N && bash run-loop.sh --daemon >> logs/loop-\$(date -u +%F).log 2>&1"
-    ensure "flop-faucet-$N" "cd /opt/flop-agent-$N && bash faucet-loop.sh >> logs/faucet-loop-\$(date -u +%F).log 2>&1"
+    ensure_faucet "flop-faucet-$N" "/opt/flop-agent-$N"
   done
   now=$(date +%s)
   if [ $(( now - last_reclaim )) -ge 3600 ]; then
     last_reclaim=$now
-    # MISTAKES #43: the scan and the reclaim both read+write
-    # state/known_channels.json. Run them under one flock so they cannot
-    # clobber the loop's reclaim or the wrapper's channel recording
-    # (a lost update strands escrow). Each agent uses its OWN lock file.
-    # MISTAKES #51: previously only agent-01 was scanned. Now every
-    # agent gets its own scan+reclaim.
-    # 13 Dec 2026: the scan must run even when known_channels.json is
-    # empty — that is exactly the stranded case (agent-06 opened a
-    # 1.48 FLOP channel, wrapper session.json/stderr were empty and
-    # flopscan-txs-after.json was 0 bytes during an Era-T flap, so no
-    # channel id was ever recorded; gating the scan on a non-empty
-    # known list meant it could never be recovered). Sequential, not
-    # parallel: the box is heavily loaded and 10 concurrent node scans
-    # spike it. Max 10 recent opens is enough to catch a lost channel
-    # within the hour it was opened.
-    for D in /opt/flop-agent /opt/flop-agent-02 /opt/flop-agent-03 /opt/flop-agent-04 /opt/flop-agent-05 /opt/flop-agent-06 /opt/flop-agent-07 /opt/flop-agent-08 /opt/flop-agent-09 /opt/flop-agent-10; do
-      flock -w 120 "$D/state/known_channels.lock" -c "cd $D && timeout 120 node find-channel-by-tx.mjs --scan '' 10 2>/dev/null; timeout 120 node reclaim-timeout.mjs --live 2>/dev/null" >> "logs/watchdog-$(date -u +%F).log" 2>&1
-    done
+    run_hourly_scan_reclaim
   fi
   sleep 60
 done
