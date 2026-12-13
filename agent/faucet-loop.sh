@@ -1,220 +1,305 @@
 #!/usr/bin/env bash
-# Continuous faucet claimer for flop-agent (wowo).
-# Fixes 9 Dec ~17:15 IST (2h check): proxy_cooldown_set called
-# "$COOLDOWN_FILE" (unbound under set -u) — the loop died on the first
-# no-JSON/timeout proxy shot; DIRECT_PACE_SECS was never defined (same
-# fatal trap on the direct path); no faucet_loop_active heartbeat, so
-# flop-loop.sh kept shooting its own CLI shots in parallel. Grant now
-# needs ok:true AND status 200, per the strict grant rule.
+# Continuous faucet claimer for one FLOP agent.
+#
+# This loop is the SINGLE owner of faucet claims for its wallet. The main
+# flop-loop must not shoot in parallel with a separate nonce/state file.
+# Cadence is never faster than 30s, including proxy rotation, transport
+# errors, receipt polls and grant pauses. Retry-After / nextAt from the
+# faucet are honoured; they are never shortened.
+#
+# Nonce/egress rules (kvzuobai 13 Dec 2026 + official docs):
+#   * queue:"busy" -> wait, resend unchanged: same nonce AND same egress.
+#   * no busy queue -> claim script marks the refusal non-reusable, so the
+#     next shot signs a higher nonce.
+#   * daily_cap / agent_daily_cap / 429 -> same nonce; only ip_* 429s
+#     justify cooling/rotating the egress. Address/shared/wallet caps do
+#     not burn proxies or block the direct IP for 30 minutes.
+#   * agent_spend_missing -> back off 5 min; a settled spend clears it.
+#   * A grant does NOT park the loop for 24h. Current refill rules are
+#     spend-gated with a rolling cap; after a short pause the faucet's own
+#     spend/cap responses govern the next claim.
 set -u
 cd "$(dirname "$0")" || exit 1
 BASE_DIR="${BASE_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 STATE_DIR="$BASE_DIR/state"
 LOG_DIR="$BASE_DIR/logs"
 PROXY_FILE="$BASE_DIR/proxies.txt"
-PROXY_COOLDOWN_FILE="$STATE_DIR/proxy_cooldowns.json"
-PW="$(cat "$BASE_DIR/keys/.password")"
-ADDR="${ADDR:-5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ}"
-CLI="$BASE_DIR/cli/node_modules/.bin/flop"
-GRANT_COOLDOWN=86400
-PROXY_PACE_SECS=4
-DIRECT_PACE_SECS=30
+LEGACY_PROXY_COOLDOWN_FILE="$STATE_DIR/proxy_cooldowns.json"
+FLEET_PROXY_COOLDOWN_FILE="${FLEET_PROXY_COOLDOWN_FILE:-$(dirname "$BASE_DIR")/flop-fleet-proxy-cooldowns.json}"
+ADDR="${ADDR:-YOUR_WALLET_ADDRESS}"
+KEYSTORE_FILE="${KEYSTORE:-$(ls "$BASE_DIR"/keys/agent-*.json 2>/dev/null | head -1)}"
+KEYSTORE_FILE="${KEYSTORE_FILE:-$BASE_DIR/keys/agent-01.json}"
+PW="$(cat "$BASE_DIR/keys/.password" 2>/dev/null || echo "")"
+GRANT_PAUSE_SECS=300
+PACE_SECS=30
+
+mkdir -p "$STATE_DIR" "$LOG_DIR"
+
+# Singleton: two faucet loops for one wallet can race the claim file and
+# mint competing nonces. The claim script also locks, but the loop itself
+# must be unique.
+exec 9>"$STATE_DIR/faucet-loop.lock"
+if ! flock -n 9; then
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) faucet-loop: another instance holds the lock — exiting" >&2
+  exit 1
+fi
 
 now_epoch() { date -u +%s; }
 state_get() { cat "$STATE_DIR/$1" 2>/dev/null || echo ""; }
-state_put() { printf '%s' "$2" > "$STATE_DIR/$1"; }
+state_put() {
+  local tmp="$STATE_DIR/.$1.tmp.$$"
+  printf '%s' "$2" > "$tmp" && mv "$tmp" "$STATE_DIR/$1"
+}
+state_del() { rm -f "$STATE_DIR/$1"; }
 
-# --- persistent async claim (P1-P3, 10 Dec 2026) ---
-# One claim pending at a time. state/faucet_claim.json holds
-# {nonce, receipt, status, reusable, nextAt, ...}; the claim script
-# owns writes, this loop owns the submit-vs-poll decision. The receipt
-# is a bearer credential and is never logged.
-# BUGFIX 12 Dec 2026 (multi-agent): claim_field/claim_next_at_epoch
-# hardcoded /opt/flop-agent/state/faucet_claim.json (agent-01's file).
-# Agents 02-10 therefore read agent-01's claim state, polled agent-01's
-# nonce, and agent-05 took agent-01's "grant finalized" status as its
-# own — a phantom grant that parked it 24h with 0 FLOP. Both helpers now
-# read this agent's own $STATE_DIR/faucet_claim.json.
-claim_field() { # $1 = field -> value or ""
-    python3 -c 'import json,sys
+log() {
+  local day; day="$(date -u +%Y-%m-%d)"
+  python3 -c 'import json,sys; print(json.dumps({"ts":sys.argv[1],"msg":sys.argv[2]}))' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$LOG_DIR/faucet-loop-$day.log"
+}
+
+sleep_heartbeat() { # $1=seconds; never sleep in one unobserved block
+  local rem="${1:-30}" chunk
+  case "$rem" in (*[!0-9]*|'') rem=30;; esac
+  [ "$rem" -lt 0 ] && rem=0
+  while [ "$rem" -gt 0 ]; do
+    state_put faucet_loop_active "$(now_epoch)"
+    chunk=60
+    [ "$rem" -lt "$chunk" ] && chunk="$rem"
+    sleep "$chunk"
+    rem=$(( rem - chunk ))
+  done
+  state_put faucet_loop_active "$(now_epoch)"
+}
+
+pace_sleep() { # $1=minimum seconds requested by server/policy
+  local want="${1:-30}"
+  case "$want" in (*[!0-9]*|'') want=30;; esac
+  [ "$want" -lt "$PACE_SECS" ] && want="$PACE_SECS"
+  # Small jitter spreads the fleet after a shared unblock time. It only
+  # ever lengthens the wait; the 30s floor is absolute.
+  want=$(( want + RANDOM % 11 ))
+  sleep_heartbeat "$want"
+}
+
+claim_field() {
+  python3 -c 'import json,sys
 try:
- d=json.load(open(sys.argv[2]))
- v=d.get(sys.argv[1],"")
+ d=json.load(open(sys.argv[2])); v=d.get(sys.argv[1],"")
  print(str(v).lower() if isinstance(v,bool) else ("" if v is None else v))
 except Exception:
  print("")' "$1" "$STATE_DIR/faucet_claim.json" 2>/dev/null
 }
 claim_next_at_epoch() {
-    python3 -c 'import json,sys,datetime
+  python3 -c 'import json,sys,datetime
 try:
- d=json.load(open(sys.argv[1]))
- s=d.get("nextAt") or ""
+ d=json.load(open(sys.argv[1])); s=d.get("nextAt") or ""
  t=datetime.datetime.fromisoformat(s.replace("Z","+00:00")) if s else None
  print(int(t.timestamp()) if t else 0)
 except Exception:
  print(0)' "$STATE_DIR/faucet_claim.json" 2>/dev/null
 }
 
-# MintFleet free balance for this agent ("" on any error — fail-open).
 mintfleet_free() {
-    curl -s --max-time 15 "https://flop.mintfleet.app/api/lookup?address=$ADDR" 2>/dev/null | python3 -c 'import json,sys
+  curl -s --max-time 15 "https://flop.mintfleet.app/api/lookup?address=$ADDR" 2>/dev/null | python3 -c 'import json,sys
 try:
- d=json.load(sys.stdin)
- v=d.get("freeFlop")
+ d=json.load(sys.stdin); v=d.get("freeFlop")
  print(v if v is not None else "")
 except Exception:
  print("")' 2>/dev/null
 }
 
-log() {
-    local day; day="$(date -u +%Y-%m-%d)"
-    echo "{\"ts\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\", \"msg\": \"$1\"}" >> "$LOG_DIR/faucet-loop-$day.log"
-}
-
 next_nonce() {
-    local now_ms prev
-    now_ms="$(date -u +%s%3N)"
-    prev="$(state_get last_faucet_nonce)"
-    if [ -n "$prev" ] && [ "$now_ms" -le "$prev" ] 2>/dev/null; then
-        now_ms=$(( prev + 1 ))
-    fi
-    state_put last_faucet_nonce "$now_ms"
-    printf '%s' "$now_ms"
+  local now_ms prev
+  now_ms="$(date -u +%s%3N)"
+  prev="$(state_get last_faucet_nonce)"
+  if [ -n "$prev" ] && [ "$now_ms" -le "$prev" ] 2>/dev/null; then
+    now_ms=$(( prev + 1 ))
+  fi
+  state_put last_faucet_nonce "$now_ms"
+  printf '%s' "$now_ms"
 }
 
-proxy_cooldown_set() {
+proxy_cooldown_set() { # key until now reason — fleet-shared, flocked
   local key="$1" until="$2" now="$3" reason="${4:-cooldown}"
-  python3 - "$PROXY_COOLDOWN_FILE" "$key" "$until" "$now" "$reason" << 'PY'
-import json, sys
+  mkdir -p "$(dirname "$FLEET_PROXY_COOLDOWN_FILE")" 2>/dev/null || true
+  flock -w 10 "$FLEET_PROXY_COOLDOWN_FILE.lock" python3 - \
+    "$FLEET_PROXY_COOLDOWN_FILE" "$key" "$until" "$now" "$reason" <<'PY' 2>/dev/null || true
+import json, os, sys
 p, k, u, now, r = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
 try:
     d = json.load(open(p))
+    if not isinstance(d, dict): d = {}
 except Exception:
     d = {}
-def _u(v):
-    return int(v.get("until", 0)) if isinstance(v, dict) else int(v)
-d = {kk: vv for kk, vv in d.items() if _u(vv) > now}
+def until_of(v):
+    try: return int(v.get("until", 0)) if isinstance(v, dict) else int(v)
+    except Exception: return 0
+d = {kk: vv for kk, vv in d.items() if until_of(vv) > now}
 d[k] = {"until": u, "reason": r}
-json.dump(d, open(p, "w"), indent=2)
+tmp = p + ".tmp." + str(os.getpid())
+json.dump(d, open(tmp, "w"), indent=2)
+os.replace(tmp, p)
 PY
 }
 
-proxy_next() {
-    # RANDOM proxy pick (12 Dec 2026, multi-agent): the old round-robin
-    # (proxy_index) made 10 agents walk the same list in lockstep and
-    # collide on the same proxy. Now each agent picks a uniform-random
-    # proxy among the non-cooled ones. Cooldowns are still honoured
-    # (a cooled proxy is never picked), and the index file is unused.
-    [ -f "$PROXY_FILE" ] || return 1
-    local now; now="$(now_epoch)"
-    python3 - "$PROXY_FILE" "$PROXY_COOLDOWN_FILE" "$now" << 'PY'
-import json, os, random, sys
-proxy_file, cd_file, now = sys.argv[1], sys.argv[2], int(sys.argv[3])
+proxy_next() { # random non-cooled proxy (fleet-shared cooldowns)
+  [ -f "$PROXY_FILE" ] || return 1
+  local now; now="$(now_epoch)"
+  python3 - "$PROXY_FILE" "$FLEET_PROXY_COOLDOWN_FILE" "$LEGACY_PROXY_COOLDOWN_FILE" "$now" <<'PY'
+import json, random, sys
+proxy_file, shared_file, legacy_file, now = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 try:
-    with open(proxy_file, "r") as f:
-        proxies = [ln.strip() for ln in f if ln.strip()]
+    proxies = [ln.strip().strip("\r") for ln in open(proxy_file) if ln.strip()]
 except Exception:
     proxies = []
 if not proxies:
     sys.exit(1)
 cooldowns = {}
-try:
-    with open(cd_file, "r") as f:
-        loaded = json.load(f)
+for path in (legacy_file, shared_file):
+    try:
+        loaded = json.load(open(path))
         if isinstance(loaded, dict):
-            cooldowns = {str(k): (int(v.get("until", 0)) if isinstance(v, dict) else int(v)) for k, v in loaded.items()}
-except Exception:
-    cooldowns = {}
+            for k, v in loaded.items():
+                until = int(v.get("until", 0)) if isinstance(v, dict) else int(v)
+                cooldowns[str(k)] = max(cooldowns.get(str(k), 0), until)
+    except Exception:
+        pass
 avail = [p for p in proxies if cooldowns.get(p.split("@")[-1], 0) <= now]
 if not avail:
     sys.exit(1)
 sys.stdout.write(random.choice(avail))
-sys.exit(0)
 PY
 }
 
+proxy_by_key() { # $1=host:port -> full proxy line, never logged by caller
+  [ -f "$PROXY_FILE" ] || return 1
+  python3 - "$PROXY_FILE" "$1" <<'PY'
+import sys
+try:
+    for ln in open(sys.argv[1]):
+        p = ln.strip().strip("\r")
+        if p and p.split("@")[-1] == sys.argv[2]:
+            sys.stdout.write(p); raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    pass
+raise SystemExit(1)
+PY
+}
+
+proxy_is_cooled() { # $1=host:port -> 0 cooled, 1 available
+  local now; now="$(now_epoch)"
+  python3 - "$FLEET_PROXY_COOLDOWN_FILE" "$LEGACY_PROXY_COOLDOWN_FILE" "$1" "$now" <<'PY'
+import json, sys
+key, now = sys.argv[3], int(sys.argv[4])
+until = 0
+for path in sys.argv[1:3]:
+    try:
+        d = json.load(open(path))
+        v = d.get(key, 0) if isinstance(d, dict) else 0
+        until = max(until, int(v.get("until", 0)) if isinstance(v, dict) else int(v))
+    except Exception:
+        pass
+raise SystemExit(0 if until > now else 1)
+PY
+}
+
+# Deterministic startup stagger (0-29s) so a fleet restart does not make
+# all ten wallets hit the faucet/direct IP in the same second.
+state_put faucet_loop_active "$(now_epoch)"
+STAGGER=$(( $(printf '%s' "$ADDR" | cksum | awk '{print $1}') % 30 ))
+[ "$STAGGER" -gt 0 ] && sleep_heartbeat "$STAGGER"
+
 while true; do
-    NOW=$(now_epoch)
+  NOW=$(now_epoch)
+  state_put faucet_loop_active "$NOW"
 
-    # Mark ourselves alive so flop-loop.sh skips its own CLI shot
-    # (it checks state/faucet_loop_active < 120 s old).
-    state_put faucet_loop_active "$NOW"
+  BLOCKED_UNTIL="$(state_get faucet_blocked_until)"
+  if [ -n "$BLOCKED_UNTIL" ] && [ "$NOW" -lt "$BLOCKED_UNTIL" ] 2>/dev/null; then
+    REM=$(( BLOCKED_UNTIL - NOW ))
+    sleep_heartbeat $(( REM > 60 ? 60 : REM ))
+    continue
+  fi
 
-    LAST_GRANT="$(state_get last_grant)"
-    if [ -n "$LAST_GRANT" ] && [ "$(( NOW - LAST_GRANT ))" -lt "$GRANT_COOLDOWN" ]; then
-        REM=$(( GRANT_COOLDOWN - (NOW - LAST_GRANT) ))
-        log "faucet-loop: in grant cooldown (${REM}s left) - sleeping"
-        sleep $(( REM > 300 ? 300 : REM ))
-        continue
-    fi
+  CLAIM_NEXT_AT="$(claim_next_at_epoch)"
+  if [ -n "$CLAIM_NEXT_AT" ] && [ "$CLAIM_NEXT_AT" -gt 0 ] && [ "$NOW" -lt "$CLAIM_NEXT_AT" ]; then
+    REM=$(( CLAIM_NEXT_AT - NOW ))
+    sleep_heartbeat $(( REM > 60 ? 60 : REM ))
+    continue
+  fi
 
-    BLOCKED_UNTIL="$(state_get faucet_blocked_until)"
-    if [ -n "$BLOCKED_UNTIL" ] && [ "$NOW" -lt "$BLOCKED_UNTIL" ]; then
-        REM=$(( BLOCKED_UNTIL - NOW ))
-        sleep $(( REM > 60 ? 60 : REM ))
-        continue
-    fi
+  CLAIM_STATUS="$(claim_field status)"
+  CLAIM_NONCE="$(claim_field nonce)"
+  CLAIM_REUSABLE="$(claim_field reusable)"
+  MODE="submit"
+  NONCE_REUSE=""
+  CLAIM_IN_FLIGHT=0
+  if [ "$CLAIM_STATUS" = "queued" ]; then
+    MODE="status"; CLAIM_IN_FLIGHT=1
+  elif [ "$CLAIM_STATUS" = "refused" ] && [ "$CLAIM_REUSABLE" = "true" ] && [ -n "$CLAIM_NONCE" ]; then
+    NONCE_REUSE="$CLAIM_NONCE"; CLAIM_IN_FLIGHT=1
+  elif { [ "$CLAIM_STATUS" = "unknown" ] || [ "$CLAIM_STATUS" = "submitted_unknown" ]; } && [ -n "$CLAIM_NONCE" ]; then
+    NONCE_REUSE="$CLAIM_NONCE"; CLAIM_IN_FLIGHT=1
+  fi
 
-    # Persistent claim (P1/P2): if the saved claim says don't shoot
-    # before nextAt, wait in <=60s chunks (heartbeat stays fresh).
-    CLAIM_NEXT_AT="$(claim_next_at_epoch)"
-    if [ -n "$CLAIM_NEXT_AT" ] && [ "$CLAIM_NEXT_AT" -gt 0 ] && [ "$NOW" -lt "$CLAIM_NEXT_AT" ]; then
-        REM=$(( CLAIM_NEXT_AT - NOW ))
-        sleep $(( REM > 60 ? 60 : REM ))
-        continue
-    fi
+  DIRECT_BLOCKED="$(state_get faucet_direct_blocked_until)"
+  DIRECT_LOCKED=0
+  if [ -n "$DIRECT_BLOCKED" ] && [ "$NOW" -lt "$DIRECT_BLOCKED" ] 2>/dev/null; then
+    DIRECT_LOCKED=1
+  fi
 
-    # Decide: poll a pending claim, or submit (reuse the nonce on a
-    # queue-busy refusal, fresh nonce on a definitive refusal).
-    CLAIM_STATUS="$(claim_field status)"
-    CLAIM_NONCE="$(claim_field nonce)"
-    CLAIM_REUSABLE="$(claim_field reusable)"
-    MODE="submit"
-    NONCE_REUSE=""
-    if [ "$CLAIM_STATUS" = "queued" ]; then
-        MODE="status"
-    elif [ "$CLAIM_STATUS" = "refused" ] && [ "$CLAIM_REUSABLE" = "true" ] && [ -n "$CLAIM_NONCE" ]; then
-        NONCE_REUSE="$CLAIM_NONCE"
-    elif [ "$CLAIM_STATUS" = "unknown" ] && [ -n "$CLAIM_NONCE" ]; then
-        NONCE_REUSE="$CLAIM_NONCE"
+  # Egress choice. An in-flight/reusable claim keeps its egress so a
+  # queue-busy resend is truly unchanged. A fresh claim uses direct unless
+  # the direct IP is ip-locked, then a random non-cooled proxy.
+  PROXY=""
+  PROXY_KEY=""
+  STICKY="$(state_get faucet_egress_key)"
+  if [ "$CLAIM_IN_FLIGHT" = "1" ] && [ -n "$STICKY" ] && [ "$STICKY" != "direct" ]; then
+    if ! proxy_is_cooled "$STICKY"; then
+      PROXY="$(proxy_by_key "$STICKY" || true)"
+      [ -n "$PROXY" ] && PROXY_KEY="$STICKY"
     fi
+  fi
+  if [ -z "$PROXY" ] && [ "$DIRECT_LOCKED" = "1" ]; then
+    PROXY="$(proxy_next || true)"
+    if [ -z "$PROXY" ]; then
+      REM=$(( DIRECT_BLOCKED - NOW ))
+      log "faucet-loop: direct IP locked and all proxies cooled — waiting"
+      sleep_heartbeat $(( REM > 60 ? 60 : REM ))
+      continue
+    fi
+    PROXY_KEY="${PROXY##*@}"
+  fi
+  if [ -n "$PROXY" ]; then
+    state_put faucet_egress_key "$PROXY_KEY"
+    VIA="proxy $PROXY_KEY"
+  else
+    state_put faucet_egress_key "direct"
+    VIA="direct"
+  fi
 
-    DIRECT_BLOCKED="$(state_get faucet_direct_blocked_until)"
-    PROXY=""
-    if [ -n "$DIRECT_BLOCKED" ] && [ "$NOW" -lt "$DIRECT_BLOCKED" ]; then
-        PROXY="$(proxy_next || true)"
-        if [ -z "$PROXY" ]; then
-            REM=$(( DIRECT_BLOCKED - NOW ))
-            log "faucet-loop: all proxies cooled down - sleeping"
-            sleep $(( REM > 60 ? 60 : REM ))
-            continue
-        fi
-    fi
+  if [ -n "$NONCE_REUSE" ]; then NONCE="$NONCE_REUSE"; else NONCE="$(next_nonce)"; fi
+  if [ "$MODE" = "status" ]; then
+    SCRIPT_ARGS=(--status); LOG_NONCE="$CLAIM_NONCE"
+  else
+    SCRIPT_ARGS=(--submit --nonce "$NONCE"); LOG_NONCE="$NONCE"
+  fi
+  PRE_BALANCE="$(state_get balance)"
 
-    if [ -n "$NONCE_REUSE" ]; then
-        NONCE="$NONCE_REUSE"
-    else
-        NONCE="$(next_nonce)"
-    fi
-    if [ "$MODE" = "status" ]; then
-        SCRIPT_ARGS=(--status)
-        LOG_NONCE="$CLAIM_NONCE"
-    else
-        SCRIPT_ARGS=(--submit --nonce "$NONCE")
-        LOG_NONCE="$NONCE"
-    fi
-    RC=0
-    if [ -n "$PROXY" ]; then
-        PROXY_KEY="${PROXY##*@}"
-        VIA="proxy $PROXY_KEY"
-        OUT="$(FLOP_PW="$PW" timeout 180 env HTTPS_PROXY="http://$PROXY" HTTP_PROXY="http://$PROXY" node "$BASE_DIR/claim-async-faucet.mjs" "${SCRIPT_ARGS[@]}" --keystore "$BASE_DIR/keys/agent-01.json" --password-env FLOP_PW --address "$ADDR" 2>&1)" || RC=$?
-    else
-        PROXY_KEY=""
-        VIA="direct"
-        OUT="$(FLOP_PW="$PW" timeout 180 node "$BASE_DIR/claim-async-faucet.mjs" "${SCRIPT_ARGS[@]}" --keystore "$BASE_DIR/keys/agent-01.json" --password-env FLOP_PW --address "$ADDR" 2>&1)" || RC=$?
-    fi
+  RC=0
+  if [ -n "$PROXY" ]; then
+    OUT="$(FLOP_PW="$PW" timeout 180 env HTTPS_PROXY="http://$PROXY" HTTP_PROXY="http://$PROXY" \
+      node "$BASE_DIR/claim-async-faucet.mjs" "${SCRIPT_ARGS[@]}" \
+      --keystore "$KEYSTORE_FILE" --password-env FLOP_PW --address "$ADDR" 2>&1)" || RC=$?
+  else
+    OUT="$(FLOP_PW="$PW" timeout 180 \
+      node "$BASE_DIR/claim-async-faucet.mjs" "${SCRIPT_ARGS[@]}" \
+      --keystore "$KEYSTORE_FILE" --password-env FLOP_PW --address "$ADDR" 2>&1)" || RC=$?
+  fi
 
-    PARSED="$(printf '%s' "$OUT" | python3 -c '
+  PARSED="$(printf '%s' "$OUT" | python3 -c '
 import json, sys
 s = sys.stdin.read().strip()
 d = None
@@ -225,143 +310,147 @@ except Exception:
         line = line.strip()
         if line.startswith("{") and line.endswith("}"):
             try:
-                d = json.loads(line)
-                break
+                d = json.loads(line); break
             except Exception:
                 pass
 if not isinstance(d, dict) or ("status" not in d and "ok" not in d):
-    print("0||||||||")
+    print("0||||||||||||")
 else:
+    def clean(v):
+        return "" if v is None else str(v).replace("|", " ").replace("\n", " ")
     ok = "true" if d.get("ok") is True else "false"
-    st = "" if d.get("status") is None else str(d.get("status"))
-    rs = "" if d.get("reason") is None else str(d.get("reason")).replace("|", " ")
-    ra = "" if d.get("retry_after_seconds") is None else str(d.get("retry_after_seconds"))
-    ne = "" if d.get("next_eligible_at") is None else str(d.get("next_eligible_at"))
-    nf = "" if d.get("next_free_at") is None else str(d.get("next_free_at"))
-    ru = "true" if d.get("reusable") is True else "false"
-    cs = "" if d.get("claim_status") is None else str(d.get("claim_status"))
-    print(f"1|{ok}|{st}|{rs}|{ra}|{ne}|{nf}|{ru}|{cs}")
-' 2>/dev/null || printf '0||||||||')"
+    print("|".join(["1", ok, clean(d.get("status")), clean(d.get("reason")),
+      clean(d.get("reasonCode")), clean(d.get("queue")), clean(d.get("action")),
+      clean(d.get("retry_after_seconds")), clean(d.get("next_eligible_at")),
+      clean(d.get("next_free_at")), "true" if d.get("reusable") is True else "false",
+      clean(d.get("claim_status")), clean(d.get("amount_flop"))]))
+' 2>/dev/null || printf '0||||||||||||')"
 
-    IFS='|' read -r HAS_JSON J_OK J_STATUS J_REASON J_RETRY J_NEXT_ELIG J_NEXT_FREE J_REUSABLE J_CLAIM <<< "$PARSED"
+  IFS='|' read -r HAS_JSON J_OK J_STATUS J_REASON J_REASON_CODE J_QUEUE J_ACTION J_RETRY J_NEXT_ELIG J_NEXT_FREE J_REUSABLE J_CLAIM J_AMOUNT <<< "$PARSED"
+  J_EFFECTIVE_REASON="${J_REASON_CODE:-$J_REASON}"
+  J_EFFECTIVE_REASON="$(printf '%s' "$J_EFFECTIVE_REASON" | tr '[:upper:]' '[:lower:]')"
 
-    if [ "$HAS_JSON" = "1" ]; then
-        log "faucet-loop: [async] $MODE shot [$VIA] nonce=$LOG_NONCE ok=$J_OK status=$J_STATUS reason=$J_REASON retry_after=$J_RETRY claim=$J_CLAIM reusable=$J_REUSABLE next_elig=$J_NEXT_ELIG next_free=$J_NEXT_FREE"
-    else
-        SNIP="$(printf '%s' "$OUT" | tr '\n' ' ' | head -c 200 | tr '"' ' ')"
-        log "faucet-loop: [async] $MODE shot [$VIA] nonce=$LOG_NONCE rc=$RC no_json out=$SNIP"
+  if [ "$HAS_JSON" = "1" ]; then
+    log "faucet-loop: [async] $MODE shot [$VIA] nonce=$LOG_NONCE ok=$J_OK status=$J_STATUS reason=$J_EFFECTIVE_REASON queue=$J_QUEUE retry_after=$J_RETRY claim=$J_CLAIM reusable=$J_REUSABLE next_elig=$J_NEXT_ELIG next_free=$J_NEXT_FREE"
+  else
+    log "faucet-loop: [async] $MODE shot [$VIA] nonce=$LOG_NONCE rc=$RC no_json"
+  fi
+
+  # Grant: strict ok:true + HTTP 200, then verify a balance delta. A
+  # pre-existing balance alone is not proof (phantom-grant hole).
+  if [ "$J_OK" = "true" ] && [ "$J_STATUS" = "200" ]; then
+    sleep_heartbeat 60
+    MF_FREE="$(mintfleet_free)"
+    VERIFIED="$(python3 -c 'import sys
+pre, free, amount = sys.argv[1:4]
+try: free_f = float(free)
+except Exception: print(1); raise SystemExit
+try: amount_f = float(amount) if amount else 0
+except Exception: amount_f = 0
+try: pre_f = float(pre)
+except Exception: pre_f = None
+if amount_f > 0 and free_f >= amount_f * 0.5: print(1)
+elif pre_f is not None and free_f - pre_f >= 0.1: print(1)
+elif pre_f is None and free_f > 0: print(1)
+else: print(0)' "$PRE_BALANCE" "$MF_FREE" "$J_AMOUNT" 2>/dev/null || echo 1)"
+    state_del faucet_egress_key
+    if [ "$VERIFIED" = "0" ]; then
+      log "faucet-loop: GRANT UNVERIFIED via [$VIA] (ok=true 200 but no balance delta; pre=$PRE_BALANCE mintfleet_free=$MF_FREE amount=$J_AMOUNT) — not parking, will keep claiming"
+      rm -f "$STATE_DIR/faucet_claim.json"
+      pace_sleep 30
+      continue
     fi
+    state_put last_grant "$NOW"
+    state_put faucet_blocked_until "$(( NOW + GRANT_PAUSE_SECS ))"
+    rm -f "$STATE_DIR/faucet_claim.json"
+    log "faucet-loop: GRANT landed via [$VIA] (amount=$J_AMOUNT mintfleet_free=$MF_FREE) — pausing ${GRANT_PAUSE_SECS}s, then spend/cap rules govern (no local 24h park)"
+    sleep_heartbeat "$GRANT_PAUSE_SECS"
+    continue
+  fi
 
-    # Grant: ok:true AND status 200 (strict — error bodies mention "grant").
-    # VERIFIED before trusting (12 Dec 2026): the faucet status can say
-    # "grant finalized" for a claim that never pays (agent-05 polled
-    # agent-01's nonce via the hardcoded claim path and took its status as
-    # its own — phantom grant, 0 FLOP, parked 24h). Wait 60s for indexing,
-    # then check MintFleet. If it clearly says freeFlop=0, do NOT sleep
-    # 86400s — keep claiming. If MintFleet is unreachable, trust the grant
-    # (fail-open); a real grant costs only extra shots, a phantom one
-    # costs a whole day.
-    if [ "$J_OK" = "true" ] && [ "$J_STATUS" = "200" ]; then
-        sleep 60
-        MF_FREE="$(mintfleet_free)"
-        MF_OK=1
-        if [ -n "$MF_FREE" ]; then
-            MF_OK="$(python3 -c "print(1 if float('$MF_FREE') > 0 else 0)" 2>/dev/null || echo 0)"
-        fi
-        if [ "$MF_OK" = "0" ]; then
-            log "faucet-loop: GRANT UNVERIFIED via [$VIA] (ok=true 200 but MintFleet freeFlop=0) - NOT sleeping, will keep claiming"
-            rm -f "$STATE_DIR/faucet_claim.json"
-            sleep 30
-            continue
-        fi
-        state_put last_grant "$NOW"
-        rm -f "$STATE_DIR/faucet_claim.json"
-        log "faucet-loop: GRANT landed via [$VIA] (MintFleet freeFlop=$MF_FREE) - sleeping ${GRANT_COOLDOWN}s"
-        sleep "$GRANT_COOLDOWN"
-        continue
-    fi
+  if [ "$J_STATUS" = "200" ] && [ "$J_OK" != "true" ]; then
+    log "faucet-loop: WARN status=200 with ok!=true via [$VIA] nonce=$LOG_NONCE reason=$J_EFFECTIVE_REASON claim=$J_CLAIM"
+  fi
 
-    # 200 without ok:true: the 22:54:34Z Dec 9 grant landed on exactly this
-    # shape (balance +10 on chain, ok=false logged). Keep the strict grant
-    # rule (no GRANT claim here) but retain the raw body so the next such
-    # 200 can be diagnosed instead of vanishing into the parsed fields.
-    if [ "$J_STATUS" = "200" ] && [ "$J_OK" != "true" ]; then
-        SNIP200="$(printf '%s' "$OUT" | tr '\n' ' ' | head -c 500 | tr '"' ' ')"
-        log "faucet-loop: WARN status=200 with ok!=true via [$VIA] nonce=$NONCE raw=$SNIP200"
-    fi
+  # Terminal non-reusable refusals release the sticky egress. Queued,
+  # unknown and reusable refusals keep it for the unchanged resend/poll.
+  if [ "$J_CLAIM" = "refused" ] && [ "$J_REUSABLE" != "true" ]; then
+    state_del faucet_egress_key
+  fi
 
   IS_IP_LOCK=0
-  J_REASON_LC=$(printf '%s' "$J_REASON" | tr '[:upper:]' '[:lower:]')
-  case "$J_REASON_LC" in
-    *ip_cooldown*|*"ip funded"*|*ip_funded*) IS_IP_LOCK=1 ;;
+  case "$J_EFFECTIVE_REASON" in
+    ip_cooldown|ip_range_cooldown|ip_funded|ip_rate_limit) IS_IP_LOCK=1 ;;
   esac
-  [[ "${J_RETRY:-}" =~ ^[0-9]+$ ]] && [ "${J_RETRY:-0}" -ge 300 ] && IS_IP_LOCK=1
-  # Any 429 means this egress IP is rate-limited: treat it as an IP lock
-  # so the direct path switches to a proxy and a proxy 429 rotates to the
-  # next proxy. (12 Dec 2026, multi-agent: the faucet returns 429
-  # reason=addr_rate_limit with retry_after ~57s, which never set
-  # IS_IP_LOCK, so all 10 agents kept hammering the one shared direct IP
-  # and never used the 100 proxies.)
-  [ "$J_STATUS" = "429" ] && IS_IP_LOCK=1
 
-  if [ -n "$PROXY" ]; then
-    if [ "$HAS_JSON" != "1" ] || [ -z "$J_STATUS" ]; then
+  RETRY_NUM="${J_RETRY:-30}"
+  case "$RETRY_NUM" in (*[!0-9]*|'') RETRY_NUM=30;; esac
+
+  # Transport/no-JSON: the claim script preserved the nonce. Cool only a
+  # proxy that actually failed to carry the request; never retry in 2s.
+  if [ "$HAS_JSON" != "1" ] || [ -z "$J_STATUS" ] || [ "$J_STATUS" = "0" ]; then
+    if [ -n "$PROXY" ]; then
       proxy_cooldown_set "$PROXY_KEY" "$(( NOW + 900 ))" "$NOW" "timeout_or_error"
-      log "faucet-loop: proxy $PROXY_KEY timeout/no-json (rc=$RC) - cooled 900s"
-      sleep 2
-      continue
-    elif [ "$J_STATUS" = "429" ] && [ "$IS_IP_LOCK" -eq 1 ]; then
-      CD="${J_RETRY:-1800}"
-      [[ "$CD" =~ ^[0-9]+$ ]] || CD=1800
-      [ "$CD" -lt 1800 ] && CD=1800
-      [ "$CD" -gt 86400 ] && CD=86400
-      proxy_cooldown_set "$PROXY_KEY" "$(( NOW + CD ))" "$NOW" "429_ip_cooldown"
-      log "faucet-loop: proxy $PROXY_KEY 429/ip_cooldown - cooled ${CD}s and rotating"
-      sleep 2
-      continue
-    elif [ "$J_STATUS" = "429" ]; then
-      WAIT=$(( ${J_RETRY:-30} + 2 ))
-      [[ "${J_RETRY:-}" =~ ^[0-9]+$ ]] || WAIT=32
-      [ "$WAIT" -lt 15 ] && WAIT=15
-      [ "$WAIT" -gt 120 ] && WAIT=120
-      log "faucet-loop: 429 addr_rate_limit on $PROXY_KEY reason=$J_REASON retry_after=$J_RETRY (not cooling proxy) -> sleep ${WAIT}s"
-      sleep "$WAIT"
-      continue
-    elif [ "$J_STATUS" = "503" ] || [ "$J_REASON" = "faucet_busy" ]; then
-      BASE="${J_RETRY:-25}"
-      [[ "$BASE" =~ ^[0-9]+$ ]] || BASE=25
-      [ "$BASE" -lt 20 ] && BASE=20
-      [ "$BASE" -gt 60 ] && BASE=60
-      WAIT=$(( BASE + 1 + RANDOM % 3 ))
-      sleep "$WAIT"
-      continue
+      state_del faucet_egress_key
+      log "faucet-loop: proxy $PROXY_KEY timeout/no-json (rc=$RC) — cooled 900s fleet-wide"
     fi
-    sleep $(( PROXY_PACE_SECS + RANDOM % 3 ))
-  else
-    if [ "$J_STATUS" = "429" ] && [ "$IS_IP_LOCK" -eq 1 ]; then
-      CD="${J_RETRY:-1800}"
-      [[ "$CD" =~ ^[0-9]+$ ]] || CD=1800
-      [ "$CD" -lt 1800 ] && CD=1800
-      [ "$CD" -gt 86400 ] && CD=86400
-      state_put faucet_direct_blocked_until "$(( NOW + CD ))"
-      log "faucet-loop: direct 429/ip_cooldown - blocked ${CD}s"
-      sleep $(( DIRECT_PACE_SECS + RANDOM % 3 ))
-    elif [ "$J_STATUS" = "429" ]; then
-      WAIT=$(( ${J_RETRY:-30} + 2 ))
-      [[ "${J_RETRY:-}" =~ ^[0-9]+$ ]] || WAIT=32
-      [ "$WAIT" -lt 15 ] && WAIT=15
-      [ "$WAIT" -gt 120 ] && WAIT=120
-      log "faucet-loop: 429 addr_rate_limit on direct reason=$J_REASON retry_after=$J_RETRY -> sleep ${WAIT}s"
-      sleep "$WAIT"
-    elif [ "$J_STATUS" = "503" ] || [ "$J_REASON" = "faucet_busy" ]; then
-      BASE="${J_RETRY:-25}"
-      [[ "$BASE" =~ ^[0-9]+$ ]] || BASE=25
-      [ "$BASE" -lt 20 ] && BASE=20
-      [ "$BASE" -gt 60 ] && BASE=60
-      WAIT=$(( BASE + 1 + RANDOM % 3 ))
-      sleep "$WAIT"
-    else
-      sleep $(( DIRECT_PACE_SECS + RANDOM % 3 ))
-    fi
+    pace_sleep 30
+    continue
   fi
+
+  if [ "$J_STATUS" = "429" ]; then
+    if [ "$IS_IP_LOCK" = "1" ]; then
+      CD="$RETRY_NUM"
+      [ "$CD" -lt 30 ] && CD=30
+      [ "$CD" -gt 86400 ] && CD=86400
+      if [ -n "$PROXY" ]; then
+        proxy_cooldown_set "$PROXY_KEY" "$(( NOW + CD ))" "$NOW" "429_$J_EFFECTIVE_REASON"
+        log "faucet-loop: proxy $PROXY_KEY 429/$J_EFFECTIVE_REASON — cooled ${CD}s fleet-wide and rotating after pace"
+      else
+        state_put faucet_direct_blocked_until "$(( NOW + CD ))"
+        log "faucet-loop: direct 429/$J_EFFECTIVE_REASON — direct blocked ${CD}s, proxy rotation next"
+      fi
+      state_del faucet_egress_key
+      pace_sleep 30
+    else
+      # addr_rate_limit / daily_cap / agent_daily_cap / unknown 429:
+      # same nonce, same egress, honour Retry-After/nextAt. Rotating IP
+      # does not change an address/shared/wallet cap.
+      WAIT="$RETRY_NUM"
+      [ "$WAIT" -lt 30 ] && WAIT=30
+      [ "$WAIT" -gt 300 ] && WAIT=300
+      log "faucet-loop: 429/$J_EFFECTIVE_REASON via [$VIA] — same nonce/egress, waiting ${WAIT}s (nextAt gate applies after)"
+      pace_sleep "$WAIT"
+    fi
+    continue
+  fi
+
+  if [ "$J_EFFECTIVE_REASON" = "agent_spend_missing" ] || [ "$J_STATUS" = "403" ]; then
+    WAIT="$RETRY_NUM"
+    [ "$WAIT" -lt 300 ] && WAIT=300
+    state_put faucet_blocked_until "$(( NOW + WAIT ))"
+    state_put faucet_needs_spend "$NOW"
+    log "faucet-loop: 403 agent_spend_missing — backing off ${WAIT}s until a settled spend clears the gate"
+    pace_sleep 30
+    continue
+  fi
+
+  if [ "$J_STATUS" = "401" ]; then
+    state_put faucet_blocked_until "$(( NOW + 3600 ))"
+    log "faucet-loop: 401 signature/auth refusal — pausing claims 3600s; check keystore/address"
+    pace_sleep 30
+    continue
+  fi
+
+  if [ "$J_STATUS" = "503" ] || [ "$J_EFFECTIVE_REASON" = "faucet_busy" ]; then
+    WAIT="$RETRY_NUM"
+    [ "$WAIT" -lt 30 ] && WAIT=30
+    [ "$WAIT" -gt 300 ] && WAIT=300
+    pace_sleep "$WAIT"
+    continue
+  fi
+
+  # Queued polls, caps with nextAt, and every other outcome still obey
+  # the 30s floor. The claim nextAt gate at the top handles longer waits.
+  pace_sleep "$RETRY_NUM"
 done
