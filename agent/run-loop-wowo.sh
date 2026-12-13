@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # wowo wrapper: correct paths for /opt/flop-agent (no systemd on Altare).
 # Full-auto CONTINUOUS mode, set by user 9 Dec 03:12 IST:
-# - No windows: every cycle (30s) takes ONE faucet shot, scans offers
+# - Main loop every 120s scans offers; dedicated faucet-loop owns
+#   claiming at ~30s cadence (single-owner rule, 13 Dec 2026).
 #   and tries a voucher session whenever an opportunity appears. Method (a)
 #   2-step room+POST at most once per 30 min; CLI shot once per cycle.
 #   After a grant, 24h cooldown (enforced in flop-loop.sh via last_grant).
@@ -21,7 +22,7 @@ export CLI=/opt/flop-agent/cli/node_modules/.bin/flop
 export CLAIM_SCRIPT=/opt/flop-agent/claim-agent-faucet.mjs
 export SETTLED_WRAPPER=/opt/flop-agent/run-settled-session.sh
 export DASHBOARD_PORT=8080
-export LOOP_INTERVAL_SECS=30
+export LOOP_INTERVAL_SECS=120
 export FAUCET_TRY_INTERVAL_SECS=60
 export CONFIRM_SPEND=yes
 export SPEND_MAX_ESCROW_FLOP=1.5
