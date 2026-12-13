@@ -25,8 +25,14 @@ import path from 'node:path';
 // (MISTAKES #51): the old hardcoded BASE meant agents 02-10 read/wrote
 // agent-01's known_channels.json and logs and loaded agent-01's
 // claim-deps. ADDR is overridable via argv[3] or FLOP_ADDR env.
-const ADDR = process.argv[3] || process.env.FLOP_ADDR || 'YOUR_WALLET_ADDRESS';
 const BASE = process.env.FLOP_BASE || path.dirname(fileURLToPath(import.meta.url));
+function identityAddress() {
+  try {
+    return fs.readFileSync(BASE + '/keys/.identity', 'utf8').split(/\r?\n/)[0].trim();
+  } catch { return ''; }
+}
+const ADDR = process.argv[3] || process.env.FLOP_ADDR || identityAddress() ||
+  'YOUR_WALLET_ADDRESS';
 const modPath = BASE + '/claim-deps/node_modules';
 const { ApiPromise, WsProvider } = await import(modPath + '/@polkadot/api/index.js');
 // WS connect can stall indefinitely (same class of stall that wedged the
@@ -35,7 +41,7 @@ const { ApiPromise, WsProvider } = await import(modPath + '/@polkadot/api/index.
 // `timeout 180` for the same reason; this tool has no caller timeout.
 // Chain RPC: the network's own wss://testnet.flop.network 429s
 // ("Too many connections") from wowo's shared Altare egress IP
-// 23.109.214.191 — verified 10 Dec 2026, and the SDK retries a 429
+// PLACE_YOUR_EGRESS_IP_HERE — verified 10 Dec 2026, and the SDK retries a 429
 // forever, so the call hangs instead of failing. PublicNode's public
 // testnet RPC works from wowo (WS open 0.11s, 27 peers).
 // Override with FLOP_RPC_URL.
@@ -72,8 +78,17 @@ if (process.argv[2] === '--scan') {
   const knownPath = BASE + '/state/known_channels.json';
   let known = [];
   try { known = JSON.parse(fs.readFileSync(knownPath, 'utf8')); } catch { known = []; }
+  if (!Array.isArray(known)) known = [];
   const have = new Set(known.map((e) => e.id));
-  const res = await fetch(`https://testnet.flopscan.io/api/accounts/${ADDR}/transactions`, { signal: AbortSignal.timeout(30000) });
+  let reclaimed = [];
+  try { reclaimed = JSON.parse(fs.readFileSync(BASE + '/state/reclaimed_channels.json', 'utf8')); } catch { reclaimed = []; }
+  const reclaimedIds = new Set((Array.isArray(reclaimed) ? reclaimed : [])
+    .filter((r) => typeof r === 'string' || r.status !== 'submitted_unknown')
+    .map((r) => (typeof r === 'string' ? r : r.id)).filter(Boolean));
+  const res = await fetch(`https://testnet.flopscan.io/api/accounts/${ADDR}/transactions`, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(30000),
+  });
   const txs = await res.json();
   // flopscan's Era-T reader flaps ("Era-T reader unavailable" as a
   // non-array error body) — a failed lookup must NOT masquerade as
@@ -86,7 +101,7 @@ if (process.argv[2] === '--scan') {
     process.exit(1);
   }
   const opens = txs.filter(
-    (t) => t.section === 'computeChannel' && (String(t.method || '').startsWith('openChannel') || String(t.method || '') === 'forceOpen') && t.sender === ADDR,
+    (t) => t.section === 'computeChannel' && (String(t.method || '').startsWith('openChannel') || String(t.method || '') === 'forceOpen') && t.sender === ADDR && t.success !== false,
   ).slice(0, maxTxs);
   console.log(`scan: ${opens.length} recent openChannel txs for ${ADDR.slice(0, 12)}..., ${have.size} ids already known`);
   let added = 0, skipped = 0;
@@ -94,9 +109,12 @@ if (process.argv[2] === '--scan') {
     const events = await api.query.system.events.at(tx.blockHash);
     const found = channelIdFromEvents(events, ADDR);
     if (!found || !found.id) { console.log(`scan: ${tx.hash.slice(0, 18)}... no ChannelOpened event for our agent`); continue; }
-    if (have.has(found.id)) { skipped++; continue; }
+    if (have.has(found.id) || reclaimedIds.has(found.id)) { skipped++; continue; }
     const ch = await api.query.computeChannel.channels(found.id);
     if (ch.isEmpty) { console.log(`scan: ${found.id.slice(0, 18)}... not a channel on-chain, skipping`); continue; }
+    const channelJson = ch.toJSON();
+    if (channelJson?.state?.closed !== undefined) { skipped++; continue; }
+    if (channelJson?.agent && channelJson.agent !== ADDR) { skipped++; continue; }
     known.push({ id: found.id, first_seen_utc: new Date().toISOString(), miner: found.miner || '', recovered_from: `reclaim-scan:${tx.hash}` });
     have.add(found.id);
     added++;
@@ -110,7 +128,9 @@ if (process.argv[2] === '--scan') {
   if (!Array.isArray(diskKnown)) diskKnown = [];
   const diskIds = new Set(diskKnown.map((e) => e.id).filter(Boolean));
   for (const e of known) { if (e.id && !diskIds.has(e.id)) { diskKnown.push(e); diskIds.add(e.id); } }
-  fs.writeFileSync(knownPath, JSON.stringify(diskKnown, null, 2));
+  const tmpKnown = knownPath + '.tmp.' + process.pid;
+  fs.writeFileSync(tmpKnown, JSON.stringify(diskKnown, null, 2));
+  fs.renameSync(tmpKnown, knownPath);
   console.log(`scan: done — added=${added} already-known=${skipped} known_total=${diskKnown.length}`);
   await api.disconnect();
   process.exit(0);
