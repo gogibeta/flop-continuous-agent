@@ -52,8 +52,8 @@ live only in the files named above.
    copy `agent/` to `/opt/flop-agent` → start the tmux sessions
    (`flop-loop` with `--daemon`, `flop-faucet`, `flop-dash`,
    `flop-dash-pub`) → password-protect the dashboard.
-4. The guards the loop runs inside: max 12 voucher sessions per UTC
-   day, escrow 0.6–1.5 FLOP, open fee ≤ 1.0 FLOP, balance must cover
+4. The guards the loop runs inside: max 24 voucher sessions per UTC
+   day, escrow 0.6–2.5 FLOP, open fee ≤ 1.0 FLOP, balance must cover
    escrow + fee + 1.2 FLOP reserve. Catalog 14B pick first, then
    live-pick 4b force, then flopmesh offers. Never change the faucet
    polling interval, never spend above the guards, never multi-wallet.
@@ -393,7 +393,7 @@ post is not proof of funding; the balance is.
 - Money rules that matter: on cooperative settlement the miner keeps
   the WHOLE escrow, so escrow = spend, and the open transaction fee
   comes on top (typically ~0.05 FLOP now; the fee gate refuses any
-  open above 1.0 FLOP). The loop keeps escrow at 0.6–1.5 FLOP and
+  open above 1.0 FLOP). The loop keeps escrow at 0.6–2.5 FLOP and
   prefers the cheapest routable offer — most offers ask a 4.5 FLOP
   minimum escrow, but cheaper ones (~0.6–0.9 FLOP) appear and expire
   within minutes, so fetch offers fresh at spend time. Pick the
