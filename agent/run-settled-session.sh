@@ -412,12 +412,29 @@ settle_tx = str(field("settle_tx", "settleTx", "settlement_tx", "settlementTx") 
 if not re.fullmatch(r"0x[0-9a-fA-F]{64}", settle_tx):
     settle_tx = ""
 cooperative = field("cooperative", "cooperativeClose", "cooperative_close")
+# Classify pre-open failures (no channel ever opened): these are not
+# miner failures and must not cool/blacklist the miner or feed the
+# 3-fail pause. Measured 13 Dec: CLI refuses opens above 50x fee
+# multiplier; indexer 503 and stale-offer/nonce errors also die here.
+err_l = (err + " " + text).lower()
+if "exceeds ceiling" in err_l or "fee multiplier" in err_l:
+    error_class = "fee_ceiling"
+elif "offer discovery http 503" in err_l or "session offer discovery" in err_l:
+    error_class = "discovery_503"
+elif "offernonceused" in err_l.replace(" ", "") or "nonce" in err_l and "used" in err_l:
+    error_class = "nonce_used"
+elif "no live signed offer" in err_l or "no signed offer" in err_l:
+    error_class = "no_live_offer"
+elif channel:
+    error_class = "opened"
+else:
+    error_class = ""
 row = {
     "exit": int(sys.argv[4]), "miner": sys.argv[5], "model": sys.argv[6],
     "escrow": float(sys.argv[7]), "duration": int(float(sys.argv[8])),
     "fee_estimate": float(sys.argv[9]),
     "balance_before": sys.argv[10], "balance_after": sys.argv[11],
-    "channel": channel, "settle_tx": settle_tx,
+    "channel": channel, "settle_tx": settle_tx, "error_class": error_class,
     "cooperative": cooperative if isinstance(cooperative, bool) else None,
     "started_at": int(sys.argv[12]), "finished_at": int(time.time()),
     "via": sys.argv[13], "endpoint": sys.argv[14],
