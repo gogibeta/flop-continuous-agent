@@ -17,8 +17,8 @@
 # - Early wake ONLY. This script never spends, never runs
 #   flop-loop.sh --once (the daemon flock is the single spender), and
 #   never touches attempts/registry/cooldowns of the spend path. All
-#   existing guards (escrow cap 1.5, reserve 1.2 / effective 0.05
-#   below 3 FLOP, 12 attempts/day, fee cap 1.0, fee <=50% escrow,
+#   existing guards (escrow cap 2.5, reserve 1.2 / effective 0.05
+#   below 3 FLOP, 24 attempts/day, fee cap 1.0, fee <=50% escrow,
 #   MAX_TOKENS 1536, wrapper 1800s) still decide inside the loop.
 # - Fail-closed trigger: MintFleet lookup every 30s AND live-pick
 #   cross-check every 60s must both be fresh (<=90s) and agree within
@@ -31,7 +31,7 @@
 #   dip episode per agent (episode ends when fee >0.27, hysteresis)
 #   plus a persisted 30-min per-agent cooldown. Only agents with
 #   state/low_balance_enabled, refill locked, balance >=0.49,
-#   attempts <12 today, not already in the fleet registry, and
+#   attempts <24 today, not already in the fleet registry, and
 #   registry count <5 are triggered.
 # - Reclaim wake: mult <=5 sustained 2 polls also early-wakes
 #   02/03/05/09 (escrow-locked ~0.08 wallets) in order, same
@@ -142,8 +142,8 @@ def low_eligible(n, now, reg):
         return "balance unread"
     if bal < 0.49:
         return f"balance {bal} < 0.49"
-    if attempts_today(n) >= 12:
-        return "attempts >= 12"
+    if attempts_today(n) >= 24:
+        return "attempts >= 24"
     ss58 = ""
     try:
         ss58 = open(os.path.join(agent_dir(n), "keys", ".identity")).readline().strip()
