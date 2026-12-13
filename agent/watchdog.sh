@@ -50,13 +50,19 @@ while true; do
     # clobber the loop's reclaim or the wrapper's channel recording
     # (a lost update strands escrow). Each agent uses its OWN lock file.
     # MISTAKES #51: previously only agent-01 was scanned. Now every
-    # agent with a non-empty known_channels.json gets its own scan+reclaim.
+    # agent gets its own scan+reclaim.
+    # 13 Dec 2026: the scan must run even when known_channels.json is
+    # empty — that is exactly the stranded case (agent-06 opened a
+    # 1.48 FLOP channel, wrapper session.json/stderr were empty and
+    # flopscan-txs-after.json was 0 bytes during an Era-T flap, so no
+    # channel id was ever recorded; gating the scan on a non-empty
+    # known list meant it could never be recovered). Sequential, not
+    # parallel: the box is heavily loaded and 10 concurrent node scans
+    # spike it. Max 10 recent opens is enough to catch a lost channel
+    # within the hour it was opened.
     for D in /opt/flop-agent /opt/flop-agent-02 /opt/flop-agent-03 /opt/flop-agent-04 /opt/flop-agent-05 /opt/flop-agent-06 /opt/flop-agent-07 /opt/flop-agent-08 /opt/flop-agent-09 /opt/flop-agent-10; do
-      if [ -s "$D/state/known_channels.json" ] && [ "$(cat "$D/state/known_channels.json" 2>/dev/null)" != "[]" ]; then
-        ( flock -w 120 "$D/state/known_channels.lock" -c "cd $D && timeout 120 node find-channel-by-tx.mjs --scan >/dev/null 2>&1; timeout 120 node reclaim-timeout.mjs --live" >> "logs/watchdog-$(date -u +%F).log" 2>&1 ) &
-      fi
+      flock -w 120 "$D/state/known_channels.lock" -c "cd $D && timeout 120 node find-channel-by-tx.mjs --scan '' 10 2>/dev/null; timeout 120 node reclaim-timeout.mjs --live 2>/dev/null" >> "logs/watchdog-$(date -u +%F).log" 2>&1
     done
-    wait
   fi
   sleep 60
 done
