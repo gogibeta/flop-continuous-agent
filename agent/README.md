@@ -15,7 +15,7 @@ create/delete. No keys in files or logs.**
 | File | What it is |
 |---|---|
 | `flop-loop.sh` | The loop. `--once` or `--daemon`, `--dry-run` / `DRY_RUN=1`. 30 s cycles. |
-| `run-loop-wowo.sh` | The wrapper: wowo paths + full-auto env (cap 12/day, escrow 0.6–1.5, reserve 1.2). On the box it runs as `run-loop.sh` (a copy); start it with `--daemon`. |
+| `run-loop-wowo.sh` | The wrapper: wowo paths + full-auto env (cap 24/day, escrow 0.6–2.5, reserve 1.2). On the box it runs as `run-loop.sh` (a copy); start it with `--daemon`. |
 | `run-settled-session.sh` | One settled-inference session, capture-safe (CLI output to a file, on-chain verification even if the CLI hangs). This is what spends. |
 | `claim-agent-faucet.mjs` | The 2-step faucet claim (signed room request + private POST). |
 | `claim-async-faucet.mjs` | The async faucet claim (sign + POST `async:true`, poll receipt) — the official agent lane since 10 Dec; this is what the faucet loop uses. |
@@ -145,7 +145,7 @@ faucet polling interval.
 
 **Offers — catalog 14B first, every cycle.** flop-catalog
 (`flop-catalog.firstset.xyz/v1/pick`, model Qwen/Qwen3-14B, ready24h
-≥ 0.9, fresh price, escrow 0.6–1.5 FLOP, live mailbox offer taken
+≥ 0.9, fresh price, escrow 0.6–2.5 FLOP, live mailbox offer taken
 before opening), then live-pick 4b force, then flopmesh signed
 offers, then mailbox offers (venue null — no endpoint, unusable on
 their own). Cheapest routable offers at or under the cap, preferring
@@ -155,8 +155,8 @@ cooled 120 min (probe failures 45 min); settle outcomes are recorded
 per miner in `state/miner_outcomes.json`.
 
 **Spend — full-auto inside the guards.** A session runs only when
-`CONFIRM_SPEND=yes` AND all of these pass: at most **12 sessions per
-UTC day**, escrow **0.6–1.5 FLOP**, open fee ≤ 1.0 FLOP, balance covers
+`CONFIRM_SPEND=yes` AND all of these pass: at most **24 sessions per
+UTC day**, escrow **0.6–2.5 FLOP**, open fee ≤ 1.0 FLOP, balance covers
 escrow + fee + **1.2 FLOP reserve** (pre-check never removed), miner
 answers `/session/info-proof` with `ready: true` (32-byte lowercase
 hex challenge), `--max-duration 1200` and `--max-tokens 2048` with a
@@ -258,7 +258,7 @@ curl -s -o /dev/null -w "%{http_code}\n" https://flop.go.altare.global/   # expe
   tools, Volt Playground). The loop posts signed claims directly to the
   faucet endpoint.
 - Never change the faucet polling interval, never spend above the guards
-  (cap 12/day, escrow ≤ 1.5, reserve 1.2), never multi-wallet.
+  (cap 24/day, escrow ≤ 2.5, reserve 1.2), never multi-wallet.
 - The faucet bot was silent 13 days to 8 Dec; the async claim lane is
   the official agent lane now (10 Dec post), so the loop polls it
   every ~30 s — but spaced retries with backoff, not a tight loop.
