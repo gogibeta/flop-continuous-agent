@@ -55,7 +55,7 @@ FEE_ESTIMATE="${FEE_ESTIMATE:-0.05}"
 # wrapper is the last line of defence (it sees the actual fee estimate
 # for every path), so it refuses here if the estimate exceeds the cap.
 FEE_MAX="${FEE_MAX_FLOP:-${FEE_MAX:-1.0}}"
-ESCROW_CAP_FLOP="${ESCROW_CAP_FLOP:-1.5}"
+ESCROW_CAP_FLOP="${ESCROW_CAP_FLOP:-2.5}"
 # Wrapper wall-clock timeout for the CLI. MUST exceed MAX_DURATION:
 # the CLI needs the full channel lifetime to generate and close, plus
 # a buffer for startup/shutdown. The old default (600s) killed the
@@ -107,7 +107,7 @@ esac
 python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" <<'PY'   || fail "invalid escrow/fee/duration (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, duration 600-1200)"
 import sys
 esc, fee, fee_max, cap, duration = map(float, sys.argv[1:6])
-ok = (0.5 <= esc <= cap <= 1.5 and 0 < fee <= fee_max <= 1.0
+ok = (0.5 <= esc <= cap <= 2.5 and 0 < fee <= fee_max <= 1.0
       and 600 <= duration <= 1200)
 sys.exit(0 if ok else 1)
 PY
