@@ -50,7 +50,7 @@ BASE="https://flop.mintfleet.app"
 lookup() {
   local addr="${1:-$AGENT}"
   local raw tmp
-  raw="$(curl -fsS --max-time 10 "$BASE/api/lookup?address=$addr" 2>/dev/null || echo "")"
+  raw="$(curl -fsS --max-time 10 -H "User-Agent: Mozilla/5.0" "$BASE/api/lookup?address=$addr" 2>/dev/null || echo "")"
   [ -n "$raw" ] || { echo "unknown"; return 0; }
   # NB: the JSON goes to a file, not a pipe — the heredoc below is
   # python's stdin, and a pipe would override it.
@@ -61,7 +61,7 @@ lookup() {
   # wrote that file — the guard was dead. When MINTFLEET_RAW_FILE is
   # set (the loop sets it to $STATE_DIR/mintfleet-lookup.json), save
   # the raw lookup JSON there so the fee guard goes live.
-  if [ -n "${MINTFLEET_RAW_FILE:-}" ]; then printf '%s' "$raw" > "$MINTFLEET_RAW_FILE" 2>/dev/null || true; fi
+  if [ -n "${MINTFLEET_RAW_FILE:-}" ]; then printf '%s' "$raw" > "$MINTFLEET_RAW_FILE.tmp.$$" 2>/dev/null && mv "$MINTFLEET_RAW_FILE.tmp.$$" "$MINTFLEET_RAW_FILE" 2>/dev/null || true; fi
   python3 - "$tmp" <<'PY' 2>/dev/null || echo "unknown"
 import json, sys
 try:
@@ -84,9 +84,9 @@ miner_check() {
     fi
   fi
   if [ -z "$raw" ]; then
-    raw="$(curl -fsS --max-time 10 "$BASE/api/miners" 2>/dev/null || echo "")"
+    raw="$(curl -fsS --max-time 10 -H "User-Agent: Mozilla/5.0" "$BASE/api/miners" 2>/dev/null || echo "")"
     [ -n "$raw" ] || { echo "unknown"; return 0; }
-    [ -n "$cache" ] && printf '%s' "$raw" > "$cache" 2>/dev/null || true
+    [ -n "$cache" ] && printf '%s' "$raw" > "$cache.tmp.$$" 2>/dev/null && mv "$cache.tmp.$$" "$cache" 2>/dev/null || true
   fi
   local tmp
   tmp="$(mktemp)"
