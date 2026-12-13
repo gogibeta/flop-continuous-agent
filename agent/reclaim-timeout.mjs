@@ -72,28 +72,48 @@ pair.decodePkcs8(password);
 if (pair.address && pair.address !== ADDR) { console.log('ADDR from keystore:', pair.address); ADDR = pair.address; }
 if (!pair.address) { console.log('ERROR: keystore address empty'); process.exit(2); }
 
-const freeBal = parseFloat(readState('balance', 'unknown')) || 0;
+let freeBal = null; // fresh chain read after connect; unknown refuses submit
+let feesSpent = 0;
+const submittedThisRun = [];
+function atomicWrite(path, value) {
+  const tmp = path + '.tmp.' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
+  fs.renameSync(tmp, path);
+}
 let known = [];
 try { known = JSON.parse(fs.readFileSync(`${BASE}/state/known_channels.json`, 'utf8')); } catch { known = []; }
 if (!Array.isArray(known) || known.length === 0) { console.log('reclaim: no known channels tracked'); process.exit(0); }
 
 // Chain RPC: the network's own wss://testnet.flop.network 429s
 // ("Too many connections") from wowo's shared Altare egress IP
-// 23.109.214.191 — verified 10 Dec 2026, and the SDK retries a 429
+// PLACE_YOUR_EGRESS_IP_HERE — verified 10 Dec 2026, and the SDK retries a 429
 // forever, so the call hangs instead of failing (that is what wedged
 // reclaim for hours). PublicNode's public testnet RPC works from wowo
 // (WS open 0.11s, 27 peers). Override with FLOP_RPC_URL.
 const RPC_URL = process.env.FLOP_RPC_URL || 'wss://flop-testnet-rpc.publicnode.com';
 const api = await ApiPromise.create({ provider: new WsProvider(RPC_URL) });
 const head = (await api.rpc.chain.getHeader()).number.toNumber();
-let mult = 'unknown';
-try { mult = (await api.query.transactionPayment.nextFeeMultiplier()).toString(); } catch {}
-console.log(`reclaim: head=${head} feeMultiplier=${mult} live=${LIVE} free=${freeBal} FLOP known=${known.length}`);
+let multRaw = 'unknown'; let mult = 'unknown';
+try {
+  multRaw = (await api.query.transactionPayment.nextFeeMultiplier()).toString();
+  mult = (Number(BigInt(multRaw)) / 1e18).toFixed(4);
+} catch {}
+try {
+  const account = await api.query.system.account(ADDR);
+  const freeRaw = account?.data?.free?.toString();
+  if (freeRaw !== undefined) freeBal = Number(BigInt(freeRaw)) / 1e18;
+} catch {}
+console.log(`reclaim: head=${head} feeMultiplier=${mult}x raw=${multRaw} live=${LIVE} free=${freeBal ?? 'unknown'} FLOP known=${known.length}`);
 
 let kept = [];
 let reclaimed = [];
 try { reclaimed = JSON.parse(fs.readFileSync(`${BASE}/state/reclaimed_channels.json`, 'utf8')); } catch { reclaimed = []; }
-const reclaimedIds = new Set((Array.isArray(reclaimed) ? reclaimed : []).map((r) => (typeof r === 'string' ? r : r.id)).filter(Boolean));
+const reclaimedIds = new Set((Array.isArray(reclaimed) ? reclaimed : [])
+  .filter((r) => typeof r === 'string' || r.status !== 'submitted_unknown')
+  .map((r) => (typeof r === 'string' ? r : r.id)).filter(Boolean));
+const submittedUnknown = new Map((Array.isArray(reclaimed) ? reclaimed : [])
+  .filter((r) => typeof r === 'object' && r.status === 'submitted_unknown')
+  .map((r) => [r.id, r]));
 let submitted = 0;
 // Fee guard (same 0.85 x free-balance cap as the timeout path, MISTAKES
 // #51): quote paymentInfo before ANY submit and refuse into a spike.
@@ -102,9 +122,65 @@ async function feeOk(tx) {
   try {
     const { partialFee } = await tx.paymentInfo(pair);
     const feeFlop = Number(partialFee.toString()) / 1e18;
-    if (feeFlop > freeBal * 0.85) return null;
+    if (!Number.isFinite(feeFlop) || feeFlop <= 0) return null;
+    if (!LIVE) return feeFlop; // dry-run quotes only, submits nothing
+    if (freeBal === null) return null;
+    const budget = Math.min(1.0, freeBal * 0.85);
+    if (feesSpent + feeFlop > budget) return null;
     return feeFlop;
   } catch { return null; }
+}
+// Wait for in-block/finalized or a dispatch error. Broadcast alone is
+// not proof: recording it as reclaimed and dropping tracking stranded
+// escrow when inclusion never happened.
+async function submitAndWait(tx) {
+  return await new Promise((resolve) => {
+    let done = false; let unsub = null;
+    const finish = (result) => {
+      if (done) return; done = true;
+      try { if (unsub) unsub(); } catch {}
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ status: 'submitted_unknown', hash: tx.hash.toString() }), 120000);
+    tx.signAndSend(pair, (result) => {
+      const hash = result.txHash?.toString() || tx.hash.toString();
+      if (result.dispatchError) {
+        clearTimeout(timer);
+        finish({ status: 'dispatch_error', hash, error: result.dispatchError.toString() });
+      } else if (result.status?.isInBlock || result.status?.isFinalized) {
+        clearTimeout(timer);
+        finish({ status: result.status.isFinalized ? 'finalized' : 'in_block', hash });
+      } else if (result.status?.isInvalid || result.status?.isDropped || result.status?.isUsurped || result.status?.isRetracted) {
+        clearTimeout(timer);
+        finish({ status: 'dispatch_error', hash, error: result.status.type || 'invalid/dropped' });
+      }
+    }).then((u) => { unsub = u; }).catch((e) => {
+      clearTimeout(timer);
+      finish({ status: 'dispatch_error', hash: tx.hash.toString(), error: String(e).slice(0, 200) });
+    });
+  });
+}
+async function submitReclaim(tx, id, via, feeFlop) {
+  const result = await submitAndWait(tx);
+  if (result.status === 'dispatch_error') {
+    logLine({ channel: id, action: via + '-dispatch-error', txHash: result.hash, feeFlop, reason: result.error });
+    console.log(`reclaim: ${via} dispatch error for ${id}: ${result.error}`);
+    return false; // keep tracking; do not record reclaimed
+  }
+  feesSpent += feeFlop;
+  submitted++;
+  const entry = { id, txHash: result.hash, at_utc: new Date().toISOString(), head, via, feeFlop, status: result.status };
+  reclaimed.push(entry);
+  submittedThisRun.push(entry);
+  if (result.status === 'submitted_unknown') {
+    logLine({ channel: id, action: via + '-submitted-unknown', txHash: result.hash, feeFlop });
+    console.log(`reclaim: ${via} submitted, inclusion unknown for ${id} tx=${result.hash} — keeping tracking`);
+    return false; // keep known until chain state resolves
+  }
+  reclaimedIds.add(id);
+  logLine({ channel: id, action: via + '-included', txHash: result.hash, feeFlop, status: result.status });
+  console.log(`reclaim: ${via} included for ${id} tx=${result.hash} fee=${feeFlop}`);
+  return true; // safe to drop from known
 }
 
 for (const entry of known) {
@@ -114,6 +190,14 @@ for (const entry of known) {
   // a previous run must never be submitted again — the second fee pays
   // for an already-timed-out channel. Drop it from tracking instead.
   if (reclaimedIds.has(id)) { logLine({ channel: id, action: 'drop', reason: 'already reclaimed in a previous run (dedup)' }); continue; }
+  const priorUnknown = submittedUnknown.get(id);
+  if (priorUnknown) {
+    const age = Date.now() - Date.parse(priorUnknown.at_utc || 0);
+    if (Number.isFinite(age) && age < 3600000) {
+      logLine({ channel: id, action: 'skip', reason: 'previous reclaim inclusion unknown <1h ago' });
+      kept.push(entry); continue;
+    }
+  }
   let ch;
   try { ch = await api.query.computeChannel.channels(id); } catch (e) { logLine({ channel: id, action: 'skip', reason: 'chain query failed: ' + String(e).slice(0, 120) }); kept.push(entry); continue; }
   if (ch.isEmpty) { logLine({ channel: id, action: 'drop', reason: 'not a channel on-chain (stale id, e.g. a tx hash)' }); continue; }
@@ -133,11 +217,7 @@ for (const entry of known) {
       const tx = api.tx.computeChannel.expireForceOpen(id);
       const feeFlop = await feeOk(tx);
       if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: expireForceOpen fee > 0.85 x free balance' }); kept.push(entry); continue; }
-      const hash = await tx.signAndSend(pair);
-      logLine({ channel: id, action: 'expireForceOpen-submitted', txHash: hash.toString(), feeFlop });
-      console.log(`reclaim: expireForceOpen submitted for ${id} tx=${hash.toString()}`);
-      reclaimed.push({ id, txHash: hash.toString(), at_utc: new Date().toISOString(), head, via: 'expireForceOpen' }); reclaimedIds.add(id);
-      submitted++;
+      if (!await submitReclaim(tx, id, 'expireForceOpen', feeFlop)) kept.push(entry);
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'expireForceOpen failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
     continue;
   }
@@ -149,10 +229,7 @@ for (const entry of known) {
       const tx = api.tx.computeChannel.finalize(id);
       const feeFlop = await feeOk(tx);
       if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: finalize fee > 0.85 x free balance' }); kept.push(entry); continue; }
-      const hash = await tx.signAndSend(pair);
-      logLine({ channel: id, action: 'finalize-submitted', txHash: hash.toString(), feeFlop });
-      reclaimed.push({ id, txHash: hash.toString(), at_utc: new Date().toISOString(), head, via: 'finalize' }); reclaimedIds.add(id);
-      submitted++;
+      if (!await submitReclaim(tx, id, 'finalize', feeFlop)) kept.push(entry);
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'finalize failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
     continue;
   }
@@ -161,17 +238,14 @@ for (const entry of known) {
   if (head <= timeoutAt) { logLine({ channel: id, action: 'skip', reason: `not past timeout yet (head ${head} <= ${timeoutAt})` }); kept.push(entry); continue; }
   if (submitted >= MAX_PER_RUN) { logLine({ channel: id, action: 'skip', reason: 'per-run cap of 3 reached' }); kept.push(entry); continue; }
   if (!LIVE) { logLine({ channel: id, action: 'would-timeout', reason: `Open past ${timeoutAt}, head ${head}, dry-run only` }); kept.push(entry); continue; }
-  const tx = api.tx.computeChannel.timeout(id);
-  const { partialFee } = await tx.paymentInfo(pair);
-  const feeFlop = Number(partialFee.toString()) / 1e18;
-  const feeCap = freeBal * 0.85;
-  if (feeFlop > feeCap) { logLine({ channel: id, action: 'skip', reason: `waiting for fee dip: fee ${feeFlop} FLOP > 0.85 x free balance ${feeCap.toFixed(6)} (multiplier ${mult})` }); kept.push(entry); continue; }
   try {
-    const hash = await tx.signAndSend(pair);
-    logLine({ channel: id, action: 'timeout-submitted', txHash: hash.toString(), feeFlop });
-    console.log(`reclaim: timeout submitted for ${id} tx=${hash.toString()} fee=${feeFlop}`);
-    reclaimed.push({ id, txHash: hash.toString(), at_utc: new Date().toISOString(), head }); reclaimedIds.add(id);
-    submitted++;
+    const tx = api.tx.computeChannel.timeout(id);
+    const feeFlop = await feeOk(tx);
+    if (feeFlop === null) {
+      logLine({ channel: id, action: 'skip', reason: `waiting for fee dip or balance unknown: cumulative fee budget min(1, 0.85 x free=${freeBal ?? 'unknown'}) multiplier=${mult}x` });
+      kept.push(entry); continue;
+    }
+    if (!await submitReclaim(tx, id, 'timeout', feeFlop)) kept.push(entry);
   } catch (e) { logLine({ channel: id, action: 'error', reason: 'submit failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
 }
 
@@ -185,13 +259,18 @@ for (const entry of known) {
 //  - known: keep everything on disk EXCEPT ids this run decided to
 //    drop/submit (ids in the start-of-run list but not in `kept`);
 //    channels added concurrently (e.g. by the wrapper) survive.
-const newReclaimed = reclaimed.filter((r) => { const rid = typeof r === 'string' ? r : r.id; return rid && !reclaimedIds.has(rid); });
+if (!LIVE) {
+  console.log(`reclaim: dry-run done — submitted=0 kept=${kept.length}; no state files mutated`);
+  await api.disconnect();
+  process.exit(0);
+}
+const newReclaimed = submittedThisRun;
 let diskReclaimed = [];
 try { diskReclaimed = JSON.parse(fs.readFileSync(`${BASE}/state/reclaimed_channels.json`, 'utf8')); } catch { diskReclaimed = []; }
 if (!Array.isArray(diskReclaimed)) diskReclaimed = [];
 const diskReclaimedIds = new Set(diskReclaimed.map((r) => (typeof r === 'string' ? r : r.id)).filter(Boolean));
 for (const r of newReclaimed) { const rid = typeof r === 'string' ? r : r.id; if (rid && !diskReclaimedIds.has(rid)) { diskReclaimed.push(r); diskReclaimedIds.add(rid); } }
-fs.writeFileSync(`${BASE}/state/reclaimed_channels.json`, JSON.stringify(diskReclaimed, null, 2));
+atomicWrite(`${BASE}/state/reclaimed_channels.json`, diskReclaimed);
 const keptIds = new Set(kept.map((e) => (typeof e === 'string' ? e : e.id)).filter(Boolean));
 const knownIds = new Set(known.map((e) => (typeof e === 'string' ? e : e.id)).filter(Boolean));
 let diskKnown = [];
@@ -199,6 +278,6 @@ try { diskKnown = JSON.parse(fs.readFileSync(`${BASE}/state/known_channels.json`
 if (!Array.isArray(diskKnown)) diskKnown = [];
 const mergedKnown = diskKnown.filter((e) => { const eid = typeof e === 'string' ? e : e.id; return !eid || !knownIds.has(eid) || keptIds.has(eid); });
 for (const e of kept) { const eid = typeof e === 'string' ? e : e.id; if (eid && !mergedKnown.some((x) => (typeof x === 'string' ? x : x.id) === eid)) mergedKnown.push(e); }
-fs.writeFileSync(`${BASE}/state/known_channels.json`, JSON.stringify(mergedKnown, null, 2));
+atomicWrite(`${BASE}/state/known_channels.json`, mergedKnown);
 console.log(`reclaim: done — submitted=${submitted} kept=${kept.length} reclaimed_total=${diskReclaimed.length}`);
 await api.disconnect();
