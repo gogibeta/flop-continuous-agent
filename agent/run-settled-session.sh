@@ -37,25 +37,25 @@ set -uo pipefail
 
 FLOP_DIR="${FLOP_DIR:-$HOME/workspace/flop-testnet}"
 CLI="${CLI:-$FLOP_DIR/cli/node_modules/.bin/flop}"
-KEYSTORE="${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}"
+if [ -z "${KEYSTORE:-}" ]; then
+  KEYSTORE="$(ls "$FLOP_DIR"/keys/agent-*.json 2>/dev/null | head -1)"
+  KEYSTORE="${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}"
+fi
 PASSWORD_FILE="${PASSWORD_FILE:-$FLOP_DIR/keys/.password}"
-AGENT="YOUR_WALLET_ADDRESS"
+AGENT="${AGENT:-YOUR_WALLET_ADDRESS}"
 VIA="${VIA:-offer}"
 RPC="${RPC:-}"
 MAX_DURATION="${MAX_DURATION:-1200}"
-# Open-tx fee: post-8-Dec fee cap, open fee ~0.05 FLOP (friend's
-# fresh-wallet deploy, docs/LESSONS-2026-12-11.md); 0.15 is headroom
-# (was 0.77 pre-fix, which over-estimated and refused sessions that
-# would have passed). Live-pick force sessions quote ~0.05 FLOP.
-# Default depends on VIA unless FEE_ESTIMATE was explicitly set.
-if [ -z "${FEE_ESTIMATE+x}" ]; then
-  if [ "$VIA" = "force" ]; then FEE_ESTIMATE="0.10"; else FEE_ESTIMATE="0.15"; fi
-fi
+# Open-tx fee estimate: the loop passes the live fee quote. Default is
+# 0.05 FLOP at a normal multiplier; the old 0.10/0.15 split-brain could
+# refuse a session the loop had already approved (or vice versa).
+FEE_ESTIMATE="${FEE_ESTIMATE:-0.05}"
 # Fee cap (MISTAKES #51): the loop enforced FEE_MAX_FLOP=1.0 only on the
 # force path; catalog/offer never compared any fee against 1.0. The
 # wrapper is the last line of defence (it sees the actual fee estimate
 # for every path), so it refuses here if the estimate exceeds the cap.
-FEE_MAX="${FEE_MAX:-1.0}"
+FEE_MAX="${FEE_MAX_FLOP:-${FEE_MAX:-1.0}}"
+ESCROW_CAP_FLOP="${ESCROW_CAP_FLOP:-1.5}"
 # Wrapper wall-clock timeout for the CLI. MUST exceed MAX_DURATION:
 # the CLI needs the full channel lifetime to generate and close, plus
 # a buffer for startup/shutdown. The old default (600s) killed the
@@ -65,7 +65,8 @@ FEE_MAX="${FEE_MAX:-1.0}"
 # a 1200s session plus open/close overhead can exceed 1500s, and a
 # timeout kill before the CLI prints JSON means no voucher even if the
 # miner delivered.
-TIMEOUT_SECS="${TIMEOUT_SECS:-$((MAX_DURATION + 600))}"
+# Hard guard: wrapper timeout is fixed at 1800s.
+TIMEOUT_SECS="1800"
 # Default 1536 (was 8192, before that 2048, before that 96): the
 # friend's fresh-wallet deploy (docs/LESSONS-2026-12-11.md) verified
 # live that --max-tokens 4096 makes every offer session fail matching
@@ -73,11 +74,12 @@ TIMEOUT_SECS="${TIMEOUT_SECS:-$((MAX_DURATION + 600))}"
 # working point is ~1200-word prompts with 1536 tokens and escrow
 # ~0.9 — long enough to earn on compute, short enough to settle.
 # 96 truncated replies to "length".
-MAX_TOKENS="${MAX_TOKENS:-1536}"
+# Hard guard: exactly 1536 tokens.
+MAX_TOKENS="1536"
 DRY_RUN="${DRY_RUN:-0}"
 # Chain RPC for the CLI's channel open/settle reads. The network's own
 # wss://testnet.flop.network 429s ("Too many connections") from wowo's
-# shared Altare egress IP 23.109.214.191 — verified 10 Dec 2026, and the
+# shared Altare egress IP PLACE_YOUR_EGRESS_IP_HERE — verified 10 Dec 2026, and the
 # SDK retries a 429 forever, so the call hangs instead of failing.
 # PublicNode's public testnet RPC works from wowo (WS open 0.11s,
 # 27 peers). Callers (flop-loop.sh) pass RPC= explicitly; this default
@@ -98,6 +100,17 @@ case "$ENDPOINT" in
   https://*) ;;
   *) fail "ENDPOINT must be an https origin, got: $ENDPOINT" ;;
 esac
+case "$VIA" in
+  offer|force) ;;
+  *) fail "VIA must be offer or force, got: $VIA" ;;
+esac
+python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" <<'PY'   || fail "invalid escrow/fee/duration (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, duration 600-1200)"
+import sys
+esc, fee, fee_max, cap, duration = map(float, sys.argv[1:6])
+ok = (0.5 <= esc <= cap <= 1.5 and 0 < fee <= fee_max <= 1.0
+      and 600 <= duration <= 1200)
+sys.exit(0 if ok else 1)
+PY
 
 # The exact session command. Password travels only via --password-env.
 # Indexer is the MAILBOX (switched from flopmesh 11 Dec 2026, neko_smg):
@@ -139,20 +152,35 @@ fi
 
 # --- Pre-flight balance check via flopscan (public read; unknown != 0) ---
 fetch_account() {
-  curl -fsS --max-time 30 "https://testnet.flopscan.io/api/accounts/$AGENT"
+  curl -fsS --max-time 30 -H "User-Agent: Mozilla/5.0"     "https://testnet.flopscan.io/api/accounts/$AGENT"
 }
-balance_flop() {  # $1 = account json file
+balance_flop() {  # $1 = account json file; decimal FLOP or planck
   python3 - "$1" <<'PY'
 import json, sys
-with open(sys.argv[1]) as f:
-    data = json.load(f)
-raw = data.get("balance") or data.get("free") or data.get("total")
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+except Exception:
+    print("unknown"); raise SystemExit
+if isinstance(data, dict) and isinstance(data.get("data"), dict):
+    data = data["data"]
+raw = None
+for key in ("balance", "free", "total", "freeFlop", "free_flop"):
+    if isinstance(data, dict) and data.get(key) is not None:
+        raw = data[key]; break
 if raw is None:
     print("unknown"); raise SystemExit
-print(f"{int(raw) / 10**18:.10f}")
+try:
+    value = float(str(raw))
+except Exception:
+    print("unknown"); raise SystemExit
+if value > 10000:
+    value /= 10**18
+print(f"{value:.10f}")
 PY
 }
 
+SESSION_STARTED_AT="$(date +%s)"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_DIR="$FLOP_DIR/sessions/$STAMP-${MINER:0:8}"
 mkdir -p "$OUT_DIR"
@@ -192,10 +220,13 @@ set -e
 unset FLOP_SESSION_PW
 
 # --- Verify on-chain regardless of CLI exit (a hang can follow a settle) ---
-curl -fsS --max-time 30 "https://testnet.flopscan.io/api/accounts/$AGENT" \
+curl -fsS --max-time 30 -H "User-Agent: Mozilla/5.0" \
+  "https://testnet.flopscan.io/api/accounts/$AGENT" \
   > "$OUT_DIR/flopscan-after.json" || echo "WARN: post-run account fetch failed" >&2
-curl -fsS --max-time 30 "https://testnet.flopscan.io/api/accounts/$AGENT/transactions" \
+curl -fsS --max-time 30 -H "User-Agent: Mozilla/5.0" \
+  "https://testnet.flopscan.io/api/accounts/$AGENT/transactions" \
   > "$OUT_DIR/flopscan-txs-after.json" || echo "WARN: post-run transactions fetch failed" >&2
+BAL_AFTER="$(balance_flop "$OUT_DIR/flopscan-after.json" 2>/dev/null || echo unknown)"
 
 # --- Record any channel id the CLI printed, for the loop's reclaim check ---
 # (known_channels.json: the loop tracks these per-channel instead of
@@ -230,7 +261,7 @@ for cid in ids:
     if cid not in have:
         known.append({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", "")})
 os.makedirs(os.path.dirname(dst), exist_ok=True)
-json.dump(known, open(dst, "w"), indent=2)
+tmp=dst+".tmp."+str(os.getpid()); json.dump(known, open(tmp,"w"), indent=2); os.replace(tmp,dst)
 print(f"recorded {len(ids)} channel id(s) for reclaim tracking")
 PY
 
@@ -252,11 +283,14 @@ print(1 if any("channel" in t[max(0,m.start()-60):m.end()+60].lower() for m in r
 # ChannelOpened / ForceOpenRequested event. Read-only chain query; silent
 # no-op on any failure (flopscan flap, RPC down, no open tx this session).
 if [ "$(session_has_channel_id "$OUT_DIR/session.json")" = "0" ]; then
-  OPEN_TX=$(python3 - "$OUT_DIR/flopscan-txs-after.json" "$AGENT" <<'PY' 2>/dev/null || true
+  OPEN_TX=$(python3 - "$OUT_DIR/flopscan-txs-after.json" "$AGENT" "$SESSION_STARTED_AT" <<'PY' 2>/dev/null || true
 import json, sys
 try: txs = json.load(open(sys.argv[1]))
 except Exception: raise SystemExit
+if isinstance(txs, dict):
+    txs = txs.get("data") or txs.get("transactions") or []
 agent = sys.argv[2]
+started = float(sys.argv[3])
 best = None
 for t in (txs if isinstance(txs, list) else []):
     m = str(t.get("method", ""))
@@ -264,9 +298,19 @@ for t in (txs if isinstance(txs, list) else []):
     if t.get("sender") != agent: continue
     if t.get("success") is not True: continue
     if not t.get("hash") or not t.get("blockHash"): continue
-    if best is None or (t.get("timestamp") or 0) > (best.get("timestamp") or 0):
+    try:
+        ts = float(t.get("timestamp") or 0)
+        if ts > 1e12: ts /= 1000
+    except Exception:
+        continue
+    # Never recover an old session's open tx as this session's channel.
+    if ts < started - 120: continue
+    if best is None or ts > best[0]:
+        best = (ts, t)
+        continue
+    if False:
         best = t
-if best: print(best["hash"], best["blockHash"])
+if best: print(best[1]["hash"], best[1]["blockHash"])
 PY
 )
   if [ -n "$OPEN_TX" ]; then
@@ -293,7 +337,7 @@ except Exception: known = []
 if cid not in {k.get("id") for k in known}:
     known.append({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", ""), "recovered_from": "wrapper-fallback:open-tx-event"})
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    json.dump(known, open(dst, "w"), indent=2)
+    tmp=dst+".tmp."+str(os.getpid()); json.dump(known, open(tmp,"w"), indent=2); os.replace(tmp,dst)
     print(f"fallback: recovered channel {cid} from open-tx event")
 PY
     rm -f "$OUT_DIR/.events.tmp"
@@ -312,20 +356,75 @@ import json, re, sys, time, os
 src, dst = sys.argv[1], sys.argv[2]
 try: text = open(src, errors="ignore").read()
 except Exception: raise SystemExit
-m = re.search(r'0x[0-9a-fA-F]{64}', text)
-if not m: raise SystemExit
-cid = m.group(0)
+cid = None
+for m in re.finditer(r'0x[0-9a-fA-F]{64}', text):
+    window = text[max(0, m.start()-60):m.end()+60].lower()
+    if "channel" in window:
+        cid = m.group(0); break
+if not cid: raise SystemExit
 known = []
 try: known = json.load(open(dst))
 except Exception: known = []
 if cid not in {k.get("id") for k in known}:
     known.append({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", ""), "recovered_from": "wrapper-fallback:stderr-channel-id"})
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    json.dump(known, open(dst, "w"), indent=2)
+    tmp=dst+".tmp."+str(os.getpid()); json.dump(known, open(tmp,"w"), indent=2); os.replace(tmp,dst)
     print(f"fallback: recovered channel {cid} from session stderr")
 PY
 fi
 
+# Machine-readable outcome for the loop. Settlement is proven only by
+# settle_tx/cooperative here or voucher/refill delta in the loop; the
+# wrapper exit code alone never proves settlement.
+mkdir -p "$FLOP_DIR/state"
+python3 - "$OUT_DIR/session.json" "$OUT_DIR/session.stderr.log"   "$FLOP_DIR/state/last_session.json" "$RUN_EXIT" "$MINER" "$MODEL"   "$MAX_FLOP" "$MAX_DURATION" "$FEE_ESTIMATE" "$BAL_BEFORE" "$BAL_AFTER"   "$SESSION_STARTED_AT" "$VIA" "$ENDPOINT" <<'PY' 2>/dev/null || true
+import json, os, re, sys, time
+session_path, stderr_path, dst = sys.argv[1:4]
+def read(p):
+    try: return open(p, errors="ignore").read()
+    except Exception: return ""
+text = read(session_path)
+err = read(stderr_path)
+obj = {}
+try:
+    obj = json.loads(text)
+except Exception:
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        try: obj = json.loads(text[start:end+1])
+        except Exception: obj = {}
+if not isinstance(obj, dict): obj = {}
+def field(*names):
+    for name in names:
+        if obj.get(name) not in (None, ""):
+            return obj[name]
+    return ""
+channel = str(field("channel", "channelId", "channel_id") or "")
+if not re.fullmatch(r"0x[0-9a-fA-F]{64}", channel):
+    channel = ""
+    for source in (text, err):
+        for m in re.finditer(r"0x[0-9a-fA-F]{64}", source):
+            window = source[max(0, m.start()-60):m.end()+60].lower()
+            if "channel" in window:
+                channel = m.group(0); break
+        if channel: break
+settle_tx = str(field("settle_tx", "settleTx", "settlement_tx", "settlementTx") or "")
+if not re.fullmatch(r"0x[0-9a-fA-F]{64}", settle_tx):
+    settle_tx = ""
+cooperative = field("cooperative", "cooperativeClose", "cooperative_close")
+row = {
+    "exit": int(sys.argv[4]), "miner": sys.argv[5], "model": sys.argv[6],
+    "escrow": float(sys.argv[7]), "duration": int(float(sys.argv[8])),
+    "fee_estimate": float(sys.argv[9]),
+    "balance_before": sys.argv[10], "balance_after": sys.argv[11],
+    "channel": channel, "settle_tx": settle_tx,
+    "cooperative": cooperative if isinstance(cooperative, bool) else None,
+    "started_at": int(sys.argv[12]), "finished_at": int(time.time()),
+    "via": sys.argv[13], "endpoint": sys.argv[14],
+}
+tmp = dst + ".tmp." + str(os.getpid())
+json.dump(row, open(tmp, "w"), indent=2); os.replace(tmp, dst)
+PY
 echo "CLI exit code: $RUN_EXIT (124 = timeout; settlement may still have landed — check flopscan-txs-after.json)"
 if [ -s "$OUT_DIR/flopscan-after.json" ]; then
   echo "Balance after: $(balance_flop "$OUT_DIR/flopscan-after.json") FLOP"
