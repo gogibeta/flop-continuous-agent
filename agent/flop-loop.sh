@@ -997,11 +997,12 @@ file_age_secs() { # $1=path -> age seconds or 999999
   now="$(now_epoch)"
   case "$mt" in (*[!0-9]*|'') echo 999999;; (*) echo $(( now - mt ));; esac
 }
-live_fee_estimate() { # prints fee FLOP or empty; writes source state
+live_fee_estimate() { # [$1=live-pick max age] [$2=mintfleet max age]; prints fee or empty
   python3 - "$STATE_DIR/live-pick.json" "$STATE_DIR/mintfleet-lookup.json" \
-    "$FEE_MAX_FLOP" "$STATE_DIR" <<'PY' 2>/dev/null
+    "$FEE_MAX_FLOP" "$STATE_DIR" "${1:-180}" "${2:-300}" <<'PY' 2>/dev/null
 import json, os, sys, time
 pick_path, mf_path, fee_max, state_dir = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
+pick_max_age, mf_max_age = float(sys.argv[5]), float(sys.argv[6])
 now = time.time()
 def age(path):
     try: return now - os.path.getmtime(path)
@@ -1014,7 +1015,7 @@ def save(source, mult=None):
     except Exception:
         pass
 # 1) Fresh live-pick quote is the best planning evidence.
-if age(pick_path) <= 180:
+if age(pick_path) <= pick_max_age:
     try:
         d = json.load(open(pick_path))
         fee = float(d.get("network_open_fee_flop_now"))
@@ -1027,7 +1028,7 @@ if age(pick_path) <= 180:
         pass
 # 2) MintFleet normalized multiplier. Live fee at ~32x was ~0.38, i.e.
 # ~0.0119 FLOP per multiplier unit; 0.0125 gives slight headroom.
-if age(mf_path) <= 300:
+if age(mf_path) <= mf_max_age:
     try:
         d = json.load(open(mf_path))
         mult = float(d.get("feeMultiplier"))
@@ -1058,6 +1059,39 @@ try:
  print(1 if esc<=0 or fee<=0 or fee>cap or fee>0.5*esc else 0)
 except Exception:
  print(1)' "$1" "${2:-}" "$FEE_MAX_FLOP" 2>/dev/null || echo 1
+}
+# Pre-attempt fresh-fee recheck (fee-dip sniping, 13 Dec 2026): the
+# cycle fee can be minutes old by the time gate/probe/live-offer checks
+# finish under host overload, and a dip can end (or a spike start) in
+# between. Immediately before begin_spend_attempt, run_spend_session
+# re-reads a fee no older than 60s: first the fleet fee-sniper state
+# file (polled every 30s, two sources cross-checked), else
+# live_fee_estimate with both source ages tightened to 60s. Prints
+# "<fee> <source>" or nothing. Low-balance aborts on empty/>0.25/
+# above balance-fit BEFORE the attempt is counted; funded agents abort
+# only above the unchanged 1.0 cap, so their behaviour is unchanged
+# when the sniper is down.
+FEE_STATE_FILE="${FEE_STATE_FILE:-$(dirname "$BASE_DIR")/flop-fee-state.json}"
+fresh_fee_recheck() {
+  local out
+  out="$(python3 - "$FEE_STATE_FILE" <<'PY' 2>/dev/null
+import json, sys, time
+try:
+    d = json.load(open(sys.argv[1]))
+    fee = float(d.get("fee")); ts = float(d.get("ts"))
+    if d.get("ok") is not True:
+        raise ValueError("fee-state not ok: " + str(d.get("reason")))
+    age = time.time() - ts
+    if 0 < fee and age <= 60:
+        print(f"{fee:.6f} fee-sniper-state age={int(age)}s")
+except Exception:
+    pass
+PY
+)"
+  if [ -n "$out" ]; then printf '%s' "$out"; return 0; fi
+  out="$(live_fee_estimate 60 60)"
+  if [ -n "$out" ]; then printf '%s tight-live-fee<=60s' "$out"; return 0; fi
+  return 0
 }
 spend_covered() { # balance escrow fee reserve floor -> 1/0
   python3 -c 'import sys
@@ -1514,6 +1548,34 @@ spend_plan() {
   # duration via rpc. Counts the attempt before invoking the wrapper.
   run_spend_session() {
     local label="$1" miner="$2" model="$3" endpoint="$4" esc="$5" duration="$6" via="$7" rpc="$8"
+    # Pre-attempt fresh-fee recheck (<=60s) BEFORE attempt counting:
+    # a dip that ended during gate/probe/live-offer checks must not
+    # burn a low-balance attempt or open into a spike. Abort releases
+    # the fleet registry claim and counts NO attempt. Funded agents
+    # abort only above the unchanged 1.0 fee cap.
+    local recheck recheck_fee recheck_src
+    recheck="$(fresh_fee_recheck)"
+    recheck_fee="${recheck%% *}"; recheck_src="${recheck#* }"
+    if [ "$low_eligible" = "1" ]; then
+      if [ -z "$recheck_fee" ] || \
+         [ "$(python3 -c 'import sys; fee,esc,bal,res=[float(x) for x in sys.argv[1:5]]; print(1 if fee>0.25 or fee>bal-esc-res else 0)' "$recheck_fee" "$esc" "$bal" "$reserve_now" 2>/dev/null || echo 1)" = "1" ] || \
+         [ "$(fee_too_high "$esc" "$recheck_fee")" = "1" ]; then
+        log WARN "spend: ABORTED before attempt — low-balance fresh-fee recheck fee=${recheck_fee:-unavailable} (${recheck_src:-none}) escrow=$esc balance=$bal reserve=$reserve_now; no attempt counted, registry released"
+        state_put last_spend_decision "refused: low-balance fresh-fee recheck (fee=${recheck_fee:-unavailable} escrow=$esc)"
+        fleet_release_miner "$miner"
+        return 1
+      fi
+      fee="$recheck_fee"
+      log INFO "spend: low-balance fresh-fee recheck ok fee~$fee ($recheck_src)"
+    elif [ -n "$recheck_fee" ]; then
+      if [ "$(python3 -c 'import sys; print(1 if float(sys.argv[1])>float(sys.argv[2]) else 0)' "$recheck_fee" "$FEE_MAX_FLOP" 2>/dev/null || echo 0)" = "1" ]; then
+        log WARN "spend: ABORTED before attempt — fresh fee $recheck_fee above cap $FEE_MAX_FLOP ($recheck_src); no attempt counted, registry released"
+        state_put last_spend_decision "refused: fresh fee $recheck_fee above cap $FEE_MAX_FLOP"
+        fleet_release_miner "$miner"
+        return 1
+      fi
+      fee="$recheck_fee"
+    fi
     mintfleet_miner_note "$miner"
     begin_spend_attempt "$today" "$spent_today" "$label" "$miner" "$esc"
     log INFO "spend: CONFIRMED $label escrow=$esc fee~$fee reserve=$reserve_now miner=$miner model=$model duration=$duration via=$via"
@@ -1693,15 +1755,15 @@ EOF
   # attempt budget; at most 8 candidates reach gate/probe/live checks.
   local offer_cands
   offer_cands="$(python3 - "$STATE_DIR/cheapest.json" "$STATE_DIR/cooled_miners.json" \
-    "$STATE_DIR/miner_outcomes.json" "$FLEET_REGISTRY" "$AGENT" <<'PY' 2>/dev/null
-import json, sys, time, datetime, hashlib
+    "$STATE_DIR/miner_outcomes.json" "$FLEET_REGISTRY" "$AGENT" "$low_eligible" <<'PY' 2>/dev/null
+import json, re, sys, time, datetime, hashlib
 try: d=json.load(open(sys.argv[1]))
 except Exception: raise SystemExit(0)
 def load(p, default):
     try: return json.load(open(p))
     except Exception: return default
 cooled=load(sys.argv[2],{}); outcomes=load(sys.argv[3],{}); registry=load(sys.argv[4],{})
-me=sys.argv[5]; now=time.time()
+me=sys.argv[5]; low=(len(sys.argv)>6 and sys.argv[6]=="1"); now=time.time()
 def blacklisted(miner):
     e=outcomes.get(miner,{})
     if e.get("failed",0)>=3 and e.get("settled",0)==0 and e.get("last_utc"):
@@ -1717,13 +1779,50 @@ for o in d.get("cheapest_le_cap") or []:
     if cooled.get(miner,0)>now or blacklisted(miner): continue
     e=registry.get(miner) or {}
     if e.get("agent") not in (None,"",me) and float(e.get("expires") or 0)>now: continue
-    rows.append((miner,o["model_slug"],o["endpoint"],o.get("minEscrow",""),
+    rows.append([miner,o["model_slug"],o["endpoint"],o.get("minEscrow",""),
                  o.get("maxDuration",1200),o.get("modelHash","") or "-",
                  o.get("settleRate") if o.get("settleRate") is not None else "-",
-                 1 if o.get("mailboxPresent") else 0))
+                 1 if o.get("mailboxPresent") else 0,
+                 o.get("settledCount"), o.get("recentPaidAt")])
 # No rotation: mailbox-present quality order is binding-indexer order;
 # the fleet registry, not candidate rotation, prevents herding.
-for r in rows[:30]: print(*r)
+# Low-balance re-sort ONLY (funded order unchanged): a ~0.85 wallet gets
+# one affordable shot in a dip, so prefer mailbox-present, duration
+# >=1200, minEscrow <=0.5, proven settlers (settleRate>=0.60 and
+# settled>=500 and recent paid <=30min, when those fields exist), then
+# model rank 14B > 4B > 1.7B > 32B > 8B. Preference only — every
+# existing gate (cooled/blacklist/registry/flopscan/probe/live-offer/
+# fee/balance) still applies per candidate below.
+if low:
+    def model_rank(slug):
+        s=slug.lower()
+        if re.search(r"(?<![0-9])14b",s): return 0
+        if re.search(r"(?<![0-9])4b",s): return 1
+        if "1.7b" in s or "1_7b" in s: return 2
+        if re.search(r"(?<![0-9])32b",s): return 3
+        if re.search(r"(?<![0-9])8b",s): return 4
+        return 5
+    def low_key(r):
+        try: min_esc=float(r[3])
+        except Exception: min_esc=999.0
+        try: dur=float(r[4])
+        except Exception: dur=0
+        rate=r[6] if isinstance(r[6],(int,float)) else None
+        settled=r[8] if isinstance(r[8],(int,float)) else None
+        recent=r[9] if isinstance(r[9],(int,float)) else None
+        quality=0 if (rate is not None and rate>=0.60 and settled is not None
+                      and settled>=500 and recent is not None
+                      and now-recent<=1800) else 1
+        return (0 if r[7]==1 else 1,
+                0 if dur>=1200 else 1,
+                0 if min_esc<=0.5 else 1,
+                quality,
+                model_rank(r[1]),
+                -(rate or 0),
+                min_esc,
+                -dur)
+    rows.sort(key=low_key)
+for r in rows[:30]: print(*r[:8])
 PY
 )"
   local offer_attempts=0 offer_skips=0
@@ -1952,6 +2051,37 @@ PY
   log INFO "status: wrote $STATUS_FILE, $DAILY_FILE, dashboard $DASH_DIR/index.html"
 }
 
+# Fee-dip early wake (13 Dec 2026): fee-sniper.sh touches
+# state/fee_dip_trigger when the fee dips (or mult <=5 for reclaim).
+# The daemon sleep polls for it every 5s and breaks early; a trigger
+# that arrived mid-cycle is consumed at the next cycle start (that
+# cycle's spend_plan/reclaim already sees the fresh fee). Wake only —
+# every spend/reclaim guard inside the cycle is unchanged.
+consume_fee_dip_trigger() {
+  if [ -f "$STATE_DIR/fee_dip_trigger" ]; then
+    log INFO "fee-dip trigger consumed: $(cat "$STATE_DIR/fee_dip_trigger" 2>/dev/null)"
+    rm -f "$STATE_DIR/fee_dip_trigger"
+    return 0
+  fi
+  return 1
+}
+sleep_interruptible() { # $1=seconds; breaks early on fee-dip trigger
+  local total="$1" waited=0 chunk
+  case "$total" in (*[!0-9]*|'') total=0;; esac
+  while [ "$waited" -lt "$total" ]; do
+    if consume_fee_dip_trigger; then
+      log INFO "daemon sleep interrupted by fee-dip trigger after ${waited}s/${total}s — starting cycle now"
+      return 0
+    fi
+    chunk=5
+    [ $(( total - waited )) -lt 5 ] && chunk=$(( total - waited ))
+    sleep "$chunk"
+    waited=$(( waited + chunk ))
+  done
+  # Trigger landing in the final chunk still wakes the next cycle now.
+  consume_fee_dip_trigger || true
+}
+
 cycle() {
   # Recompute the UTC date every cycle: the daemon runs for days, and a
   # date fixed at startup keeps writing to yesterday's log file after
@@ -1960,6 +2090,7 @@ cycle() {
   TODAY="$(date -u +%Y-%m-%d)"
   LOG_FILE="$LOG_DIR/flop-loop-$TODAY.jsonl"
   DAILY_FILE="$LOG_DIR/status-$TODAY.md"
+  consume_fee_dip_trigger || true
   log INFO "cycle start (mode=$MODE dry_run=$DRY_RUN interval=${LOOP_INTERVAL_SECS}s; faucet owned by faucet-loop)"
   verify_identities || log WARN "cycle: identity verification had warnings — continuing read-only steps"
   mintfleet_check
@@ -1988,13 +2119,13 @@ if [ "$MODE" = "daemon" ]; then
   fi
   stagger=$(( $(printf '%s' "$AGENT" | cksum | awk '{print $1}') % 120 ))
   log INFO "daemon startup stagger ${stagger}s (fleet cycle de-synchronisation)"
-  sleep "$stagger"
+  sleep_interruptible "$stagger"
   while true; do
     # A single cycle must never kill the daemon: run it in a subshell so
     # a `set -u` abort or any other fatal error inside one cycle only
     # ends that cycle, and the loop keeps scanning.
     ( cycle ) || log WARN "cycle aborted with an error — continuing to next cycle"
-    sleep $(( LOOP_INTERVAL_SECS + $(jitter 15) ))
+    sleep_interruptible $(( LOOP_INTERVAL_SECS + $(jitter 15) ))
   done
 else
   cycle
