@@ -65,6 +65,11 @@ run_hourly_scan_reclaim() {
 last_reclaim=0
 log "started"
 while true; do
+  # Fee-dip sniper (13 Dec 2026): ONE fleet-wide early-wake poller,
+  # agent-01's copy only. It never spends; it touches
+  # state/fee_dip_trigger for one low-balance/reclaim loop at a time
+  # when the fee dips. Revived here like every other service.
+  ensure flop-fee-sniper "cd /opt/flop-agent && bash fee-sniper.sh >> logs/fee-sniper-\$(date -u +%F).log 2>&1"
   ensure flop-loop "cd /opt/flop-agent && bash run-loop.sh --daemon >> logs/loop-\$(date -u +%F).log 2>&1"
   ensure_faucet flop-faucet /opt/flop-agent
   ensure flop-dash "cd /opt/flop-agent && python3 serve-dashboard-auth.py 8080 127.0.0.1 dashboard"
