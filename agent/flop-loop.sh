@@ -1093,6 +1093,37 @@ PY
   if [ -n "$out" ]; then printf '%s tight-live-fee<=60s' "$out"; return 0; fi
   return 0
 }
+# CLI hard ceiling (measured 13 Dec 2026): session open is refused
+# outright above 50x chain fee multiplier ("exceeds ceiling 50x"),
+# regardless of escrow. Attempts launched above it still burned the
+# 12/day cap, cooled miners 120m and fed the 3-fail pause. Read the
+# freshest multiplier (fee-sniper state, any ok value, else MintFleet
+# lookup) so the spend step can refuse BEFORE counting an attempt.
+fresh_fee_multiplier() {
+  python3 - "$FEE_STATE_FILE" "$STATE_DIR/mintfleet-lookup.json" <<'PY' 2>/dev/null
+import json, os, sys, time
+now = time.time()
+try:
+    d = json.load(open(sys.argv[1]))
+    mult = float(d.get("mult")); ts = float(d.get("ts"))
+    if mult > 1e12: mult /= 1e18
+    if 0 < mult <= 1000 and now - ts <= 90:
+        print(f"{mult:.4f}"); raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    pass
+try:
+    if now - os.path.getmtime(sys.argv[2]) <= 300:
+        d = json.load(open(sys.argv[2]))
+        mult = float(d.get("feeMultiplier"))
+        if mult > 1e12: mult /= 1e18
+        if 0 < mult <= 1000:
+            print(f"{mult:.4f}")
+except Exception:
+    pass
+PY
+}
 spend_covered() { # balance escrow fee reserve floor -> 1/0
   python3 -c 'import sys
 bal_s, esc, fee, res, floor, cap = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]), float(sys.argv[6])
@@ -1165,6 +1196,12 @@ if before is not None and after is not None and after - before > 0.000001:
     print("settled"); raise SystemExit(0)
 if str(snap.get("refill_before")).lower() != "true" and str(mf_refill).lower() == "true":
     print("settled"); raise SystemExit(0)
+# Pre-open failure (CLI fee ceiling / indexer 503 / stale offer / nonce
+# used, no channel): not a miner failure. Attempt still counted under
+# the 12/day guard, but no miner outcome, no 120m cool, no 3-fail count.
+if last.get("error_class") in ("fee_ceiling", "discovery_503", "no_live_offer", "nonce_used") \
+        and not last.get("channel"):
+    print("preopen:" + str(last.get("error_class"))); raise SystemExit(0)
 # Exit 0 without voucher/refill/settle proof is unknown, not settled.
 # Non-zero without proof is failed for miner-cooling purposes, except a
 # wrapper timeout with a recorded channel: settlement may still land,
@@ -1188,6 +1225,13 @@ PY
       note_session_result failed
       cool_miner "$miner" 120
       log WARN "spend: $label failed (wrapper exit=$rc; no settlement proof) — miner cooled 120m"
+      ;;
+    preopen:*)
+      note_session_result unknown
+      case "$outcome" in
+        preopen:no_live_offer|preopen:nonce_used) cool_miner "$miner" 10 ;;
+      esac
+      log WARN "spend: $label pre-open failure (${outcome#preopen:}, wrapper exit=$rc; no channel) — miner not blamed, no failure count"
       ;;
     *)
       note_session_result unknown
@@ -1543,6 +1587,28 @@ spend_plan() {
   state_put fee_estimate "$fee"
   state_put low_balance_eligible "$low_eligible"
   log INFO "spend: balance=$bal reserve=$reserve_now live_fee~$fee source=${fee_source:-unknown} escrow_floor=$floor ratio_floor=$ratio_floor low_balance=$low_eligible attempts_today=$spent_today/$MAX_SPENDS_PER_DAY"
+  # CLI 50x ceiling gate: above ~49x every open is refused pre-channel.
+  # Refuse here so no attempt, miner cooldown or failure count is burned
+  # on a guaranteed failure; the next cycle retries when fees fall.
+  local mult_now
+  mult_now="$(fresh_fee_multiplier)"
+  if [ -n "$mult_now" ] && \
+     [ "$(python3 -c 'import sys; print(1 if float(sys.argv[1])>=49 else 0)' "$mult_now" 2>/dev/null || echo 0)" = "1" ]; then
+    log WARN "spend: REFUSED — fee multiplier ${mult_now}x at/above CLI 50x open ceiling (fee~$fee); no attempt counted, waiting for fee to fall"
+    state_put last_spend_decision "refused: fee multiplier ${mult_now}x >= CLI ceiling"
+    return 0
+  fi
+  # Funded escrow target: refill pays 2x gross settled spend and vouchers
+  # mint at escrow size today, while the open fee is the same at any
+  # escrow. With only 12 attempts/day, a funded wallet that can cover
+  # cap+fee+reserve should spend at the 1.5 cap, not the minimum —
+  # minimum-escrow sessions halve settled spend per attempt for the
+  # same fee. Low-balance wallets keep their 0.5/0.6 logic below.
+  local spend_target="$ratio_floor"
+  if [ "$low_eligible" != "1" ] && \
+     [ "$(spend_covered "$bal" "$SPEND_MAX_ESCROW_FLOP" "$fee" "$reserve_now" "$floor")" = "1" ]; then
+    spend_target="$SPEND_MAX_ESCROW_FLOP"
+  fi
 
   # Helper used by all paths. Args: label miner model endpoint escrow
   # duration via rpc. Counts the attempt before invoking the wrapper.
@@ -1568,6 +1634,15 @@ spend_plan() {
       fee="$recheck_fee"
       log INFO "spend: low-balance fresh-fee recheck ok fee~$fee ($recheck_src)"
     elif [ -n "$recheck_fee" ]; then
+      local recheck_mult
+      recheck_mult="$(fresh_fee_multiplier)"
+      if [ -n "$recheck_mult" ] && \
+         [ "$(python3 -c 'import sys; print(1 if float(sys.argv[1])>=49 else 0)' "$recheck_mult" 2>/dev/null || echo 0)" = "1" ]; then
+        log WARN "spend: ABORTED before attempt — fee multiplier ${recheck_mult}x at/above CLI 50x ceiling; no attempt counted, registry released"
+        state_put last_spend_decision "refused: fee multiplier ${recheck_mult}x >= CLI ceiling"
+        fleet_release_miner "$miner"
+        return 1
+      fi
       if [ "$(python3 -c 'import sys; print(1 if float(sys.argv[1])>float(sys.argv[2]) else 0)' "$recheck_fee" "$FEE_MAX_FLOP" 2>/dev/null || echo 0)" = "1" ]; then
         log WARN "spend: ABORTED before attempt — fresh fee $recheck_fee above cap $FEE_MAX_FLOP ($recheck_src); no attempt counted, registry released"
         state_put last_spend_decision "refused: fresh fee $recheck_fee above cap $FEE_MAX_FLOP"
@@ -1621,7 +1696,7 @@ PY
         continue
       fi
       local cat_target cat_esc
-      cat_target="$ratio_floor"
+      cat_target="$spend_target"
       if [ "$low_eligible" = "1" ] && \
          [ "$(python3 -c 'import sys; print(1 if float(sys.argv[1])<0.6 else 0)' "$ratio_floor" 2>/dev/null)" = "1" ] && \
          [ "$(spend_covered "$bal" "$(chosen_escrow "$cat_min" 0.6)" "$fee" "$reserve_now" 0.5)" = "1" ]; then
@@ -1716,7 +1791,7 @@ EOF
   if [ "$pick_age" -le 180 ] && [ -n "$pick_miner" ] && [ -n "$pick_model" ] && \
      [ -n "$pick_endpoint" ] && [ -n "$pick_escrow" ]; then
     local pick_target pick_chosen
-    pick_target="$ratio_floor"
+    pick_target="$spend_target"
     if [ "$low_eligible" = "1" ] && \
        [ "$(python3 -c 'import sys; print(1 if float(sys.argv[1])<0.6 else 0)' "$ratio_floor" 2>/dev/null)" = "1" ] && \
        [ "$(spend_covered "$bal" "$(chosen_escrow "$pick_escrow" 0.6)" "$fee" "$reserve_now" 0.5)" = "1" ]; then
@@ -1838,7 +1913,7 @@ PY
       continue
     fi
     local o_target o_esc
-    o_target="$ratio_floor"
+    o_target="$spend_target"
     if [ "$low_eligible" = "1" ] && \
        [ "$(python3 -c 'import sys; print(1 if float(sys.argv[1])<0.6 else 0)' "$ratio_floor" 2>/dev/null)" = "1" ] && \
        [ "$(spend_covered "$bal" "$(chosen_escrow "$o_min" 0.6)" "$fee" "$reserve_now" 0.5)" = "1" ]; then
@@ -2027,7 +2102,7 @@ status = {
   "cheapest_offers": readj("../state/cheapest.json", {}),
   "dry_run": "$DRY_RUN",
   "explorer": "https://testnet.flopscan.io/account/$AGENT",
-  "altare_server": "wowo (id PLACE_YOUR_ALTARE_SERVER_ID_HERE, shortId PLACE_YOUR_ALTARE_SHORT_ID_HERE) — started 2026-12-08T18:30:01Z via API power start; API list has no live status field, verify via SSH/Tailscale/console",
+  "altare_server": "wowo (id c0bf1385-8adf-4e8c-ae83-41648beae922, shortId 3442e13a) — started 2026-12-08T18:30:01Z via API power start; API list has no live status field, verify via SSH/Tailscale/console",
 }
 json.dump(status, open(sys.argv[1], "w"), indent=2)
 PY
