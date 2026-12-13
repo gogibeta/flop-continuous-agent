@@ -521,24 +521,57 @@ except Exception: print("")' "$STATE_DIR/faucet_claim.json" 2>/dev/null || echo 
 # is usable by choosing a higher escrow (normal 0.6, low-balance 0.5);
 # miner_paid is 85% of escrow, so 0.5 escrow is the exact refill gate.
 offer_scan() {
-  local fm mb pick
+  local fm pick mb_pages mb_page mb_offset miners catalog_miners
   fm="$(fetch_json "https://flopmesh.com/api/session-offers")"
-  mb="$(fetch_json "https://mailbox.testnet.flop.network/api/session-offers")"
+  # Mailbox defaults to newest 20 of ~8.9k offers. That tiny window made
+  # almost every flopmesh candidate look absent from the binding index.
+  # Fetch three 100-row pages; live CLI lookup still revalidates terms.
+  mb_pages=""
+  for mb_offset in 0 100 200; do
+    mb_page="$(fetch_json "https://mailbox.testnet.flop.network/api/session-offers?limit=100&offset=$mb_offset")"
+    if printf '%s' "$mb_page" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d.get("data"),list)' 2>/dev/null; then
+      mb_pages="${mb_pages}${mb_page}
+"
+    fi
+  done
+  miners="$(fetch_json "https://flopmesh.com/api/miners")"
+  # Catalog miner endpoints let mailbox-only signed offers become usable
+  # candidates. Cache 30m per agent; endpoint/model are discovery hints,
+  # while probe + live mailbox offer remain binding before spend.
+  if [ ! -f "$STATE_DIR/catalog-miners.json" ] || [ -n "$(find "$STATE_DIR/catalog-miners.json" -mmin +30 -print 2>/dev/null)" ]; then
+    catalog_miners="$(fetch_json "https://flop-catalog.firstset.xyz/v1/miners")"
+    if printf '%s' "$catalog_miners" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d.get("miners"),list)' 2>/dev/null; then
+      printf '%s' "$catalog_miners" > "$STATE_DIR/.catalog-miners.tmp.$$" && mv "$STATE_DIR/.catalog-miners.tmp.$$" "$STATE_DIR/catalog-miners.json"
+    fi
+  fi
   pick="$(curl -fsS --max-time 20 -H "User-Agent: Mozilla/5.0" "https://live.138-201-203-184.sslip.io/pick?model=qwen/qwen3-4b&flop=1" 2>/dev/null || echo "")"
   # Only replace snapshots with valid JSON; a flap keeps last-good data,
   # and every spend still revalidates live terms before opening.
   printf '%s' "$fm" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d,(dict,list))' 2>/dev/null \
     && printf '%s' "$fm" > "$STATE_DIR/.flopmesh-offers.tmp.$$" && mv "$STATE_DIR/.flopmesh-offers.tmp.$$" "$STATE_DIR/flopmesh-offers.json"
-  printf '%s' "$mb" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d,(dict,list))' 2>/dev/null \
-    && printf '%s' "$mb" > "$STATE_DIR/.mailbox-offers.tmp.$$" && mv "$STATE_DIR/.mailbox-offers.tmp.$$" "$STATE_DIR/mailbox-offers.json"
+  if [ -n "$mb_pages" ]; then
+    printf '%s' "$mb_pages" | python3 -c 'import json,sys
+rows=[]; pagination=None
+for line in sys.stdin:
+ line=line.strip()
+ if not line: continue
+ d=json.loads(line); rows.extend(d.get("data") or []); pagination=d.get("pagination") or pagination
+print(json.dumps({"data":rows,"pagination":pagination}))' > "$STATE_DIR/.mailbox-offers.tmp.$$" \
+      && mv "$STATE_DIR/.mailbox-offers.tmp.$$" "$STATE_DIR/mailbox-offers.json"
+  fi
+  printf '%s' "$miners" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d.get("data"),list)' 2>/dev/null \
+    && printf '%s' "$miners" > "$STATE_DIR/.flopmesh-miners.tmp.$$" && mv "$STATE_DIR/.flopmesh-miners.tmp.$$" "$STATE_DIR/flopmesh-miners.json"
   if printf '%s' "$pick" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("miner") and d.get("endpoint") and d.get("model")' 2>/dev/null; then
     printf '%s' "$pick" > "$STATE_DIR/.live-pick.tmp.$$" && mv "$STATE_DIR/.live-pick.tmp.$$" "$STATE_DIR/live-pick.json"
   fi
   python3 - "$STATE_DIR/flopmesh-offers.json" "$STATE_DIR/mailbox-offers.json" \
-    "$SPEND_MAX_ESCROW_FLOP" "$STATE_DIR/cheapest.json" <<'PY' 2>/dev/null || \
+    "$SPEND_MAX_ESCROW_FLOP" "$STATE_DIR/cheapest.json" \
+    "$STATE_DIR/flopmesh-miners.json" "$STATE_DIR/catalog-miners.json" <<'PY' 2>/dev/null || \
     echo '{"cheapest_le_cap":[],"force_candidates":[],"error":"offer merge failed"}' > "$STATE_DIR/cheapest.json"
 import json, os, sys, time
 fm_path, mb_path, cap, dst = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
+fm_miners_path = sys.argv[5] if len(sys.argv) > 5 else ""
+catalog_miners_path = sys.argv[6] if len(sys.argv) > 6 else ""
 now = time.time()
 
 def rows(path):
@@ -565,6 +598,36 @@ def dur_s(v):
 fm_rows, mb_rows = rows(fm_path), rows(mb_path)
 hash_slug = {}
 miner_endpoint = {}
+miner_slug = {}
+# Catalog endpoints first (broadest discovery), flopmesh miners/offers
+# override below because they are fresher for their own fleet.
+try:
+    catalog = json.load(open(catalog_miners_path)).get("miners") or []
+except Exception:
+    catalog = []
+for c in catalog:
+    miner = c.get("account") or ""
+    if not miner:
+        continue
+    if c.get("modelHash") and c.get("model"):
+        hash_slug[c["modelHash"]] = c["model"]
+    for e in c.get("endpoints") or []:
+        if e.get("origin") and e.get("status") == "ok":
+            miner_endpoint[miner] = e["origin"]
+            miner_slug[miner] = e.get("model") or c.get("model") or ""
+            break
+try:
+    flopmesh_miners = json.load(open(fm_miners_path)).get("data") or []
+except Exception:
+    flopmesh_miners = []
+for m in flopmesh_miners:
+    miner = m.get("miner") or ""
+    if miner and m.get("endpoint"):
+        miner_endpoint[miner] = m["endpoint"]
+    if miner and m.get("model"):
+        miner_slug[miner] = m["model"]
+    if m.get("modelHash") and m.get("model"):
+        hash_slug[m["modelHash"]] = m["model"]
 for o in fm_rows:
     inner = o.get("offer") or {}
     slug = o.get("model_slug") or o.get("model") or inner.get("model") or ""
@@ -574,6 +637,8 @@ for o in fm_rows:
     miner = inner.get("miner") or o.get("miner") or ""
     if miner and o.get("endpoint"):
         miner_endpoint[miner] = o["endpoint"]
+    if miner and slug:
+        miner_slug[miner] = slug
 # Known live 14B hash; flopmesh hash->slug mapping above is primary.
 hash_slug.setdefault("0x4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce", "qwen/qwen3-14b")
 
@@ -587,7 +652,14 @@ for o in mb_rows:
 def enrich(cand):
     miner = cand["miner"]
     best = None
-    for o in mailbox_by_miner.get(miner, []):
+    best_key = None
+    mailbox_rows = mailbox_by_miner.get(miner, [])
+    if cand.get("modelHash"):
+        matching = [o for o in mailbox_rows
+                    if ((o.get("offer") or {}).get("modelHash") or o.get("modelHash") or "") == cand["modelHash"]]
+        if matching:
+            mailbox_rows = matching
+    for o in mailbox_rows:
         inner = o.get("offer") or {}
         facts = o.get("onChainFacts") or {}
         rel = facts.get("reliability") or {}
@@ -607,8 +679,15 @@ def enrich(cand):
             "mailboxMaxDuration": dur_s(inner.get("maxDuration")),
             "modelHash": inner.get("modelHash") or "",
         }
-        if best is None or (item["settleRate"] or 0) > (best["settleRate"] or 0):
+        usable = item["mailboxMinEscrow"] <= cap and item["mailboxMaxDuration"] >= 600
+        key = (0 if usable else 1,
+               0 if item["mailboxMaxDuration"] >= 1200 else 1,
+               item["mailboxMinEscrow"],
+               -(item["settleRate"] or 0),
+               -(item["recentPaidAt"] or 0))
+        if best is None or key < best_key:
             best = item
+            best_key = key
     cand["mailboxPresent"] = bool(best)
     if best:
         cand.update(best)
@@ -617,8 +696,8 @@ def enrich(cand):
             # the cheaper flopmesh snapshot, decides spendability.
             cand["minEscrow"] = best["mailboxMinEscrow"]
         if best["mailboxMaxDuration"]:
-            cand["maxDuration"] = max(cand["maxDuration"], best["mailboxMaxDuration"])
-        if best["modelHash"] and not cand.get("modelHash"):
+            cand["maxDuration"] = best["mailboxMaxDuration"]
+        if best["modelHash"]:
             cand["modelHash"] = best["modelHash"]
     cand["chosenEscrowNormal"] = round(max(0.6, cand["minEscrow"]), 6)
     cand["chosenEscrowLow"] = round(max(0.5, cand["minEscrow"]), 6)
@@ -631,7 +710,7 @@ def add(o, source):
     if not miner:
         return
     h = inner.get("modelHash") or o.get("modelHash") or ""
-    slug = o.get("model_slug") or o.get("model") or inner.get("model") or hash_slug.get(h, "")
+    slug = o.get("model_slug") or o.get("model") or inner.get("model") or hash_slug.get(h, "") or miner_slug.get(miner, "")
     endpoint = o.get("endpoint") or miner_endpoint.get(miner, "")
     venue = o.get("venue")
     if not endpoint and isinstance(venue, str) and venue.startswith("https://"):
@@ -677,9 +756,9 @@ rout = list(cands.values())
 def sort_key(x):
     recent_fresh = 0 if x.get("recentPaidAt") and now - x["recentPaidAt"] <= 1800 else 1
     return (
+        0 if x.get("mailboxPresent") else 1,
         0 if x["maxDuration"] >= 1200 else 1,
         0 if "14b" in x["model_slug"].lower() else 1,
-        0 if x.get("mailboxPresent") else 1,
         recent_fresh,
         -(x.get("settleRate") or 0),
         x["chosenEscrowNormal"],
