@@ -63,7 +63,7 @@
 #   ./flop-loop.sh --once [--dry-run]        one cycle, then exit
 #   ./flop-loop.sh --daemon [--dry-run]      repeat every LOOP_INTERVAL_SECS
 #   DRY_RUN=1 ./flop-loop.sh --once
-#   CONFIRM_SPEND=yes SPEND_MAX_ESCROW_FLOP=1.5 ./flop-loop.sh --once
+#   CONFIRM_SPEND=yes SPEND_MAX_ESCROW_FLOP=2.5 ./flop-loop.sh --once
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FLOP_DIR="${FLOP_DIR:-$HOME/workspace/flop-testnet}"
@@ -101,14 +101,20 @@ if [ -n "${LOOP_INTERVAL_MINUTES:-}" ]; then LOOP_INTERVAL_SECS=$(( LOOP_INTERVA
 FAUCET_GRANT_COOLDOWN_SECS="${FAUCET_GRANT_COOLDOWN_SECS:-300}"
 FAUCET_TRY_INTERVAL_SECS="${FAUCET_TRY_INTERVAL_SECS:-60}"
 FAUCET_JITTER_SECS="${FAUCET_JITTER_SECS:-30}"
-SPEND_MAX_ESCROW_FLOP="${SPEND_MAX_ESCROW_FLOP:-1.5}"
-# Escrow cap 1.5 (was 2.5): under the new voucher formula (9 Dec 2026,
-# vouchers = min(escrow, G_n x 2e-8)) escrow above a session's compute
-# value is wasted — a 0.9 FLOP session delivers the same compute as a
-# 2.5 FLOP one. The refill safe floor is 0.6 escrow (miner receives
-# 85% of escrow; gate is 0.425-0.5 miner-received) — the loop prefers
-# offers >= 0.6 (see cheapest.json sort) and the catalog picker enforces
-# the floor. Never below 0.6.
+SPEND_MAX_ESCROW_FLOP="${SPEND_MAX_ESCROW_FLOP:-2.5}"
+# Escrow cap 2.5 (user-approved 14 Dec 2026, MISTAKES #56; was 1.5
+# since 10 Dec, 2.5 before that). Refill pays 2x gross settled spend
+# and vouchers mint at escrow size today, while the open fee is the
+# same at any escrow — at cap 1.5 x 12 attempts/day refill 30-40 was
+# mathematically near-impossible (needs 15-20 settled/day). Cap 2.5
+# + 24 attempts/day (below) makes refill 30 need 6 settles of 24.
+# Caveat kept from the 1.5 era: under the announced voucher formula
+# (9 Dec 2026, vouchers = min(escrow, G_n x fixed price)) escrow
+# above a session's compute value may recount lower; refill gain is
+# certain, voucher gain is conditional. The refill safe floor is
+# 0.6 escrow (miner receives 85% of escrow; gate is 0.425
+# miner-received) — never below 0.6 on the funded path; the
+# low-balance bootstrap floor stays exactly 0.5 (below).
 SPEND_METHOD="${SPEND_METHOD:-offer}"
 FEE_MAX_FLOP="${FEE_MAX_FLOP:-1.0}"
 # Anti-herding (MISTAKES #52, 13 Dec 2026): all 10 fleet agents were
@@ -143,15 +149,16 @@ MIN_FREE_RESERVE_FLOP="${MIN_FREE_RESERVE_FLOP:-1.2}"
 effective_reserve() { # $1 = balance
   python3 -c 'import sys; bal=float(sys.argv[1]) if sys.argv[1] not in ("","unknown") else 0; res=float(sys.argv[2]); print(0.05 if bal < 3 else res)' "$1" "$MIN_FREE_RESERVE_FLOP" 2>/dev/null || echo "$MIN_FREE_RESERVE_FLOP"
 }
-# Daily voucher-session guard: TWELVE per UTC day (raised 2 -> 12 on
-# 10 Dec 2026 per the user's "do it all — max earning"). The user set
-# 12 on the box twice themselves (12:11 and ~21:00 IST) and confirmed
-# max-earn; the balance+reserve pre-check below is what makes a high
-# cap safe — the loop refuses whenever balance cannot cover
-# escrow + fee + 1.2 reserve, so the cap cannot drain the wallet.
-# The pre-check must NEVER be removed (a box edit did so on 10 Dec and
-# broke offer picking). Lower only with the user's yes.
-MAX_SPENDS_PER_DAY="${MAX_SPENDS_PER_DAY:-12}"
+# Daily voucher-session guard: TWENTY-FOUR per UTC day (user-approved
+# 14 Dec 2026, MISTAKES #56; raised 2 -> 12 on 10 Dec 2026 per the
+# user's "do it all — max earning", 12 -> 24 with the escrow cap
+# 1.5 -> 2.5 so refill 30 needs 6 settles of 24 attempts). The
+# balance+reserve pre-check below is what makes a high cap safe —
+# the loop refuses whenever balance cannot cover escrow + fee + 1.2
+# reserve, so the cap cannot drain the wallet. The pre-check must
+# NEVER be removed (a box edit did so on 10 Dec and broke offer
+# picking). Change only with the user's yes.
+MAX_SPENDS_PER_DAY="${MAX_SPENDS_PER_DAY:-24}"
 # Low-balance bootstrap (authorised 13 Dec 2026, one friend first):
 # enabled only by LOW_BALANCE_ENABLED=1 or state/low_balance_enabled.
 # It lowers the caller escrow floor from 0.6 to exactly 0.5 for a
@@ -1096,7 +1103,7 @@ PY
 # CLI hard ceiling (measured 13 Dec 2026): session open is refused
 # outright above 50x chain fee multiplier ("exceeds ceiling 50x"),
 # regardless of escrow. Attempts launched above it still burned the
-# 12/day cap, cooled miners 120m and fed the 3-fail pause. Read the
+# daily cap, cooled miners 120m and fed the 3-fail pause. Read the
 # freshest multiplier (fee-sniper state, any ok value, else MintFleet
 # lookup) so the spend step can refuse BEFORE counting an attempt.
 fresh_fee_multiplier() {
@@ -1143,7 +1150,7 @@ print(max(600, min(1200, d)))' "${1:-1200}" 2>/dev/null || echo 1200
 }
 
 # --- spend attempt accounting + proven outcome ---
-# The 12/day guard counts ATTEMPTS, incremented before the wrapper runs.
+# The 24/day guard counts ATTEMPTS, incremented before the wrapper runs.
 # Counting only exit-0 successes allowed uncapped failed attempts.
 begin_spend_attempt() { # $1=today $2=spent_today $3=label $4=miner $5=escrow
   local today="$1" spent="$2"
@@ -1198,7 +1205,7 @@ if str(snap.get("refill_before")).lower() != "true" and str(mf_refill).lower() =
     print("settled"); raise SystemExit(0)
 # Pre-open failure (CLI fee ceiling / indexer 503 / stale offer / nonce
 # used, no channel): not a miner failure. Attempt still counted under
-# the 12/day guard, but no miner outcome, no 120m cool, no 3-fail count.
+# the daily guard, but no miner outcome, no 120m cool, no 3-fail count.
 if last.get("error_class") in ("fee_ceiling", "discovery_503", "no_live_offer", "nonce_used") \
         and not last.get("channel"):
     print("preopen:" + str(last.get("error_class"))); raise SystemExit(0)
@@ -1577,7 +1584,7 @@ spend_plan() {
      python3 -c 'import sys; b=float(sys.argv[1]); print(1 if 0.49<=b<3 else 0)' "$bal" 2>/dev/null | grep -q '^1$'; then
     low_eligible=1; floor="0.5"
   fi
-  # Fee-ratio floor: at a fee spike, raising escrow within the 1.5 cap
+  # Fee-ratio floor: at a fee spike, raising escrow within the 2.5 cap
   # is how a funded wallet satisfies fee <= 50% escrow. Choosing only
   # the 0.6 floor made every cheap offer fail the ratio gate even when
   # balance easily covered escrow 0.84 at fee 0.42. Low-balance wallets
@@ -1587,6 +1594,29 @@ spend_plan() {
   state_put fee_estimate "$fee"
   state_put low_balance_eligible "$low_eligible"
   log INFO "spend: balance=$bal reserve=$reserve_now live_fee~$fee source=${fee_source:-unknown} escrow_floor=$floor ratio_floor=$ratio_floor low_balance=$low_eligible attempts_today=$spent_today/$MAX_SPENDS_PER_DAY"
+  # Funded escrow target: refill pays 2x gross settled spend and vouchers
+  # mint at escrow size today, while the open fee is the same at any
+  # escrow. A funded wallet should spend at the 2.5 cap, not the
+  # minimum — minimum-escrow sessions halve settled spend per attempt
+  # for the same fee. Partial affordability (MISTAKES #56): a wallet
+  # that cannot cover cap+fee+reserve (e.g. balance 3.79 at fee 0.44)
+  # targets the largest escrow it CAN cover, min(cap, bal-fee-reserve),
+  # instead of collapsing to the ratio floor — never overdrawing the
+  # reserve (spend_covered still re-checks every candidate). If even
+  # the ratio floor is unaffordable the target stays at the ratio
+  # floor and every candidate is skipped honestly. Low-balance
+  # wallets keep their 0.5/0.6 logic below; they never inherit 2.5.
+  local spend_target="$ratio_floor"
+  if [ "$low_eligible" != "1" ]; then
+    spend_target="$(python3 -c 'import sys
+bal, fee, res, cap, ratio = [float(x) for x in sys.argv[1:6]]
+affordable = bal - fee - res
+target = min(cap, affordable)
+print(f"{target:.6f}" if target >= ratio else f"{ratio:.6f}")' \
+      "$bal" "$fee" "$reserve_now" "$SPEND_MAX_ESCROW_FLOP" "$ratio_floor" 2>/dev/null || echo "$ratio_floor")"
+  fi
+  log INFO "spend: escrow_cap=$SPEND_MAX_ESCROW_FLOP spend_target=$spend_target attempts_cap=$MAX_SPENDS_PER_DAY"
+
   # CLI 50x ceiling gate: above ~49x every open is refused pre-channel.
   # Refuse here so no attempt, miner cooldown or failure count is burned
   # on a guaranteed failure; the next cycle retries when fees fall.
@@ -1598,18 +1628,6 @@ spend_plan() {
     state_put last_spend_decision "refused: fee multiplier ${mult_now}x >= CLI ceiling"
     return 0
   fi
-  # Funded escrow target: refill pays 2x gross settled spend and vouchers
-  # mint at escrow size today, while the open fee is the same at any
-  # escrow. With only 12 attempts/day, a funded wallet that can cover
-  # cap+fee+reserve should spend at the 1.5 cap, not the minimum —
-  # minimum-escrow sessions halve settled spend per attempt for the
-  # same fee. Low-balance wallets keep their 0.5/0.6 logic below.
-  local spend_target="$ratio_floor"
-  if [ "$low_eligible" != "1" ] && \
-     [ "$(spend_covered "$bal" "$SPEND_MAX_ESCROW_FLOP" "$fee" "$reserve_now" "$floor")" = "1" ]; then
-    spend_target="$SPEND_MAX_ESCROW_FLOP"
-  fi
-
   # Helper used by all paths. Args: label miner model endpoint escrow
   # duration via rpc. Counts the attempt before invoking the wrapper.
   run_spend_session() {
@@ -2183,7 +2201,7 @@ if [ "$MODE" = "daemon" ]; then
   # Single-instance guard (MISTAKES #51): a restart that does not kill
   # the old daemon first leaves two daemons running concurrently, and
   # their cycles share spend_count_today / consec_failures /
-  # cooled_miners.json with no locking (both can pass the 12/day check
+  # cooled_miners.json with no locking (both can pass the daily check
   # and both invoke the wrapper). Hold an exclusive non-blocking flock
   # on a per-agent lock file for the daemon's lifetime; a second daemon
   # exits immediately instead of overlapping.
