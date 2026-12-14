@@ -3,7 +3,10 @@
 //! migration (documented in README). Atomic writes + lock files.
 use crate::config::AgentConfig;
 use crate::guards::{Attempts, FailTracker, MinerOutcome};
-use crate::util::{atomic_write_str, date_utc, iso_utc, read_trim, FileLock};
+use crate::util::{
+    atomic_write_fast, atomic_write_str, atomic_write_str_fast_if_changed, date_utc, iso_utc,
+    read_trim, FileLock,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,7 +30,25 @@ impl AgentState {
         read_trim(&self.p(name))
     }
     pub fn put(&self, name: &str, value: &str) {
-        let _ = atomic_write_str(&self.p(name), value);
+        // Fsync only state whose loss could double-spend/double-claim:
+        // faucet nonce persisted before POST, attempt counter/date,
+        // egress/blocked bookkeeping. Telemetry (balance, decisions,
+        // mintfleet mirrors) is write-if-changed without fsync.
+        const CRITICAL: [&str; 8] = [
+            "last_faucet_nonce",
+            "spend_count_today",
+            "last_spend_date",
+            "last_spend_started_at",
+            "faucet_egress_key",
+            "faucet_direct_blocked_until",
+            "faucet_blocked_until",
+            "last_grant",
+        ];
+        if CRITICAL.contains(&name) {
+            let _ = atomic_write_str(&self.p(name), value);
+        } else {
+            let _ = atomic_write_str_fast_if_changed(&self.p(name), value);
+        }
     }
     pub fn del(&self, name: &str) {
         let _ = std::fs::remove_file(self.p(name));
@@ -38,7 +59,14 @@ impl AgentState {
             .and_then(|t| serde_json::from_str(&t).ok())
     }
     pub fn put_json(&self, name: &str, v: &Value) {
-        let _ = atomic_write_str(&self.p(name), &v.to_string());
+        // spend_snapshot is the attempt record (fsync); shared offer
+        // snapshots / cheapest / mirrors are telemetry (fast, and
+        // skipped entirely when byte-identical to the last cycle).
+        if name == "spend_snapshot.json" {
+            let _ = atomic_write_str(&self.p(name), &v.to_string());
+        } else {
+            let _ = atomic_write_str_fast_if_changed(&self.p(name), &v.to_string());
+        }
     }
     pub fn balance(&self) -> Option<f64> {
         let b = self.get("balance");
@@ -137,33 +165,40 @@ impl AgentState {
     }
     /// dashboard/status.json — same keys dashboard.py + /api/fleet read.
     pub fn write_status(&self, now: i64, dry_run: bool, cheapest: &Value) {
+        let or_unknown = |name: &str| {
+            let v = self.get(name);
+            if v.is_empty() { "unknown".to_string() } else { v }
+        };
+        let last_faucet = self.get("last_faucet_result");
+        let last_spend = self.get("last_spend_decision");
         let status = json!({
             "generated_utc": iso_utc(now),
             "agent": self.cfg.address,
             "did": self.cfg.did,
-            "balance_flop": if self.get("balance").is_empty() { "unknown".to_string() } else { self.get("balance") },
-            "vouchers_streams_recent": if self.get("vouchers").is_empty() { "unknown".to_string() } else { self.get("vouchers") },
-            "voucher_units": if self.get("voucher_units").is_empty() { "unknown".to_string() } else { self.get("voucher_units") },
+            "balance_flop": or_unknown("balance"),
+            "vouchers_streams_recent": or_unknown("vouchers"),
+            "voucher_units": or_unknown("voucher_units"),
             "voucher_detail": self.get_json("voucher_detail.json").unwrap_or(json!({})),
-            "mintfleet_refill_unlocked": if self.get("mintfleet_refill_unlocked").is_empty() { "unknown".to_string() } else { self.get("mintfleet_refill_unlocked") },
-            "mintfleet_next_action": if self.get("mintfleet_next_action").is_empty() { "unknown".to_string() } else { self.get("mintfleet_next_action") },
-            "balance_source": if self.get("balance_source").is_empty() { "unknown".to_string() } else { self.get("balance_source") },
-            "voucher_source": if self.get("voucher_source").is_empty() { "unknown".to_string() } else { self.get("voucher_source") },
+            "mintfleet_refill_unlocked": or_unknown("mintfleet_refill_unlocked"),
+            "mintfleet_next_action": or_unknown("mintfleet_next_action"),
+            "balance_source": or_unknown("balance_source"),
+            "voucher_source": or_unknown("voucher_source"),
             "last_session": self.get_json("last_session.json").unwrap_or(json!({})),
-            "last_faucet_result": if self.get("last_faucet_result").is_empty() { "never attempted".to_string() } else { self.get("last_faucet_result") },
+            "last_faucet_result": if last_faucet.is_empty() { "never attempted".to_string() } else { last_faucet },
             "next_faucet_window_utc": "dedicated faucet-loop (~30s cadence)",
-            "last_spend_decision": if self.get("last_spend_decision").is_empty() { "none yet".to_string() } else { self.get("last_spend_decision") },
+            "last_spend_decision": if last_spend.is_empty() { "none yet".to_string() } else { last_spend },
             "cheapest_offers": cheapest,
             "dry_run": if dry_run { "1" } else { "0" },
             "explorer": format!("https://testnet.flopscan.io/account/{}", self.cfg.address),
             "engine": "rust-fleetd",
         });
         let path = self.cfg.dash_dir().join("status.json");
-        let _ = atomic_write_str(&path, &serde_json::to_string_pretty(&status).unwrap());
+        let _ = atomic_write_fast(&path, serde_json::to_string_pretty(&status).unwrap().as_bytes());
     }
     pub fn log(&self, level: &str, msg: &str, now: i64) {
-        let line = json!({"ts": iso_utc(now), "level": level, "msg": msg, "agent": self.cfg.label()});
-        println!("{} [{}] {} {}", iso_utc(now), level, self.cfg.label(), msg);
+        let ts = iso_utc(now);
+        let line = json!({"ts": ts, "level": level, "msg": msg, "agent": self.cfg.label()});
+        println!("{} [{}] {} {}", ts, level, self.cfg.label(), msg);
         let path = self
             .cfg
             .log_dir()
