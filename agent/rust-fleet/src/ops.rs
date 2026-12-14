@@ -4,7 +4,7 @@
 use crate::config::FleetConfig;
 use crate::engine::Engine;
 use crate::fee;
-use crate::util::{atomic_write_str, iso_utc, now_epoch, read_trim};
+use crate::util::{atomic_write_str, atomic_write_str_fast_if_changed, iso_utc, now_epoch, read_trim};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -16,13 +16,22 @@ pub struct ServiceCheck {
     pub action: String, // ok | revive | restart-stale | report-only
 }
 pub fn tmux_has_session(name: &str) -> bool {
+    tmux_sessions().iter().any(|s| s == name)
+}
+/// One `tmux list-sessions` spawn per watchdog scan instead of one
+/// has-session spawn per service (23/min in shell mode).
+pub fn tmux_sessions() -> Vec<String> {
     std::process::Command::new("tmux")
-        .args(["has-session", "-t", &format!("={}", name)])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .args(["list-sessions", "-F", "#{session_name}"])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 /// Watchdog decision table (watchdog.sh): faucet heartbeat >600s stale ->
 /// restart faucet only; sniper heartbeat >300s -> restart sniper only;
@@ -55,6 +64,8 @@ pub fn watchdog_decide(
 }
 pub fn watchdog_scan(cfg: &FleetConfig, execute: bool) -> Vec<ServiceCheck> {
     let now = now_epoch();
+    let sessions = tmux_sessions();
+    let has = |name: &str| sessions.iter().any(|s| s == name);
     let mut checks = Vec::new();
     let root = &cfg.root;
     let hb_age = |p: PathBuf| -> i64 {
@@ -74,15 +85,15 @@ pub fn watchdog_scan(cfg: &FleetConfig, execute: bool) -> Vec<ServiceCheck> {
     if std::env::var("FLOP_RUST_MODE").map(|v| v == "1").unwrap_or(false) {
         checks.push(watchdog_decide(
             "flop-rust",
-            tmux_has_session("flop-rust"),
+            has("flop-rust"),
             hb_age(agent01.join("state/fee_sniper_heartbeat")),
             now,
             900,
         ));
-        checks.push(watchdog_decide("flop-dash", tmux_has_session("flop-dash"), 0, now, i64::MAX));
+        checks.push(watchdog_decide("flop-dash", has("flop-dash"), 0, now, i64::MAX));
         checks.push(watchdog_decide(
             "flop-dash-pub",
-            tmux_has_session("flop-dash-pub"),
+            has("flop-dash-pub"),
             0,
             now,
             i64::MAX,
@@ -91,23 +102,23 @@ pub fn watchdog_scan(cfg: &FleetConfig, execute: bool) -> Vec<ServiceCheck> {
     }
     checks.push(watchdog_decide(
         "flop-fee-sniper",
-        tmux_has_session("flop-fee-sniper"),
+        has("flop-fee-sniper"),
         hb_age(agent01.join("state/fee_sniper_heartbeat")),
         now,
         300,
     ));
-    checks.push(watchdog_decide("flop-loop", tmux_has_session("flop-loop"), 0, now, i64::MAX));
+    checks.push(watchdog_decide("flop-loop", has("flop-loop"), 0, now, i64::MAX));
     checks.push(watchdog_decide(
         "flop-faucet",
-        tmux_has_session("flop-faucet"),
+        has("flop-faucet"),
         hb_age(agent01.join("state/faucet_loop_active")),
         now,
         600,
     ));
-    checks.push(watchdog_decide("flop-dash", tmux_has_session("flop-dash"), 0, now, i64::MAX));
+    checks.push(watchdog_decide("flop-dash", has("flop-dash"), 0, now, i64::MAX));
     checks.push(watchdog_decide(
         "flop-dash-pub",
-        tmux_has_session("flop-dash-pub"),
+        has("flop-dash-pub"),
         0,
         now,
         i64::MAX,
@@ -116,14 +127,14 @@ pub fn watchdog_scan(cfg: &FleetConfig, execute: bool) -> Vec<ServiceCheck> {
         let dir = FleetConfig::agent_dir(root, n);
         checks.push(watchdog_decide(
             &format!("flop-loop-{:02}", n),
-            tmux_has_session(&format!("flop-loop-{:02}", n)),
+            has(&format!("flop-loop-{:02}", n)),
             0,
             now,
             i64::MAX,
         ));
         checks.push(watchdog_decide(
             &format!("flop-faucet-{:02}", n),
-            tmux_has_session(&format!("flop-faucet-{:02}", n)),
+            has(&format!("flop-faucet-{:02}", n)),
             hb_age(dir.join("state/faucet_loop_active")),
             now,
             600,
@@ -315,11 +326,12 @@ pub fn sniper_poll(engine: &Engine, state: &mut SniperState, write_triggers: boo
     });
     if write_triggers || cfg.staging {
         // staging writes only inside the staging root
-        let _ = atomic_write_str(&cfg.fee_state_path(), &state_json.to_string());
+        let _ = atomic_write_str_fast_if_changed(&cfg.fee_state_path(), &state_json.to_string());
         if let Some(a) = &agent01 {
-            let _ = atomic_write_str(
+            // heartbeat: mtime is the signal, always rewrite (fast, no fsync)
+            let _ = crate::util::atomic_write_fast(
                 &a.state_dir().join("fee_sniper_heartbeat"),
-                &now.to_string(),
+                now.to_string().as_bytes(),
             );
         }
     }
@@ -507,6 +519,18 @@ fn any_trigger_outstanding(cfg: &FleetConfig, now: i64) -> String {
 
 /// Hourly scan+reclaim schedule (master watchdog): last=0 runs
 /// immediately at startup, then every 3600s.
+/// Hourly scan+reclaim spawns 20 Node bridges. At fee multiplier
+/// >45 the reclaim fee alone exceeds every agent's reclaim budget
+/// cap, so a full scan can only report submitted=0: run it at most
+/// every 6h in that regime (stranded-channel discovery delay only;
+/// per-cycle reclaim for known channels is unaffected, and the
+/// sniper reclaim-wake zone is <=5.5x). At <=45x hourly as before.
+pub fn hourly_scan_due(mult: Option<f64>, last_full_scan: i64, now: i64) -> bool {
+    match mult {
+        Some(m) if m > 45.0 => now - last_full_scan >= 6 * 3600,
+        _ => true,
+    }
+}
 pub fn hourly_due(last_run: i64, now: i64) -> bool {
     last_run == 0 || now - last_run >= 3600
 }
@@ -555,5 +579,10 @@ mod tests {
         assert!(hourly_due(0, 1_000_000), "immediate at startup");
         assert!(!hourly_due(1_000_000, 1_000_000 + 3599));
         assert!(hourly_due(1_000_000, 1_000_000 + 3600));
+        assert!(hourly_scan_due(Some(90.0), 0, 1_000_000), "first scan runs");
+        assert!(!hourly_scan_due(Some(90.0), 1_000_000, 1_000_000 + 3600));
+        assert!(hourly_scan_due(Some(90.0), 1_000_000, 1_000_000 + 6 * 3600));
+        assert!(hourly_scan_due(Some(30.0), 1_000_000, 1_000_000 + 60));
+        assert!(hourly_scan_due(None, 1_000_000, 1_000_000 + 60), "unknown fee: run");
     }
 }
