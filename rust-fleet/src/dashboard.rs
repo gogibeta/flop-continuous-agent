@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct DashboardConfig {
@@ -104,6 +106,43 @@ fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// /api/live is polled every ~5s by the browser but each build spawns
+/// 2 curl subprocesses (flopscan + MintFleet). Cache 20s single-flight
+/// per process: dashboard freshness only, no earning path reads this.
+pub fn build_live_payload_cached(cfg: &DashboardConfig, now: i64) -> Value {
+    static CACHE: OnceLock<Mutex<Option<(Instant, String, Value)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let key = format!("{}:{}", cfg.staging, cfg.agent01_address);
+    {
+        let guard = cache.lock().unwrap();
+        if let Some((t, k, v)) = guard.as_ref() {
+            if *k == key && t.elapsed() < Duration::from_secs(20) {
+                return v.clone();
+            }
+        }
+    }
+    let v = build_live_payload(cfg, now);
+    *cache.lock().unwrap() = Some((Instant::now(), key, v.clone()));
+    v
+}
+
+/// /api/fleet parses 10 status.json per hit; cache 5s per process.
+pub fn build_fleet_payload_cached(root: &Path, now: i64) -> Value {
+    static CACHE: OnceLock<Mutex<Option<(Instant, PathBuf, Value)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap();
+        if let Some((t, r, v)) = guard.as_ref() {
+            if r == root && t.elapsed() < Duration::from_secs(5) {
+                return v.clone();
+            }
+        }
+    }
+    let v = build_fleet_payload(root, now);
+    *cache.lock().unwrap() = Some((Instant::now(), root.to_path_buf(), v.clone()));
+    v
+}
+
 pub fn build_live_payload(cfg: &DashboardConfig, now: i64) -> Value {
     let mut bal: Option<f64> = None;
     let mut bal_src: Option<&str> = None;
@@ -177,17 +216,7 @@ pub fn build_live_payload(cfg: &DashboardConfig, now: i64) -> Value {
 
 pub fn build_logs_payload(agent01_dir: &Path, now: i64) -> Value {
     let day = crate::util::date_utc(now);
-    let tail = |p: PathBuf, n: usize| -> Vec<String> {
-        std::fs::read_to_string(p)
-            .map(|t| {
-                let lines: Vec<&str> = t.lines().collect();
-                lines[lines.len().saturating_sub(n)..]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let tail = |p: PathBuf, n: usize| -> Vec<String> { tail_lines(&p, n) };
     json!({
         "ts": now, "date": day,
         "state": {
@@ -203,6 +232,34 @@ pub fn build_logs_payload(agent01_dir: &Path, now: i64) -> Value {
             "reclaim": tail(agent01_dir.join(format!("logs/reclaim-{}.log", day)), 150),
         }
     })
+}
+
+/// Last n lines reading only the file tail (day logs grow to MBs;
+/// /api/logs previously read 4 whole files per hit).
+pub fn tail_lines(path: &Path, n: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(512 * 1024);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0); // partial first line
+    }
+    lines[lines.len().saturating_sub(n)..]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 fn esc(s: &str) -> String {
@@ -335,11 +392,11 @@ fn handle(
     let now = now_epoch();
     match path {
         "/api/live" => {
-            let body = build_live_payload(cfg, now).to_string();
+            let body = build_live_payload_cached(cfg, now).to_string();
             respond(stream, 200, "application/json; charset=utf-8", body.as_bytes(), "")
         }
         "/api/fleet" => {
-            let body = build_fleet_payload(&cfg.root, now).to_string();
+            let body = build_fleet_payload_cached(&cfg.root, now).to_string();
             respond(stream, 200, "application/json; charset=utf-8", body.as_bytes(), "")
         }
         "/api/logs" => {
@@ -401,6 +458,21 @@ mod tests {
         assert_eq!(p["total_balance"], 21.0);
         assert_eq!(p["total_vouchers"], 5.0);
         assert_eq!(p["agents"].as_array().unwrap().len(), 10);
+    }
+    #[test]
+    fn tail_lines_reads_only_tail() {
+        let dir = std::env::temp_dir().join(format!("flop-tail-test-{}", crate::util::rand_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("day.log");
+        let mut text = String::new();
+        for i in 0..5000 {
+            text.push_str(&format!("line-{:05} {}\n", i, "x".repeat(120)));
+        }
+        std::fs::write(&p, text).unwrap();
+        let tail = tail_lines(&p, 3);
+        assert_eq!(tail.len(), 3);
+        assert!(tail[2].starts_with("line-04999"), "{}", tail[2]);
+        assert!(tail_lines(&dir.join("missing.log"), 3).is_empty());
     }
     #[test]
     fn index_has_11_tabs() {
