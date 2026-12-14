@@ -1,10 +1,21 @@
-# flop-fleetd — Rust fleet daemon (staging/parity)
+# flop-fleetd — Rust fleet daemon (LIVE on wowo since 14 Dec 2026)
 
 Single-binary Rust port of the shell master fleet (`flop-loop.sh` +
 `faucet-loop.sh` + `fee-sniper.sh` + `watchdog.sh` + dashboard), built
-14 Dec 2026. **Scope: staging/parity only for the earning path.** Do NOT
-switch agent-01/06 or the live fleet earning path to Rust without explicit
-user approval after A/B proof. Nothing here has been deployed to wowo.
+14 Dec 2026. **Scope: live fleet daemon on wowo** (user-authorised
+14 Dec 13:56 IST, conditional on perfect Instabox retest — passed
+16/16, simulate 50/50 refusals). Layout: tmux `flop-rust`
+(`run --root /opt --confirm-spend`, CONFIRM_SPEND=yes), `flop-dash`
+(dashboard 8080/127.0.0.1), `flop-dash-pub` (27117/0.0.0.0),
+`flop-watchdog` (`watchdog --execute` with `FLOP_RUST_MODE=1`, revives
+Rust sessions only — shell-mode watchdog would revive shell daemons
+against Rust flocks, never run it against the Rust fleet), plus
+tailscaled = 5 tmux. Binary + `start-rust.sh` / `migrate-to-rust.sh` /
+`rollback-to-shell.sh` in `/opt/flop-rust/` on the box. Guards unchanged
+(24/day, cap 2.5, reserve 1.2/0.05, fee 1.0, ratio 50%, 49x ceiling,
+low 0.5/0.6 + #58). Settle proof pending: migration happened at fee
+~92x, all cycles correctly refused with zero attempts burned; first
+settled session under Rust still to be observed when fee <49x.
 
 ## Source snapshot (rebase record)
 
@@ -40,7 +51,7 @@ export RUSTUP_HOME=$HOME/workspace/tools/rust/rustup
 export CARGO_HOME=$HOME/workspace/tools/rust/cargo
 export PATH=$CARGO_HOME/bin:$PATH
 cd ~/workspace/flop-testnet/rust-fleet
-cargo test --release                                   # 39 unit + 2 integration
+cargo test --release                                   # 49 unit + 5 integration
 cargo build --release                                  # glibc dynamic, 1.0 MB
 cargo build --release --target x86_64-unknown-linux-musl  # static-pie, 1.2 MB
 ```
@@ -53,7 +64,7 @@ dashboard hash format. HTTPS/proxy transport is a `curl` subprocess
 never argv/logs) — see gaps.
 
 Binary: musl build is `static-pie linked`, `ldd` = "statically linked",
-1.2 MB stripped. glibc build links only `libc.so.6` + `libgcc_s.so.1`.
+1.3 MB stripped. glibc build links only `libc.so.6` + `libgcc_s.so.1`.
 
 ## Run (staging first, always)
 
@@ -66,6 +77,7 @@ $BIN dashboard --staging --root /path/to/staging-root --port 18080
 $BIN fee-sniper --once --staging --root /path/to/staging-root
 $BIN watchdog --once --staging --root /path/to/staging-root   # report-only
 $BIN reclaim --agent 2 --dry-run --staging --root /path/to/staging-root
+$BIN reclaim --hourly --dry-run --staging --root /path/to/staging-root
 $BIN run --staging --root /path/to/staging-root --no-spend --cycles 1
 ```
 
@@ -96,8 +108,11 @@ shell and Rust can read each other's state during A/B.
   ×1.02, stale fails closed), fresh recheck ≤60s, multiplier ≤90s,
   sniper evaluation (2 sources agree ≤20%, stale 90s, mult>45 fail-closed,
   dip ≤0.24, episode hysteresis 0.29, reclaim threshold clamp).
-- `src/candidates.rs` — mailbox/flopmesh merge + endpoint discovery,
-  funded/low sorts, gates, live-offer best pick, catalog 14B choices.
+- `src/candidates.rs` — mailbox/flopmesh/catalog-miner merge + endpoint
+  discovery (catalog first, flopmesh overrides), master funded/low
+  sorts + top-30 truncation, gates, live-offer best pick, catalog 14B
+  pick+fallbacks parser, live-pick force parser/busy thresholds,
+  mailbox-presence + modelHash resolution.
 - `src/faucet.rs` — pure claim state machine: `parseOutcome` port,
   nonce/egress decisions (queue-busy same nonce+egress, daily-cap keep,
   terminal fresh, receipt poll, sticky egress wait, only `ip_*` 429
@@ -107,28 +122,46 @@ shell and Rust can read each other's state during A/B.
   concurrent/distinct miner, TTL 1900s, corrupt quarantine, fail-closed.
 - `src/http.rs` — curl transport + fixture transport + shared
   single-flight TTL cache (one fee + one mailbox snapshot fleet-wide).
-- `src/engine.rs` — per-agent cycle, spend plan (guard order = master),
-  faucet driver, reclaim driver; session/claim/reclaim execute through
-  Node bridges (`run-settled-session.sh`, `claim-async-faucet.mjs`,
-  `reclaim-timeout.mjs`) with timeouts/env/output capture.
+- `src/engine.rs` — per-agent cycle in master order (identity CLI
+  check 6h-cached, mintfleet/balance/vouchers with flopscan-authoritative
+  + CLI zero-confirm, offer scan snapshots + last-good state files,
+  spend plan catalog-14b -> live-pick-force -> signed-offer with master
+  gated budgets/cooldowns/recheck-abort fallthrough, per-cycle reclaim,
+  status + dashboard.py generation), faucet driver, hourly
+  scan+reclaim; session/claim/reclaim/scan execute through Node bridges
+  (`run-settled-session.sh`, `claim-async-faucet.mjs`,
+  `reclaim-timeout.mjs`, `find-channel-by-tx.mjs`) with
+  timeouts/env/output capture.
 - `src/dashboard.rs` — std-TCP Basic Auth server, existing
   `salt$sha256(salt+password)` format, `/` (11 tabs: Fleet + Agent
   01–10; serves generated `dashboard/index.html` when present),
   `/api/live`, `/api/fleet`, `/api/logs` payload-compatible.
 - `src/ops.rs` — watchdog decisions (faucet heartbeat >600s, sniper
-  >300s, revive missing; staging report-only, never restarts live tmux)
-  and fee-sniper poll/trigger discipline (spacing 240s, TTL 600s,
-  cooldown 1800s, one outstanding, order 04/08/07/10 then reclaim
-  02/03/05/09).
+  >300s, revive missing; staging report-only, never restarts live tmux),
+  hourly scan+reclaim schedule (immediate, then 3600s; wired into both
+  `run` and `watchdog`), and fee-sniper poll/trigger discipline
+  (spacing 240s, TTL 600s, cooldown 1800s, one outstanding, order
+  04/08/07/10 then reclaim 02/03/05/09).
+- `src/util.rs` locks are real flock(2) (same paths/mechanism as the
+  shell master, so shell<->Rust writers interlock during migration;
+  O_CLOEXEC means bridge children never inherit a daemon lock). `run`
+  holds fleet + sniper + per-agent `state/loop.lock` +
+  `state/faucet-loop.lock` for its lifetime and exits if any is held —
+  a still-running shell daemon blocks Rust instead of double-spending.
 
 ## Measured (local VM, 14 Dec 2026)
 
-- Tests: **39 unit + 2 integration, all pass** (`cargo test --release`).
-- Simulation (10 agents × 3 cycles, 300-offer mailbox fixture, shared
-  cache): wall 278 ms, **~9.3 ms per agent-cycle**, CPU 290 ms,
-  RSS 3.9 → 7.0 MB, **13 HTTP calls total** for 30 agent-cycles
-  (mailbox+fee+mintfleet shared, not 10×). All decisions refused under
-  no-spend (correct).
+- Tests: **49 unit + 5 integration, all pass** (`cargo test --release`,
+  parity-gap closure 14 Dec 2026). Integration covers dashboard.py
+  bridge generation, catalog/cheapest state files, hourly dry-run, and
+  `run` refusing when an external flock holder owns the daemon lock.
+- Simulation (10 agents × 1 cycle, 300-offer mailbox fixture, shared
+  cache, real dashboard.py copied into staging agent-01): wall ~200 ms,
+  **~20 ms per agent-cycle**, CPU 160 ms, RSS 3.9 → 10.2 MB,
+  **38 HTTP calls** for 10 agent-cycles (mailbox/flopmesh/catalog/
+  live-pick shared fleet-wide; mintfleet+flopscan balance/vouchers are
+  per-address). Generated index.html served behind Basic Auth
+  (no-auth 401, auth 200). All decisions refused under no-spend.
 - `cpu-bench`: 2M guard evaluations in 18 ms (~109M/s), RSS 2.5 MB.
 - Dashboard staging live test: no-auth 401, wrong password 401,
   correct 200 with 11 tabs, `/api/fleet` + `/api/live` + `/api/logs` 200.
@@ -147,14 +180,14 @@ Status: **R** = implemented in Rust, **B** = bridged to existing Node/shell,
 | Proven-outcome classification, preopen classes | R | settle proof window, voucher/refill delta |
 | 3-fail pause, blacklist, cooldowns (120/45/10m) | R | |
 | Live fee + fresh recheck + multiplier | R | shared cache instead of per-agent files |
-| Mailbox 300 offers, merge/sort/gates | R | flopmesh/catalog endpoint maps partial (see gaps) |
-| Catalog 14B pick path | M | parser+sort done; cycle uses offer path only |
-| Live-pick force path | M | fee source only; no force session path |
+| Mailbox 300 offers, merge/sort/gates | R | flopmesh offers+miners + catalog miners endpoint discovery, onChainFacts, master sorts/top-30, cheapest.json shape |
+| Catalog 14B pick path | R/B | pick+fallbacks fetch/parse, ≤5 choices/≤3 gated, mailbox-presence, gate/probe/hash/live-offer, via offer bridge |
+| Live-pick force path | R/B | fresh ≤180s, busy in_progress≥5/waiting≥10, gate/probe/registry, via force + pick RPC, duration 1200 |
 | Flopmesh-force fallback | M | disabled in master too (proven dead); not ported |
 | Miner gate (flopscan, capacity 6000) | R | fail-open on API down |
 | Probe /session/info-proof | R | 32-byte hex challenge, genesis/model checks |
 | Live mailbox offer gate | B | CLI `session offers` subprocess |
-| Anti-herding registry max 5 | R | lock-file instead of flock(2) — see gaps |
+| Anti-herding registry max 5 | R | real flock(2), interlocks with shell writers |
 | Session open/settle | B | `run-settled-session.sh` + CLI; 1800s/1536 hard guards passed |
 | Channel-id recovery (wrapper fallbacks) | B | wrapper does it; Rust extractor ported+tested, unused |
 | Faucet state machine decisions | R | pure transitions, full test coverage |
@@ -162,30 +195,84 @@ Status: **R** = implemented in Rust, **B** = bridged to existing Node/shell,
 | Proxy claim-only, sticky egress, ip_* rotation | R | selection/cooldowns; transport via curl env proxy |
 | Grant delta verify, spend-missing backoff | R | |
 | Fee-sniper poll/state/triggers | R | test-threshold override not ported |
-| Watchdog revive/heartbeat/hourly reclaim | R/M | scan+revive ported; hourly scan scheduling in `run` not wired (use cron/systemd timer or shell watchdog) |
+| Watchdog revive/heartbeat/hourly reclaim | R/B | hourly scan+reclaim wired into `run` + `watchdog` (immediate then 3600s, own flock, sequential per agent) |
 | Reclaim decisions/safeguards | R | pure decision fn tested |
-| Reclaim submission + channel scan | B | `reclaim-timeout.mjs --live`; `find-channel-by-tx.mjs --scan` not invoked |
+| Reclaim submission + channel scan | B | `reclaim-timeout.mjs --live` + hourly `find-channel-by-tx.mjs --scan '' 30`, even with empty known list |
 | Dashboard auth + /api/live + /api/fleet + /api/logs | R | payload-compatible; staging /api/live is state-file only |
-| Dashboard HTML generation (dashboard.py) | M | Rust renders 11-tab index; serves dashboard.py index.html if present |
-| Balance/voucher reads | R/M | MintFleet primary + flopscan fallback; no CLI balance fallback, no voucher-stream detail |
-| Identity verification (CLI keys inspect, 6h cache) | M | keystore-presence check only |
+| Dashboard HTML generation (dashboard.py) | B | bridged every cycle (status/index/log args); server serves generated index, else Rust 11-tab index |
+| Balance/voucher reads | R/B | master order: flopscan authoritative, CLI unknown/zero-confirm, MintFleet fallback; voucher streams + detail file |
+| Identity verification (CLI keys inspect, 6h cache) | R/B | keystore presence every cycle, version+inspect cached 6h on match only, spending-wallet check; bounded timeouts added |
 | Faucet method (a) 2-step / CLI shot in main loop | M | dedicated faucet driver only (single-owner rule kept) |
 | JSONL logs | R | same shape + agent field |
-| Daemon stagger, fee-dip wake, single-instance | R/M | stagger+wake in `run`; no daemon flock yet |
+| Daemon stagger, fee-dip wake, single-instance | R | stagger %120 + interval jitter + wake; lifetime flock fleet/sniper/per-agent loop+faucet locks |
 | Native ed25519 keystore decrypt/sign | M | phase 2; do not invent crypto — bridge until then |
 | Native Substrate session/reclaim signing | M | phase 2; CLI/wrapper bridge |
 
-**Not full parity.** The earning path is guard-identical in decision
-logic, but execution still bridges to Node, and catalog/live-pick spend
-paths, dashboard.py generation, identity CLI checks and hourly reclaim
-scheduling are gaps above.
+**Earning-path parity closed in staging (14 Dec 2026), not yet proven
+live.** Catalog, live-pick force and offer paths now run in master
+order with master gated budgets, cooldowns (gate 120/10m, probe 45m,
+live-offer/hash 10m), registry, fresh-fee recheck fallthrough and
+attempt accounting; hourly scan+reclaim, daemon flock, identity CLI
+check and dashboard.py generation are wired. Offer-only was NOT
+earning-equivalent (live-pick force has a proven settle, MISTAKES #52),
+which is why the force path was ported rather than argued away.
+Remaining gaps are execution bridges (native ed25519/Substrate signing
+is phase 2), the disabled flopmesh-force experiment (disabled in
+master too), faucet method (a) in the main loop (single-owner rule),
+and the informational MintFleet miner note. Migration still requires
+shadow/canary proof + explicit user approval; do not run Rust `run`
+and the shell watchdog revive loop against the same fleet (watchdog
+would revive shell daemons that then exit on the flock Rust holds).
 
 ## Rollback
 
-Rust writes only inside its `--root`. Staging root = disposable. If a
-future approved A/B runs Rust against a copy of agent dirs, rollback is:
-stop `flop-fleetd`, restart shell tmux sessions (`run-loop.sh --daemon`,
-`faucet-loop.sh`, `fee-sniper.sh`, dashboard) — state files are
-format-compatible, so the shell master resumes from Rust-written state.
-Never run shell loop and Rust `run` against the same agent dir at once
-(single spender / single faucet owner invariants).
+One command on the box: `bash /opt/flop-rust/rollback-to-shell.sh`
+(stops Rust watchdog first, then daemon/dashboards, waits for flock
+release, restarts the full shell tmux fleet + shell watchdog; state
+files are format-compatible). Tested live 14 Dec 2026: rollback
+restored 25 tmux + dashboard 401, then re-migrated to Rust cleanly.
+Re-migrate: `bash /opt/flop-rust/migrate-to-rust.sh` (aborts if a
+session wrapper is running). Never run shell loop and Rust `run`
+against the same agent dir at once (single spender / single faucet
+owner invariants); the daemon flock (22 locks) enforces this.
+
+## CPU optimization pass (14 Dec 2026, live)
+
+Profile verdict: the Rust daemon itself is negligible (~0.4% CPU,
+13-24MB); CPU is Node bridge spawns (faucet claim / reclaim / scan,
+~180-350MB RSS each under proot), synchronized 10-agent cycle bursts,
+and telemetry fsync/write churn. Behaviour-preserving fixes deployed
+(guards, attempt counting, faucet nonce/egress semantics unchanged):
+
+- Faucet thread honours computed backoff (was fixed 30s sleep) and
+  `decide` Wait caps raised 60s -> 300s: spend-missing locked agents
+  shoot the Node claim bridge at most every ~5 min instead of ~90s;
+  long sleeps wake early if refill flips unlocked (settle landed).
+- Live spend-impossible precheck skips the offer scan (shared fetches
+  + 10x merge/sort/snapshot writes) when spend_plan would refuse
+  identically (pause/attempts/no balance/no fresh fee/ceiling/
+  unaffordable). Staging/dry-run always scan; fee-dip wakes scan fresh.
+- dashboard.py generated for agent-01 only (only served dir); daily
+  status markdown still written for all agents.
+- Per-agent cycle threads (was concurrent-then-join): de-synchronised
+  bursts, one session no longer stalls the fleet, fee-dip trigger
+  wakes only its agent. Same per-agent cadence.
+- Bridge concurrency cap 3 (short Node bridges) + curl cap 8;
+  permit held before faucet decide so nonce decisions never queue stale.
+- Hourly scan+reclaim gated at fee mult >45x to once per 6h (reclaim
+  unaffordable there; 20 Node spawns/hour saved); hourly at <=45x.
+- Per-cycle reclaim throttled to 10 min/agent (immediate at <=5.5x).
+- Telemetry writes: write-if-changed + no fsync (status, snapshots,
+  fee state); fsync kept for nonce/attempt/claim state. Unique tmp
+  names per writer (pid-only suffix could collide across threads).
+- Dashboard /api/live cached 20s, /api/fleet 5s, /api/logs tail-seek
+  (was 2 curl spawns + 4 whole-file reads per hit).
+- Child stdout/stderr drained concurrently (pipe-buffer deadlock
+  could stall a bridge to timeout); flopscan miner gate cached 30s;
+  watchdog one `tmux list-sessions` per scan.
+
+Remaining big lever: native Rust signing (ed25519 keystore decrypt +
+Substrate extrinsic + faucet POST) would delete the Node claim/reclaim
+bridges entirely — phased project, needs throwaway-keystore proof
+before touching the money path. Native pooled HTTP (ureq/rustls)
+replacing curl spawns is second.
