@@ -1,8 +1,8 @@
 //! Faucet state machine: pure transitions ported from claim-async-faucet.mjs
-//! (parseOutcome) + faucet-loop.sh (egress/nonce/pace rules). Signing and
-//! POST stay in the Node bridge (Polkadot keyring decrypt+ed25519); this
-//! module decides, the bridge executes one shot and returns JSON. The
-//! receipt is a bearer token: never logged, never printed.
+//! (parseOutcome) + faucet-loop.sh (egress/nonce/pace rules). Phase 2:
+//! execution is per-agent selectable (node bridge | shadow | native Rust
+//! signing+POST in faucet_native.rs); this module still only decides.
+//! The receipt is a bearer token: never logged, never printed.
 use crate::util::{flop_amount, iso_utc, json_f64, parse_iso};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -16,6 +16,78 @@ pub const IP_LOCK_REASONS: [&str; 4] = [
     "ip_funded",
     "ip_rate_limit",
 ];
+pub const STATUS_URL: &str = "https://faucet.flop.network/v1/testnet/agent-claims/status";
+
+/// Per-agent faucet execution mode (Phase 2 feature flag).
+/// Resolution: state/faucet_native_mode file (per agent, read every
+/// shot so rollout/rollback needs no daemon restart) wins over env
+/// FLOP_FAUCET_MODE; absent/invalid => Node (default until canary).
+/// Shadow = native unlock+sign computed and hash-compared, Node bridge
+/// still sends. Native = Rust signs+POSTs/polls, bridge not spawned
+/// for the claim (pre-POST keystore failure falls back to Node loudly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaucetMode {
+    Node,
+    Shadow,
+    Native,
+}
+impl FaucetMode {
+    pub fn parse(s: &str) -> Option<FaucetMode> {
+        match s.trim().to_lowercase().as_str() {
+            "node" => Some(FaucetMode::Node),
+            "shadow" => Some(FaucetMode::Shadow),
+            "native" => Some(FaucetMode::Native),
+            _ => None,
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            FaucetMode::Node => "node",
+            FaucetMode::Shadow => "shadow",
+            FaucetMode::Native => "native",
+        }
+    }
+}
+pub fn resolve_mode(flag_file: Option<&str>, env: Option<&str>) -> FaucetMode {
+    flag_file
+        .and_then(FaucetMode::parse)
+        .or_else(|| env.and_then(FaucetMode::parse))
+        .unwrap_or(FaucetMode::Node)
+}
+
+/// Bridge validStatusUrl: only the exact faucet status endpoint is
+/// trusted from a response body; anything else falls back to STATUS_URL.
+pub fn valid_status_url(v: Option<&str>) -> String {
+    if let Some(u) = v {
+        if let Some(rest) = u.strip_prefix("https://faucet.flop.network") {
+            if rest == "/v1/testnet/agent-claims/status"
+                || rest.starts_with("/v1/testnet/agent-claims/status?")
+                || rest.starts_with("/v1/testnet/agent-claims/status#")
+            {
+                return u.to_string();
+            }
+        }
+    }
+    STATUS_URL.to_string()
+}
+
+/// Bridge nextAtMs: max(nextEligibleAt, nextFreeAt, now+retry).
+pub fn next_at_ms(
+    retry_after_secs: i64,
+    next_eligible_at: Option<&str>,
+    next_free_at: Option<&str>,
+    now_ms: i64,
+) -> i64 {
+    let e = next_eligible_at.and_then(parse_iso).unwrap_or(0) * 1000;
+    let f = next_free_at.and_then(parse_iso).unwrap_or(0) * 1000;
+    let r = if retry_after_secs > 0 {
+        now_ms + retry_after_secs * 1000
+    } else {
+        0
+    };
+    e.max(f).max(r)
+}
+
 pub fn is_ip_lock(reason: &str) -> bool {
     IP_LOCK_REASONS.contains(&reason)
 }
@@ -614,6 +686,39 @@ mod tests {
     use super::*;
     fn outcome(status: i64, body: Value) -> Outcome {
         parse_outcome(status, &body, 0, false, None)
+    }
+    #[test]
+    fn mode_flag_resolution() {
+        assert_eq!(resolve_mode(None, None), FaucetMode::Node, "default node");
+        assert_eq!(resolve_mode(Some("native\n"), None), FaucetMode::Native);
+        assert_eq!(resolve_mode(Some("shadow"), Some("native")), FaucetMode::Shadow, "file wins");
+        assert_eq!(resolve_mode(None, Some("native")), FaucetMode::Native);
+        assert_eq!(resolve_mode(Some("garbage"), Some("shadow")), FaucetMode::Shadow);
+        assert_eq!(resolve_mode(Some(""), Some("")), FaucetMode::Node);
+        assert_eq!(FaucetMode::parse("NATIVE"), Some(FaucetMode::Native));
+    }
+    #[test]
+    fn status_url_and_next_at() {
+        assert_eq!(valid_status_url(None), STATUS_URL);
+        assert_eq!(
+            valid_status_url(Some("https://evil.example/v1/testnet/agent-claims/status")),
+            STATUS_URL
+        );
+        assert_eq!(
+            valid_status_url(Some("https://faucet.flop.network/v1/testnet/agent-claims/status?x=1")),
+            "https://faucet.flop.network/v1/testnet/agent-claims/status?x=1"
+        );
+        assert_eq!(
+            valid_status_url(Some("http://faucet.flop.network/v1/testnet/agent-claims/status")),
+            STATUS_URL
+        );
+        let now = 1_765_000_000_000i64;
+        assert_eq!(next_at_ms(30, None, None, now), now + 30_000);
+        assert_eq!(
+            next_at_ms(30, Some("2026-12-15T00:00:00Z"), None, now),
+            parse_iso("2026-12-15T00:00:00Z").unwrap() * 1000
+        );
+        assert_eq!(next_at_ms(0, None, None, now), 0);
     }
     #[test]
     fn queue_busy_reusable_same_nonce() {
