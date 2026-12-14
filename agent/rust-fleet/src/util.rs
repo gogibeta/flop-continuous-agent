@@ -101,7 +101,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    // Unique tmp per call: concurrent daemon threads writing the same
+    // state path must not share (and rename away) one tmp file.
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), rand_u64()));
     {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -111,6 +113,47 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 pub fn atomic_write_str(path: &Path, s: &str) -> std::io::Result<()> {
     atomic_write(path, s.as_bytes())
+}
+/// Atomic write only when content differs. State/snapshot files are
+/// rewritten every cycle fleet-wide; unchanged content (balances,
+/// shared offer snapshots, decisions) should not cost a create+fsync+
+/// rename under proot. Returns true when a write happened. Callers
+/// whose file mtime is a heartbeat must keep using atomic_write_str.
+pub fn atomic_write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == bytes {
+            return Ok(false);
+        }
+    }
+    atomic_write(path, bytes)?;
+    Ok(true)
+}
+pub fn atomic_write_str_if_changed(path: &Path, s: &str) -> std::io::Result<bool> {
+    atomic_write_if_changed(path, s.as_bytes())
+}
+/// Atomic rename without fsync, for telemetry/status/snapshot files.
+/// Rename atomicity is retained (readers never see a torn file); only
+/// OS-crash durability is relaxed. Money/nonce/attempt state must keep
+/// using the fsync'd atomic_write path.
+pub fn atomic_write_fast(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), rand_u64()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+pub fn atomic_write_fast_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == bytes {
+            return Ok(false);
+        }
+    }
+    atomic_write_fast(path, bytes)?;
+    Ok(true)
+}
+pub fn atomic_write_str_fast_if_changed(path: &Path, s: &str) -> std::io::Result<bool> {
+    atomic_write_fast_if_changed(path, s.as_bytes())
 }
 pub fn read_trim(path: &Path) -> String {
     fs::read_to_string(path)
@@ -431,6 +474,17 @@ mod tests {
         for t in [0i64, 86_400, 1_700_000_000, 1_800_000_000, -1] {
             assert_eq!(parse_iso(&iso_utc(t)), Some(t), "roundtrip {}", t);
         }
+    }
+    #[test]
+    fn write_if_changed_skips_unchanged() {
+        let dir = std::env::temp_dir().join(format!("flop-wic-test-{}", rand_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("state.txt");
+        assert!(atomic_write_str_if_changed(&p, "a").unwrap());
+        assert!(!atomic_write_str_if_changed(&p, "a").unwrap(), "unchanged skipped");
+        assert!(atomic_write_str_fast_if_changed(&p, "b").unwrap());
+        assert!(!atomic_write_str_fast_if_changed(&p, "b").unwrap());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "b");
     }
     #[test]
     fn flock_daemon_and_file_lock_exclusive() {
