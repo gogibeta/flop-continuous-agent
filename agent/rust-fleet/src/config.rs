@@ -207,6 +207,14 @@ impl FleetConfig {
             root.join(format!("flop-agent-{:02}", num))
         }
     }
+    /// FLOP testnet rule (Dec 9 post, via kvzuobai 14 Dec): miner != agent
+    /// in every session for the rest of testnet. None of our agents run a
+    /// miner, but exclude every fleet address from miner selection anyway
+    /// (own address and friends') so the rule can never be violated even
+    /// if a fleet address ever appears in catalog/mailbox/live-pick data.
+    pub fn is_fleet_address(&self, addr: &str) -> bool {
+        !addr.is_empty() && self.agents.iter().any(|a| a.address == addr)
+    }
     pub fn registry_path(&self) -> PathBuf {
         self.root.join("flop-fleet-miner-inuse.json")
     }
@@ -406,5 +414,35 @@ mod tests {
         c.dry_run = false;
         c.no_spend = true;
         assert!(!c.spend_allowed());
+    }
+    #[test]
+    fn fleet_address_excluded_as_miner() {
+        let mk = |num: u32, address: &str| AgentConfig {
+            num,
+            base_dir: PathBuf::from("/tmp/x"),
+            address: address.into(),
+            did: String::new(),
+            keystore: PathBuf::new(),
+            password_file: PathBuf::new(),
+            low_balance_enabled: false,
+            env: BTreeMap::new(),
+        };
+        let c = FleetConfig {
+            root: PathBuf::from("/tmp/x"),
+            staging: true,
+            dry_run: false,
+            no_spend: false,
+            confirm_spend: false,
+            dashboard_port: 18080,
+            dashboard_bind: "127.0.0.1".into(),
+            loop_interval_secs: 120,
+            rpc_url: String::new(),
+            guards: Guards::default(),
+            agents: vec![mk(1, "5AAA"), mk(2, "5BBB")],
+        };
+        assert!(c.is_fleet_address("5AAA"), "own address excluded");
+        assert!(c.is_fleet_address("5BBB"), "friend address excluded");
+        assert!(!c.is_fleet_address("5CCC"), "external miner allowed");
+        assert!(!c.is_fleet_address(""), "empty never matches");
     }
 }
