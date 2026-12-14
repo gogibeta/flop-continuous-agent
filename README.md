@@ -60,6 +60,7 @@ watchdog in tmux. From then on everything is automatic:
 | `agent/bridges/` | Node bridges the daemon still calls: session open (official CLI wrapper), faucet fallback, reclaim fallback, channel scan |
 | `agent/rust-fleet/deploy/` | Start / migrate / rollback scripts (rollback = previous binary; legacy shell system is not in this repo) |
 | `docs/SETUP.md` | Full setup + operations guide |
+| `docs/MIGRATION.md` | Shell version -> Rust migration, step by step with rollback |
 | `docs/MISTAKES.md` | Engineering history: every bug found live and its fix |
 
 ## Guards (compiled defaults, env-overridable within hard bounds)
