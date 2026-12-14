@@ -15,6 +15,10 @@ pub struct HttpResponse {
     pub status: i64,
     pub body: String,
     pub retry_after: i64,
+    /// curl process exit code (0 = transport OK). The Node claim bridge
+    /// treats any non-zero curl exit as a transport error even if a
+    /// partial HTTP response arrived; native faucet does the same.
+    pub curl_exit: i32,
 }
 impl HttpResponse {
     pub fn json(&self) -> Option<Value> {
@@ -118,16 +122,20 @@ impl CurlTransport {
     }
 }
 pub fn parse_curl_output(raw: &str) -> HttpResponse {
+    parse_curl_output_at(raw, crate::util::now_epoch())
+}
+pub fn parse_curl_output_at(raw: &str, now_epoch: i64) -> HttpResponse {
     // curl -D - : headers then body; last HTTP block wins (redirects/proxy)
     let sep = if raw.contains("\r\n\r\n") { "\r\n\r\n" } else { "\n\n" };
-    let parts: Vec<&str> = raw.split(sep).collect();
     let mut hdr = "";
     let mut body = raw;
-    for i in 0..parts.len().saturating_sub(1) {
-        if parts[i].starts_with("HTTP/") {
-            hdr = parts[i];
-            body = &raw[raw.find(parts[i]).unwrap_or(0) + parts[i].len() + sep.len()..];
+    let mut offset = 0usize;
+    for part in raw.split(sep) {
+        if part.starts_with("HTTP/") {
+            hdr = part;
+            body = &raw[offset + part.len() + sep.len()..];
         }
+        offset += part.len() + sep.len();
     }
     let status = hdr
         .lines()
@@ -135,14 +143,19 @@ pub fn parse_curl_output(raw: &str) -> HttpResponse {
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
+    // Retry-After: delta-seconds OR HTTP-date (bridge handles both).
     let retry_after = hdr
         .lines()
         .find_map(|l| {
             let (k, v) = l.split_once(':')?;
-            if k.trim().eq_ignore_ascii_case("retry-after") {
-                v.trim().parse::<i64>().ok()
+            if !k.trim().eq_ignore_ascii_case("retry-after") {
+                return None;
+            }
+            let v = v.trim();
+            if let Ok(n) = v.parse::<i64>() {
+                Some(n)
             } else {
-                None
+                crate::util::parse_http_date(v).map(|t| (t - now_epoch).max(0))
             }
         })
         .unwrap_or(0);
@@ -150,7 +163,78 @@ pub fn parse_curl_output(raw: &str) -> HttpResponse {
         status,
         body: body.trim().to_string(),
         retry_after,
+        curl_exit: 0,
     }
+}
+
+/// Escape a value for a curl --config file double-quoted string.
+pub fn curl_config_escape(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Native faucet transport: same curl invocation shape as the Node
+/// bridge's curlJson (Accept: application/json, no UA override, -D -,
+/// proxy via env) with two hardening differences: the POST body
+/// (signature) and the poll bearer receipt travel via stdin, never
+/// argv (the bridge puts both in argv, visible in ps). Returns
+/// Err(curl_exit) on transport failure, mirroring execFileSync throw.
+pub fn curl_faucet(
+    method: &str,
+    url: &str,
+    body_json: Option<&str>,
+    bearer: Option<&str>,
+    proxy: Option<&str>,
+    timeout_secs: u64,
+) -> Result<HttpResponse, i32> {
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "-m",
+        &timeout_secs.to_string(),
+        "-D",
+        "-",
+        "-X",
+        method,
+        "-H",
+        "Accept: application/json",
+    ]);
+    if bearer.is_some() {
+        // header via --config on stdin: receipt never in argv
+        cmd.args(["--config", "-"]);
+    }
+    if body_json.is_some() {
+        cmd.args(["-H", "Content-Type: application/json", "--data-binary", "@-"]);
+    }
+    cmd.arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(p) = proxy {
+        cmd.env("HTTPS_PROXY", format!("http://{}", p));
+        cmd.env("HTTP_PROXY", format!("http://{}", p));
+    }
+    let mut child = cmd.spawn().map_err(|_| -1)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Some(b) = bearer {
+            let _ = writeln!(
+                stdin,
+                "header = \"Authorization: Bearer {}\"",
+                curl_config_escape(b)
+            );
+        }
+        if let Some(body) = body_json {
+            let _ = stdin.write_all(body.as_bytes());
+        }
+    }
+    // curl -m bounds the wait; drain via wait_with_output (body small).
+    let out = child.wait_with_output().map_err(|_| -1)?;
+    let exit = out.status.code().unwrap_or(-1);
+    if exit != 0 {
+        return Err(exit);
+    }
+    let mut resp = parse_curl_output(&String::from_utf8_lossy(&out.stdout));
+    resp.curl_exit = exit;
+    Ok(resp)
 }
 impl Transport for CurlTransport {
     fn get(&self, url: &str, timeout_secs: u64) -> Option<HttpResponse> {
@@ -225,6 +309,7 @@ impl FixtureTransport {
                             status: s,
                             body: b,
                             retry_after: 0,
+                            curl_exit: 0,
                         },
                     )
                 })
@@ -330,6 +415,13 @@ mod tests {
         assert_eq!(r.status, 429);
         assert_eq!(r.retry_after, 900);
         assert_eq!(r.json().unwrap()["reason"], "ip_cooldown");
+    }
+    #[test]
+    fn retry_after_http_date_and_config_escape() {
+        let raw = "HTTP/2 429\r\nretry-after: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n{}";
+        let r = parse_curl_output_at(raw, 1_445_412_480 - 90);
+        assert_eq!(r.retry_after, 90);
+        assert_eq!(curl_config_escape("a\"b\\c"), "a\\\"b\\\\c");
     }
     #[test]
     fn semaphore_caps_concurrency() {
