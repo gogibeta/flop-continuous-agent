@@ -20,3 +20,5 @@ cli/
 cli-0.11.1-bak/
 claim-deps/
 node_modules/
+target/
+*.tar.gz
