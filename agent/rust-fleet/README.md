@@ -235,3 +235,44 @@ Re-migrate: `bash /opt/flop-rust/migrate-to-rust.sh` (aborts if a
 session wrapper is running). Never run shell loop and Rust `run`
 against the same agent dir at once (single spender / single faucet
 owner invariants); the daemon flock (22 locks) enforces this.
+
+## CPU optimization pass (14 Dec 2026, live)
+
+Profile verdict: the Rust daemon itself is negligible (~0.4% CPU,
+13-24MB); CPU is Node bridge spawns (faucet claim / reclaim / scan,
+~180-350MB RSS each under proot), synchronized 10-agent cycle bursts,
+and telemetry fsync/write churn. Behaviour-preserving fixes deployed
+(guards, attempt counting, faucet nonce/egress semantics unchanged):
+
+- Faucet thread honours computed backoff (was fixed 30s sleep) and
+  `decide` Wait caps raised 60s -> 300s: spend-missing locked agents
+  shoot the Node claim bridge at most every ~5 min instead of ~90s;
+  long sleeps wake early if refill flips unlocked (settle landed).
+- Live spend-impossible precheck skips the offer scan (shared fetches
+  + 10x merge/sort/snapshot writes) when spend_plan would refuse
+  identically (pause/attempts/no balance/no fresh fee/ceiling/
+  unaffordable). Staging/dry-run always scan; fee-dip wakes scan fresh.
+- dashboard.py generated for agent-01 only (only served dir); daily
+  status markdown still written for all agents.
+- Per-agent cycle threads (was concurrent-then-join): de-synchronised
+  bursts, one session no longer stalls the fleet, fee-dip trigger
+  wakes only its agent. Same per-agent cadence.
+- Bridge concurrency cap 3 (short Node bridges) + curl cap 8;
+  permit held before faucet decide so nonce decisions never queue stale.
+- Hourly scan+reclaim gated at fee mult >45x to once per 6h (reclaim
+  unaffordable there; 20 Node spawns/hour saved); hourly at <=45x.
+- Per-cycle reclaim throttled to 10 min/agent (immediate at <=5.5x).
+- Telemetry writes: write-if-changed + no fsync (status, snapshots,
+  fee state); fsync kept for nonce/attempt/claim state. Unique tmp
+  names per writer (pid-only suffix could collide across threads).
+- Dashboard /api/live cached 20s, /api/fleet 5s, /api/logs tail-seek
+  (was 2 curl spawns + 4 whole-file reads per hit).
+- Child stdout/stderr drained concurrently (pipe-buffer deadlock
+  could stall a bridge to timeout); flopscan miner gate cached 30s;
+  watchdog one `tmux list-sessions` per scan.
+
+Remaining big lever: native Rust signing (ed25519 keystore decrypt +
+Substrate extrinsic + faucet POST) would delete the Node claim/reclaim
+bridges entirely — phased project, needs throwaway-keystore proof
+before touching the money path. Native pooled HTTP (ureq/rustls)
+replacing curl spawns is second.
