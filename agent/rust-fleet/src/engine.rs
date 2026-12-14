@@ -1,7 +1,7 @@
 //! Fleet engine: shared snapshots, per-agent cycle in master order
 //! (identity -> mintfleet/balance/vouchers -> offer scan incl. catalog
 //! pick -> spend plan catalog/live-pick-force/offer -> reclaim ->
-//! status + dashboard.py), faucet driver (Node claim bridge), hourly
+//! status + dashboard.py), faucet driver (node/shadow/native per agent), hourly
 //! scan+reclaim. Spend/claim/reclaim execution is gated: staging /
 //! dry-run / no-spend never invoke the wrapper or bridges for real.
 use crate::candidates::*;
@@ -13,9 +13,9 @@ use crate::http::{CurlTransport, Semaphore, SharedCache, Transport};
 use crate::registry::Registry;
 use crate::session::{self, SessionRequest};
 use crate::state::AgentState;
-use crate::util::{date_utc, esc6, file_age_secs, iso_utc, now_epoch, read_trim};
+use crate::util::{date_utc, esc6, file_age_secs, iso_utc, now_epoch};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,6 +33,10 @@ pub struct Engine {
     bridge_permits: Semaphore,
     /// Last per-cycle reclaim bridge run per agent (throttle below).
     last_reclaim: Mutex<BTreeMap<u32, i64>>,
+    /// Agents whose shadow hash comparison mismatched: shadow disabled
+    /// in-memory for the process lifetime (Node keeps sending; rollout
+    /// must stop and investigate — see faucet_shot).
+    shadow_disabled: Mutex<BTreeSet<u32>>,
 }
 
 /// Spend-plan context computed once per cycle (master spend_plan locals).
@@ -104,6 +108,7 @@ impl Engine {
             registry,
             bridge_permits: Semaphore::new(3),
             last_reclaim: Mutex::new(BTreeMap::new()),
+            shadow_disabled: Mutex::new(BTreeSet::new()),
         }
     }
     fn get_json(&self, url: &str, timeout: u64) -> Option<Value> {
@@ -1624,9 +1629,29 @@ impl Engine {
         out
     }
 
-    /// One faucet shot for an agent via the Node claim bridge. Decisions
-    /// (nonce/egress/pace/bookkeeping) are the pure machine in faucet.rs;
-    /// signing+POST+receipt poll stay in claim-async-faucet.mjs.
+    /// Per-agent faucet execution mode: state/faucet_native_mode file
+    /// wins over env FLOP_FAUCET_MODE, default node. Read every shot so
+    /// shadow/canary/fleet rollout and rollback are flag flips, no
+    /// daemon restart. A shadow hash mismatch disables shadow for that
+    /// agent in-memory (Node keeps sending) until restart.
+    pub fn faucet_mode(&self, agent: &AgentConfig) -> faucet::FaucetMode {
+        let flag = std::fs::read_to_string(agent.state_dir().join("faucet_native_mode")).ok();
+        let mode = faucet::resolve_mode(
+            flag.as_deref(),
+            agent.env.get("FLOP_FAUCET_MODE").map(|s| s.as_str()),
+        );
+        if mode == faucet::FaucetMode::Shadow
+            && self.shadow_disabled.lock().unwrap().contains(&agent.num)
+        {
+            return faucet::FaucetMode::Node;
+        }
+        mode
+    }
+
+    /// One faucet shot. Decisions (nonce/egress/pace/bookkeeping) are
+    /// the pure machine in faucet.rs; execution is node bridge, shadow
+    /// (native sign + hash compare, Node sends), or native Rust
+    /// sign+POST/poll (faucet_native.rs) per faucet_mode().
     /// Returns (log line, seconds to sleep before next shot). The
     /// wait honours post_shot backoff (retry-after / spend-missing /
     /// grant pause, pace floor 30s + jitter): the caller previously
@@ -1697,84 +1722,165 @@ impl Engine {
         } else {
             st.put("faucet_egress_key", "direct");
         }
-        let pw = read_trim(&agent.base_dir.join("keys/.password"));
-        let mut env: BTreeMap<String, String> = BTreeMap::new();
-        env.insert("FLOP_PW".into(), pw);
-        if let Some(p) = &proxy_line {
-            env.insert("HTTPS_PROXY".into(), format!("http://{}", p));
-            env.insert("HTTP_PROXY".into(), format!("http://{}", p));
-        }
-        let mut args = vec![
-            agent.base_dir.join("claim-async-faucet.mjs").display().to_string(),
-        ];
-        if mode == "status" {
-            args.push("--status".into());
-        } else {
-            args.push("--submit".into());
-            args.push("--nonce".into());
-            args.push(nonce.clone());
-        }
-        args.push("--keystore".into());
-        args.push(agent.keystore.display().to_string());
-        args.push("--password-env".into());
-        args.push("FLOP_PW".into());
-        args.push("--address".into());
-        args.push(agent.address.clone());
+        let fmode = self.faucet_mode(agent);
+        let mut note = String::new();
         let pre_balance = st.balance();
-        let res = session::run_with_timeout(
-            "node",
-            &args,
-            &env,
-            Some(&agent.base_dir),
-            Duration::from_secs(180),
-        );
-        drop(permit); // grant-verify sleep/curl must not hold a bridge slot
-        let parsed: Option<Value> = res
-            .stdout
-            .lines()
-            .rev()
-            .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok());
-        let v = match parsed {
-            Some(v) if v.get("status").is_some() || v.get("ok").is_some() => v,
-            _ => {
-                return (
-                    format!(
-                        "faucet: [async] {} shot [{}] rc={} no_json — egress kept, pace 30s",
-                        mode, via, res.rc
-                    ),
-                    30,
-                );
-            }
-        };
-        let outcome = faucet::Outcome {
-            kind: if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
-                faucet::ClaimKind::Granted
-            } else if v.get("claim_status").and_then(|x| x.as_str()) == Some("queued") {
-                faucet::ClaimKind::Queued
-            } else if v.get("claim_status").and_then(|x| x.as_str()) == Some("refused") {
-                faucet::ClaimKind::Refused
+        // Native first when flagged; pre-POST failure falls back to the
+        // Node bridge for this same shot (same nonce/egress). Shadow
+        // signs natively, then Node sends and hashes are compared.
+        let mut native_outcome: Option<faucet::Outcome> = None;
+        let mut shadow: Option<(String, String, u128)> = None;
+        if fmode == faucet::FaucetMode::Native {
+            let transport = crate::faucet_native::CurlFaucetTransport {
+                proxy: proxy_line.clone(),
+            };
+            let result = if mode == "status" {
+                crate::faucet_native::native_status(agent, &transport)
             } else {
-                faucet::ClaimKind::Unknown
-            },
-            http_status: v.get("status").and_then(crate::util::json_f64).unwrap_or(0.0) as i64,
-            reason: v.get("reason").and_then(|x| x.as_str()).unwrap_or("").into(),
-            reason_code: v
-                .get("reasonCode")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_lowercase(),
-            queue: v.get("queue").and_then(|x| x.as_str()).unwrap_or("").into(),
-            action: v.get("action").and_then(|x| x.as_str()).unwrap_or("").into(),
-            retry_after_secs: v
-                .get("retry_after_seconds")
-                .and_then(crate::util::json_f64)
-                .unwrap_or(30.0) as i64,
-            next_eligible_at: None,
-            next_free_at: None,
-            reusable: v.get("reusable").and_then(|x| x.as_bool()).unwrap_or(false),
-            receipt: None,
-            amount_flop: v.get("amount_flop").and_then(crate::util::json_f64),
-            tx_hash: None,
+                crate::faucet_native::native_submit(agent, &nonce, &transport)
+            };
+            match result {
+                crate::faucet_native::NativeResult::Done(shot) => {
+                    note = shot.note;
+                    native_outcome = Some(shot.outcome);
+                }
+                crate::faucet_native::NativeResult::Fallback(why) => {
+                    note = format!("FAUCET_NATIVE_FALLBACK reason={} -> node bridge", why);
+                }
+            }
+        } else if fmode == faucet::FaucetMode::Shadow && mode == "submit" {
+            match crate::faucet_native::sign_claim(agent, &agent.address, &nonce) {
+                Ok((sig, msg, unlock_ms)) => {
+                    let (sh, mh) = crate::faucet_native::shadow_hashes(&sig, &msg);
+                    shadow = Some((sh, mh, unlock_ms));
+                }
+                Err(why) => {
+                    note = format!("FAUCET_SHADOW_SIGN_FAILED reason={} (node still sends)", why);
+                }
+            }
+        }
+        let outcome = match native_outcome {
+            Some(o) => {
+                drop(permit);
+                o
+            }
+            None => {
+                let pw_raw = std::fs::read_to_string(&agent.password_file).unwrap_or_default();
+                let pw = crate::keystore::js_trim(&pw_raw).to_string();
+                let mut env: BTreeMap<String, String> = BTreeMap::new();
+                env.insert("FLOP_PW".into(), pw);
+                if shadow.is_some() {
+                    env.insert("FLOP_EMIT_SIG_HASH".into(), "1".into());
+                }
+                if let Some(p) = &proxy_line {
+                    env.insert("HTTPS_PROXY".into(), format!("http://{}", p));
+                    env.insert("HTTP_PROXY".into(), format!("http://{}", p));
+                }
+                let mut args = vec![
+                    agent.base_dir.join("claim-async-faucet.mjs").display().to_string(),
+                ];
+                if mode == "status" {
+                    args.push("--status".into());
+                } else {
+                    args.push("--submit".into());
+                    args.push("--nonce".into());
+                    args.push(nonce.clone());
+                }
+                args.push("--keystore".into());
+                args.push(agent.keystore.display().to_string());
+                args.push("--password-env".into());
+                args.push("FLOP_PW".into());
+                args.push("--address".into());
+                args.push(agent.address.clone());
+                let res = session::run_with_timeout(
+                    "node",
+                    &args,
+                    &env,
+                    Some(&agent.base_dir),
+                    Duration::from_secs(180),
+                );
+                drop(permit); // grant-verify sleep/curl must not hold a bridge slot
+                let parsed: Option<Value> = res
+                    .stdout
+                    .lines()
+                    .rev()
+                    .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok());
+                let v = match parsed {
+                    Some(v) if v.get("status").is_some() || v.get("ok").is_some() => v,
+                    _ => {
+                        return (
+                            format!(
+                                "faucet: [async] {} shot [{}] mode={} rc={} no_json — egress kept, pace 30s {}",
+                                mode, via, fmode.label(), res.rc, note
+                            ),
+                            30,
+                        );
+                    }
+                };
+                if let Some((want_sig, want_msg, unlock_ms)) = &shadow {
+                    let got_sig = v.get("sig_hash").and_then(|x| x.as_str());
+                    let got_msg = v.get("msg_hash").and_then(|x| x.as_str());
+                    let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
+                    if got_sig == Some(want_sig.as_str()) && got_msg == Some(want_msg.as_str()) {
+                        note = format!(
+                            "shadow_match=true sig_sha256={} msg_sha256={} unlock_ms={}",
+                            &want_sig[..16],
+                            &want_msg[..16],
+                            unlock_ms
+                        );
+                    } else if got_sig.is_none()
+                        && ["pending", "claim_address_mismatch", "claim_lock_busy",
+                            "keystore_address_mismatch", "missing_address"]
+                            .contains(&reason)
+                    {
+                        // Bridge refused before signing: nothing to compare.
+                        note = format!("shadow_no_compare reason={} unlock_ms={}", reason, unlock_ms);
+                    } else {
+                        self.shadow_disabled.lock().unwrap().insert(agent.num);
+                        note = format!(
+                            "FAUCET_SHADOW_MISMATCH native_sig_sha256={} node_sig_sha256={} — shadow disabled for agent, node keeps sending",
+                            &want_sig[..16],
+                            got_sig.map(|s| &s[..16.min(s.len())]).unwrap_or("none")
+                        );
+                    }
+                }
+                let opt_str = |k: &str| {
+                    v.get(k)
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                };
+                faucet::Outcome {
+                    kind: if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                        faucet::ClaimKind::Granted
+                    } else if v.get("claim_status").and_then(|x| x.as_str()) == Some("queued") {
+                        faucet::ClaimKind::Queued
+                    } else if v.get("claim_status").and_then(|x| x.as_str()) == Some("refused") {
+                        faucet::ClaimKind::Refused
+                    } else {
+                        faucet::ClaimKind::Unknown
+                    },
+                    http_status: v.get("status").and_then(crate::util::json_f64).unwrap_or(0.0) as i64,
+                    reason: v.get("reason").and_then(|x| x.as_str()).unwrap_or("").into(),
+                    reason_code: v
+                        .get("reasonCode")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_lowercase(),
+                    queue: v.get("queue").and_then(|x| x.as_str()).unwrap_or("").into(),
+                    action: v.get("action").and_then(|x| x.as_str()).unwrap_or("").into(),
+                    retry_after_secs: v
+                        .get("retry_after_seconds")
+                        .and_then(crate::util::json_f64)
+                        .unwrap_or(30.0) as i64,
+                    next_eligible_at: opt_str("next_eligible_at"),
+                    next_free_at: opt_str("next_free_at"),
+                    reusable: v.get("reusable").and_then(|x| x.as_bool()).unwrap_or(false),
+                    receipt: None,
+                    amount_flop: v.get("amount_flop").and_then(crate::util::json_f64),
+                    tx_hash: None,
+                }
+            }
         };
         let mut post = faucet::post_shot(&outcome, proxy_line.is_some());
         if post.grant {
@@ -1815,20 +1921,22 @@ impl Engine {
         st.put(
             "last_faucet_result",
             &format!(
-                "{} status={} reason={} via {}",
-                mode, outcome.http_status, outcome.reason_code, via
+                "{} status={} reason={} via {} mode={}",
+                mode, outcome.http_status, outcome.reason_code, via, fmode.label()
             ),
         );
         (
             format!(
-                "faucet: [async] {} shot [{}] ok={} status={} reason={} reusable={} wait={}s",
+                "faucet: [async] {} shot [{}] mode={} ok={} status={} reason={} reusable={} wait={}s {}",
                 mode,
                 via,
+                fmode.label(),
                 outcome.kind == faucet::ClaimKind::Granted,
                 outcome.http_status,
                 outcome.reason_code,
                 outcome.reusable,
-                post.wait_secs
+                post.wait_secs,
+                note
             ),
             post.wait_secs,
         )
