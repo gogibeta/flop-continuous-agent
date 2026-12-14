@@ -337,3 +337,66 @@ fleet-native vs 0.60 canary (1 native) / 0.70 shadow double-unlock.
 Binary sha256 21bae69a...; prev node binary kept on box. Unproven
 until fee falls: native grant finalize on a real grant, proxy-egress
 native shot (all direct so far).
+
+## Phase 3 — native reclaim signing (14 Dec 2026, user-approved)
+
+Native Rust computeChannel reclaim (`src/reclaim_native.rs`):
+hand-rolled SCALE extrinsic V4 for timeout(5)/expire_force_open(11)/
+finalize(4) on pallet 103, mortal era 512 anchored at finalized
+head, tip 0, nonce = system_accountNextIndex, CheckMetadataHash
+Disabled — byte-parity vs @polkadot/api proven in the Phase 3
+prototype (`../rust-native-reclaim-phase3/`, 5 vectors). Spec/tx/
+genesis pinned (1014049/2/genesis 0x918abd58…cfd800): a runtime
+upgrade fails closed to the Node bridge (`RECLAIM_NATIVE_FALLBACK`)
+until re-validated. Zero new crates.
+
+Channel storage decode (metadata type 826) is strict (exact length
+incl. tail options, unknown variant refuses -> Node fallback) and
+parity-tested against Node `channels(id).toJSON()` raw vectors for
+the 4 live escrow-locked friend channels (agent/openedAt/sla/escrow/
+state all match). Storage keys (twox128 + Blake2_128Concat) match
+`api.query.*.key()` live values.
+
+Guards ported 1:1 from reclaim-timeout.mjs: known-channel only,
+agent == ours, state branch (Open past opened_at+max_duration ->
+timeout; PendingAck past ack_deadline -> expire_force_open; Settling
+past challenge_end -> finalize; Closed -> drop), fee quoted on the
+exact signed bytes via payment_queryInfo, cumulative budget
+min(1.0, 0.85*free) incl. dispatch-error fees, balance unknown
+refuses, max 3/run, dedup vs reclaimed_channels, merge-on-write.
+submitted_unknown (+tx hash, nonce, era expiry, pre-state) recorded
+BEFORE author_submitExtrinsic; unknown outcomes never blind-retried,
+resolve by channel state / account nonce / finalized head vs era
+expiry (+64 margin); one stale-nonce refetch+rebuild. wallet_tx flock
+serializes reclaim against CLI session opens (same account nonce);
+session path waits <=180s then proceeds (never blocks earning).
+Keystore unlock reuses Phase 2 (global serializer, address-mismatch
+refuse+fallback); signature/extrinsic never logged (hash/call/fee
+only), signed bytes travel in curl stdin body.
+
+Flag per agent: `state/reclaim_native_mode` = node|shadow|native
+(env FLOP_RECLAIM_MODE default, absent/invalid = node). Shadow:
+native construct+sign+price every cycle (cheap; Node spawn stays
+10-min throttled at unaffordable fees), Node still submits/refuses,
+constructions logged to logs/reclaim-shadow-YYYY-MM-DD.log, no state
+mutated. Native: Rust submits, inclusion poll 60s, pre-submit error
+with nothing submitted falls back to Node.
+
+Rollout result (14 Dec 2026, MISTAKES #64): deployed default-node
+(binary a7514a59..., prev 21bae69a kept as flop-fleetd.prev-phase3-node;
+5 tmux, dashboard 401 local+public, attempts/balances/vouchers
+unchanged, faucet native 0 fallback), then shadow fleet-wide:
+20/20 constructions (5 each agents 02/03/05/09, the escrow-locked
+friends; other agents have no known channels), 0 fallback/mismatch,
+fee 1.326-1.352 FLOP at 98.1-100x multiplier, budget_ok=false 20/20
+correctly refusing vs free ~0.074-0.093, Node bridge in-shadow runs
+submitted=0 agreeing, unlock median 413ms, CPU window 0.31 vCPU,
+memory.current ~201MB. LIVE SUBMIT PENDING fee dip: multiplier
+~99-100x vs canary thresholds 02<=4.87x, 03<=5.29x, 05<=4.20x,
+09<=4.96x (clamp(0.85*bal/0.015016,3.5,5.5)); shadow stays on,
+Node still submits if a dip comes first.
+Node bridges remaining: session open (CLI), reclaim fallback + hourly
+channel scan (find-channel-by-tx), live-offer check, dashboard.py.
+Rollback: write node to state/reclaim_native_mode (instant, per
+agent), prev binary /opt/flop-rust/flop-fleetd.prev-phase3-node,
+shell rollback unchanged.
