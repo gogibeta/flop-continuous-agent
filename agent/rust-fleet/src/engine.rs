@@ -10,6 +10,7 @@ use crate::faucet;
 use crate::fee;
 use crate::guards::*;
 use crate::http::{CurlTransport, Semaphore, SharedCache, Transport};
+use crate::reclaim_native::{self, ReclaimMode};
 use crate::registry::Registry;
 use crate::session::{self, SessionRequest};
 use crate::state::AgentState;
@@ -33,6 +34,10 @@ pub struct Engine {
     bridge_permits: Semaphore,
     /// Last per-cycle reclaim bridge run per agent (throttle below).
     last_reclaim: Mutex<BTreeMap<u32, i64>>,
+    /// Last full (Node-bridge-including) reclaim run per agent: shadow
+    /// constructions run every cycle, the Node spawn stays 10-min
+    /// throttled at unaffordable fees (Phase 3).
+    last_reclaim_node: Mutex<BTreeMap<u32, i64>>,
     /// Agents whose shadow hash comparison mismatched: shadow disabled
     /// in-memory for the process lifetime (Node keeps sending; rollout
     /// must stop and investigate — see faucet_shot).
@@ -108,6 +113,7 @@ impl Engine {
             registry,
             bridge_permits: Semaphore::new(3),
             last_reclaim: Mutex::new(BTreeMap::new()),
+            last_reclaim_node: Mutex::new(BTreeMap::new()),
             shadow_disabled: Mutex::new(BTreeSet::new()),
         }
     }
@@ -827,18 +833,37 @@ impl Engine {
                     .fee_multiplier(now)
                     .map(|m| m <= 5.5)
                     .unwrap_or(false);
-                let due = {
+                // Phase 3: shadow constructions are cheap (1 unlock +
+                // RPC reads, no Node spawn) and run every cycle so
+                // shadow proof accumulates on scheduled cycles even
+                // while fees make submits unaffordable; the Node
+                // bridge part stays on the 10-min/affordable throttle.
+                // Native with a submitted_unknown polls resolution
+                // every cycle. Node mode unchanged.
+                let mode = self.reclaim_mode(agent);
+                let (due, node_too) = {
                     let mut last = self.last_reclaim.lock().unwrap();
                     let prev = last.get(&agent.num).copied().unwrap_or(0);
-                    if affordable_zone || now - prev >= 600 {
+                    let mut last_node = self.last_reclaim_node.lock().unwrap();
+                    let prev_node = last_node.get(&agent.num).copied().unwrap_or(0);
+                    let full_due = affordable_zone || now - prev_node >= 600;
+                    let due = match mode {
+                        ReclaimMode::Shadow => now - prev >= 110,
+                        ReclaimMode::Native => {
+                            full_due || reclaim_native::has_submitted_unknown(agent)
+                        }
+                        ReclaimMode::Node => affordable_zone || now - prev >= 600,
+                    };
+                    if due {
                         last.insert(agent.num, now);
-                        true
-                    } else {
-                        false
+                        if full_due {
+                            last_node.insert(agent.num, now);
+                        }
                     }
+                    (due, full_due)
                 };
                 if due {
-                    let msg = self.run_reclaim(agent, true);
+                    let msg = self.run_reclaim_mode(agent, true, node_too);
                     st.log("INFO", &msg, now);
                 }
             } else if self.cfg.dry_run {
@@ -1458,6 +1483,23 @@ impl Engine {
         env.insert("ENDPOINT".into(), req.endpoint.clone());
         env.insert("MAX_FLOP".into(), esc6(req.escrow));
         env.insert("PROMPT".into(), req.prompt.clone());
+        // Per-wallet tx serialization (Phase 3): session-open and
+        // native/Node reclaim share the account nonce. Reclaim holds
+        // wallet_tx.lock for at most ~90s (shadow ~10s); wait up to
+        // 180s, then proceed anyway (never block earning on a stuck
+        // reclaim — stale-nonce refetch covers the residual race).
+        let _wallet_lock = crate::util::FileLock::acquire(
+            &st.cfg.state_dir().join("wallet_tx.lock"),
+            Duration::from_secs(180),
+            600,
+        );
+        if _wallet_lock.is_none() {
+            st.log(
+                "WARN",
+                "spend: wallet_tx lock timeout — proceeding (reclaim may race nonce)",
+                now,
+            );
+        }
         let res = session::run_with_timeout(
             "bash",
             &[wrapper],
@@ -1538,9 +1580,29 @@ impl Engine {
         ))
     }
 
+    /// Per-agent reclaim execution mode (Phase 3):
+    /// state/reclaim_native_mode wins over env FLOP_RECLAIM_MODE,
+    /// default node. Read every run: rollout/rollback are flag flips.
+    pub fn reclaim_mode(&self, agent: &AgentConfig) -> ReclaimMode {
+        let flag = std::fs::read_to_string(agent.state_dir().join("reclaim_native_mode")).ok();
+        reclaim_native::resolve_mode(
+            flag.as_deref(),
+            agent.env.get("FLOP_RECLAIM_MODE").map(|s| s.as_str()),
+        )
+    }
+
     /// Per-cycle reclaim (master reclaim_check): tracked channels only,
-    /// under the known_channels flock, Node bridge submits.
+    /// under the known_channels flock. Node mode: Node bridge submits
+    /// (unchanged). Shadow: native construct+sign+price, then Node
+    /// bridge when node_too (10-min/affordable throttle). Native:
+    /// Rust submits; pre-submit error with nothing submitted falls
+    /// back to the Node bridge loudly. wallet_tx flock serializes
+    /// against CLI session opens for the same account nonce.
     pub fn run_reclaim(&self, agent: &AgentConfig, live: bool) -> String {
+        self.run_reclaim_mode(agent, live, true)
+    }
+
+    pub fn run_reclaim_mode(&self, agent: &AgentConfig, live: bool, node_too: bool) -> String {
         let st = AgentState::new(agent.clone());
         if st.known_channels().is_empty() {
             return "reclaim: no known channels tracked".into();
@@ -1559,10 +1621,52 @@ impl Engine {
             Some(l) => l,
             None => return "reclaim: known_channels lock timeout — skipping this cycle".into(),
         };
-        match self.run_node_bridge(agent, "reclaim-timeout.mjs", &["--live"], 180) {
-            Some((rc, tail)) => format!("reclaim rc={} {}", rc, tail),
-            None => "reclaim: reclaim-timeout.mjs missing — reported only".into(),
+        self.run_reclaim_locked(agent, node_too)
+    }
+
+    /// Reclaim body with known_channels flock already held (hourly
+    /// scan path shares it). Acquires wallet_tx flock (skip cycle on
+    /// timeout: a session open is in flight for this wallet).
+    fn run_reclaim_locked(&self, agent: &AgentConfig, node_too: bool) -> String {
+        let _wallet = match crate::util::FileLock::acquire(
+            &agent.state_dir().join("wallet_tx.lock"),
+            Duration::from_secs(30),
+            600,
+        ) {
+            Some(l) => l,
+            None => {
+                return "reclaim: wallet_tx lock timeout (session open in flight) — skipping"
+                    .into()
+            }
+        };
+        let mode = self.reclaim_mode(agent);
+        if mode == ReclaimMode::Node {
+            return match self.run_node_bridge(agent, "reclaim-timeout.mjs", &["--live"], 180) {
+                Some((rc, tail)) => format!("reclaim rc={} {}", rc, tail),
+                None => "reclaim: reclaim-timeout.mjs missing — reported only".into(),
+            };
         }
+        let rpc = reclaim_native::HttpRpc {
+            url: reclaim_native::https_rpc_url(&self.cfg.rpc_url),
+            transport: self.transport.as_ref(),
+        };
+        let run = reclaim_native::run_reclaim_native(agent, &rpc, mode, 60);
+        let mut msg = run.lines.join(" | ");
+        if let Some(why) = &run.fallback {
+            msg.push_str(&format!(
+                " | RECLAIM_NATIVE_FALLBACK reason={why} -> node bridge"
+            ));
+            match self.run_node_bridge(agent, "reclaim-timeout.mjs", &["--live"], 180) {
+                Some((rc, tail)) => msg.push_str(&format!(" | reclaim rc={rc} {tail}")),
+                None => msg.push_str(" | reclaim-timeout.mjs missing — reported only"),
+            }
+        } else if mode == ReclaimMode::Shadow && node_too {
+            match self.run_node_bridge(agent, "reclaim-timeout.mjs", &["--live"], 180) {
+                Some((rc, tail)) => msg.push_str(&format!(" | reclaim rc={rc} {tail}")),
+                None => msg.push_str(" | reclaim-timeout.mjs missing — reported only"),
+            }
+        }
+        msg
     }
 
     /// Hourly stranded-escrow scan+reclaim for all agents (master
@@ -1620,10 +1724,11 @@ impl Engine {
                 Some((rc, tail)) => out.push(format!("{} scan_exit={} {}", agent.label(), rc, tail)),
                 None => out.push(format!("{} find-channel-by-tx.mjs missing — scan skipped", agent.label())),
             }
-            match self.run_node_bridge(agent, "reclaim-timeout.mjs", &["--live"], 180) {
-                Some((rc, tail)) => out.push(format!("{} reclaim_exit={} {}", agent.label(), rc, tail)),
-                None => out.push(format!("{} reclaim-timeout.mjs missing — reported only", agent.label())),
-            }
+            out.push(format!(
+                "{} reclaim: {}",
+                agent.label(),
+                self.run_reclaim_locked(agent, true)
+            ));
         }
         out.push("hourly scan/reclaim done".into());
         out
