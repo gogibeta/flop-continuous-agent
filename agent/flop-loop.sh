@@ -1118,7 +1118,11 @@ PY
 # the actual escrow. The old fixed-escrow 0.9 / 25% pre-check blocked
 # every agent at ~31x, including funded wallets whose 1.48 escrow fee
 # ratio was ~25%. 50% is the community paymentInfo gate; low-balance
-# 0.5 escrow therefore needs fee <=0.25 and honestly refuses at ~0.38.
+# Low-balance escrow is variable max(0.5, 2x fee) via ratio_floor,
+# so fee <=50% escrow holds up to the balance limit (fee <=
+# (balance-reserve)/3, ~0.264-0.277 for the ~0.85 friends); the old
+# hard 0.25 recheck cap was removed 14 Dec 2026 (MISTAKES #58),
+# scoped to low-balance-eligible agents only.
 fee_too_high() { # $1=escrow $2=live fee -> prints 1 if too high
   python3 -c 'import sys
 try:
@@ -1134,7 +1138,7 @@ except Exception:
 # re-reads a fee no older than 60s: first the fleet fee-sniper state
 # file (polled every 30s, two sources cross-checked), else
 # live_fee_estimate with both source ages tightened to 60s. Prints
-# "<fee> <source>" or nothing. Low-balance aborts on empty/>0.25/
+# "<fee> <source>" or nothing. Low-balance aborts on empty/
 # above balance-fit BEFORE the attempt is counted; funded agents abort
 # only above the unchanged 1.0 cap, so their behaviour is unchanged
 # when the sniper is down.
@@ -1706,7 +1710,7 @@ print(f"{target:.6f}" if target >= ratio else f"{ratio:.6f}")' \
     recheck_fee="${recheck%% *}"; recheck_src="${recheck#* }"
     if [ "$low_eligible" = "1" ]; then
       if [ -z "$recheck_fee" ] || \
-         [ "$(python3 -c 'import sys; fee,esc,bal,res=[float(x) for x in sys.argv[1:5]]; print(1 if fee>0.25 or fee>bal-esc-res else 0)' "$recheck_fee" "$esc" "$bal" "$reserve_now" 2>/dev/null || echo 1)" = "1" ] || \
+         [ "$(python3 -c 'import sys; fee,esc,bal,res=[float(x) for x in sys.argv[1:5]]; print(1 if fee>bal-esc-res else 0)' "$recheck_fee" "$esc" "$bal" "$reserve_now" 2>/dev/null || echo 1)" = "1" ] || \
          [ "$(fee_too_high "$esc" "$recheck_fee")" = "1" ]; then
         log WARN "spend: ABORTED before attempt — low-balance fresh-fee recheck fee=${recheck_fee:-unavailable} (${recheck_src:-none}) escrow=$esc balance=$bal reserve=$reserve_now; no attempt counted, registry released"
         state_put last_spend_decision "refused: low-balance fresh-fee recheck (fee=${recheck_fee:-unavailable} escrow=$esc)"
@@ -2065,7 +2069,7 @@ EOF
   local max_esc
   max_esc="$(python3 -c 'import sys; print(f"{max(0,float(sys.argv[1])-float(sys.argv[2])-float(sys.argv[3])):.6f}")' "$bal" "$fee" "$reserve_now" 2>/dev/null || echo 0)"
   if [ "$low_eligible" = "1" ]; then
-    log WARN "spend: low-balance bootstrap cannot spend yet — balance=$bal fee~$fee reserve=$reserve_now max_affordable_escrow=$max_esc required>=0.5 (miner_paid=0.425) and fee<=0.25 by 50% ratio gate; gated_attempts=$offer_attempts affordability_skips=$offer_skips"
+    log WARN "spend: low-balance bootstrap cannot spend yet — balance=$bal fee~$fee reserve=$reserve_now max_affordable_escrow=$max_esc required>=0.5 (miner_paid=0.425), escrow=max(0.5,2x fee) by 50% ratio gate; gated_attempts=$offer_attempts affordability_skips=$offer_skips"
     state_put last_spend_decision "refused: low-balance fee/affordability (balance=$bal fee=$fee max_escrow=$max_esc)"
   else
     log INFO "spend: no candidate passed — balance=$bal fee~$fee reserve=$reserve_now max_affordable_escrow=$max_esc floor=$floor gated_attempts=$offer_attempts affordability_skips=$offer_skips"
