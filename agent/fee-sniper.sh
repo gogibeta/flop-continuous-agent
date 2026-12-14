@@ -24,20 +24,25 @@
 #   cross-check every 60s must both be fresh (<=90s) and agree within
 #   20%; feePaused, mult >45, stale or disagreeing sources => no
 #   trigger (normal cycles still run; only the early wake is lost).
-# - Trigger: effective fee (max of both sources) <=0.22 sustained 2
-#   consecutive polls. Sequential order 04,08,07,10; one outstanding
-#   trigger fleet-wide and >=600s between triggers, so the dip never
+# - Trigger: effective fee (max of both sources) <=0.24 in 2 of the
+#   last 3 polls (one flap tolerated; ratio gate needs fee <=0.25 at
+#   0.5 escrow, hard recheck cap 0.25 unchanged). Sequential order
+#   04,08,07,10; one outstanding trigger fleet-wide, >=240s between
+#   triggers, triggers expire after 600s unconsumed, so the dip never
 #   herds all four into candidate selection at once. One trigger per
-#   dip episode per agent (episode ends when fee >0.27, hysteresis)
+#   dip episode per agent (episode ends when fee >0.29, hysteresis)
 #   plus a persisted 30-min per-agent cooldown. Only agents with
-#   state/low_balance_enabled, refill locked, balance >=0.49,
-#   attempts <24 today, not already in the fleet registry, and
-#   registry count <5 are triggered.
-# - Reclaim wake: mult <=5 sustained 2 polls also early-wakes
-#   02/03/05/09 (escrow-locked ~0.08 wallets) in order, same
-#   one-at-a-time / spacing / episode / cooldown discipline, so their
-#   loop reclaim retries promptly while the reclaim fee budget
-#   min(1.0, 0.85*free) can fit. Reclaim logic/budget unchanged.
+#   state/low_balance_enabled, refill not unlocked, balance
+#   >=0.55+fee and <3, attempts <24 today, not spend-paused, not
+#   already in the fleet registry, and registry count <5 trigger.
+# - Reclaim wake: mult at/below a per-agent balance-aware threshold
+#   clamp(0.85*balance/0.015016, 3.5, 5.5) in 2 of last 3 polls also
+#   early-wakes 02/03/05/09 (escrow-locked ~0.08 wallets) in order,
+#   same one-at-a-time / spacing / episode / cooldown discipline,
+#   only with tracked known_channels, balance <0.3 and not
+#   spend-paused, so their loop reclaim retries promptly while the
+#   reclaim fee budget min(1.0, 0.85*free) can fit. Reclaim
+#   logic/budget unchanged.
 # - Writes /opt/flop-fee-state.json atomically every poll:
 #   {fee, mult, ts, ok, reason, sources{...}}. flop-loop.sh reads it
 #   for the pre-attempt fresh-fee recheck (<=60s) in run_spend_session.
@@ -68,13 +73,16 @@ TEST_FILE = os.environ.get("FEE_SNIPER_TEST_FILE", "/opt/flop-fee-sniper-test-th
 LOCK_FILE = os.environ.get("FEE_SNIPER_LOCK", "/opt/flop-fee-sniper.lock")
 POLL_SECS = float(os.environ.get("FEE_SNIPER_POLL_SECS", "30"))
 LIVE_PICK_EVERY = float(os.environ.get("FEE_SNIPER_LIVE_PICK_SECS", "60"))
-DIP_FEE = 0.22            # trigger threshold (ratio gate needs <=0.25)
-EPISODE_END_FEE = 0.27    # hysteresis: dip episode ends above this
-RECLAIM_MULT = 5.0        # reclaim budget fits only at very low mult
+DIP_FEE = 0.24            # trigger threshold (ratio gate needs <=0.25)
+EPISODE_END_FEE = 0.29    # hysteresis: dip episode ends above this
+RECLAIM_MULT_MIN = 3.5    # per-agent reclaim threshold floor (see below)
+RECLAIM_MULT_MAX = 5.5    # per-agent reclaim threshold cap
+RECLAIM_FEE_PER_MULT = 0.015016  # timeout fee ~= this x multiplier
 MAX_MULT = 45.0           # fail-closed above this
 STALE_SECS = 90
 AGREE_TOL = 0.20
-TRIGGER_SPACING = 600     # >=10min between any two triggers fleet-wide
+TRIGGER_SPACING = 240     # >=4min between any two triggers fleet-wide
+TRIGGER_TTL = 600         # unconsumed trigger expires after 10min
 COOLDOWN = 1800           # 30min per-agent persisted cooldown
 LOW_ORDER = ["04", "08", "07", "10"]
 RECLAIM_ORDER = ["02", "03", "05", "09"]
@@ -131,35 +139,103 @@ def attempts_today(n):
     except Exception:
         return 99  # unreadable count: fail closed, do not trigger
 
-def low_eligible(n, now, reg):
-    if not os.path.exists(os.path.join(agent_dir(n), "state", "low_balance_enabled")):
-        return "low_balance not enabled"
-    if read_state(n, "mintfleet_refill_unlocked") != "false":
-        return "refill not locked"
+def spend_paused(n, now):
     try:
-        bal = float(read_state(n, "balance"))
+        return float(read_state(n, "spend_paused_until") or 0) > now
     except Exception:
-        return "balance unread"
-    if bal < 0.49:
-        return f"balance {bal} < 0.49"
-    if attempts_today(n) >= 24:
-        return "attempts >= 24"
+        return False
+
+def in_registry(n, reg):
     ss58 = ""
     try:
         ss58 = open(os.path.join(agent_dir(n), "keys", ".identity")).readline().strip()
     except Exception:
         pass
-    if ss58 and reg is not None and ss58 in reg:
+    return bool(ss58 and reg is not None and ss58 in reg)
+
+def low_eligible(n, now, reg, fee=None):
+    if not os.path.exists(os.path.join(agent_dir(n), "state", "low_balance_enabled")):
+        return "low_balance not enabled"
+    # Mirror the loop: refill unlocked is the only disqualifier; a
+    # missing/stale "false" must not block the wake (loop gates decide).
+    if read_state(n, "mintfleet_refill_unlocked") == "true":
+        return "refill unlocked"
+    try:
+        bal = float(read_state(n, "balance"))
+    except Exception:
+        return "balance unread"
+    need = 0.55 + (fee if fee is not None else DIP_FEE)
+    if bal < need:
+        return f"balance {bal} < 0.55+fee={need:.4f}"
+    if bal >= 3:
+        return f"balance {bal} >= 3 (not low-balance)"
+    if spend_paused(n, now):
+        return "spend paused (3-fail)"
+    if attempts_today(n) >= 24:
+        return "attempts >= 24"
+    if in_registry(n, reg):
         return "already in fleet registry (session running)"
     return ""
+
+def reclaim_threshold(bal):
+    return max(RECLAIM_MULT_MIN, min(RECLAIM_MULT_MAX,
+               0.85 * bal / RECLAIM_FEE_PER_MULT))
+
+def reclaim_eligible(n, now, reg, mult):
+    # Returns (reason, threshold); reason "" means eligible.
+    try:
+        known = json.load(open(os.path.join(
+            agent_dir(n), "state", "known_channels.json")))
+        if not isinstance(known, list) or not known:
+            return "no tracked known_channels", None
+    except Exception:
+        return "known_channels unreadable/empty", None
+    try:
+        bal = float(read_state(n, "balance"))
+    except Exception:
+        return "balance unread", None
+    if bal >= 0.3:
+        return f"balance {bal} >= 0.3 (not escrow-locked)", None
+    if spend_paused(n, now):
+        return "spend paused (3-fail)", None
+    if in_registry(n, reg):
+        return "already in fleet registry (session running)", None
+    thr = reclaim_threshold(bal)
+    if mult is None or mult > thr:
+        return f"mult {mult} > balance-aware threshold {thr:.2f} (bal={bal})", thr
+    return "", thr
 
 def trigger_path(n):
     return os.path.join(agent_dir(n), "state", "fee_dip_trigger")
 
-def any_trigger_outstanding():
+def any_trigger_outstanding(now=None):
+    now = time.time() if now is None else now
     for n in LOW_ORDER + RECLAIM_ORDER:
-        if os.path.exists(trigger_path(n)):
-            return n
+        path = trigger_path(n)
+        if not os.path.exists(path):
+            continue
+        ts = None
+        try:
+            for tok in open(path).read().split():
+                if tok.startswith("ts="):
+                    ts = float(tok[3:])
+        except Exception:
+            pass
+        if ts is None:
+            try:
+                ts = os.path.getmtime(path)
+            except Exception:
+                ts = now
+        if now - ts > TRIGGER_TTL:
+            # A trigger nobody consumed (loop wedged/dead) must not
+            # block the fleet forever; the wake is stale anyway.
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            log(f"expired stale trigger for agent-{n} age={int(now - ts)}s > TTL {TRIGGER_TTL}s")
+            continue
+        return n
     return ""
 
 def cooldown_ok(n, kind, now):
@@ -213,11 +289,14 @@ def main():
     if not ss58:
         log("ERROR no agent-01 SS58 from keys/.identity or $AGENT — cannot poll MintFleet")
         return 1
-    log(f"started poll={POLL_SECS:.0f}s dip_fee<={DIP_FEE} order={','.join(LOW_ORDER)} "
-        f"reclaim_mult<={RECLAIM_MULT} order={','.join(RECLAIM_ORDER)}")
+    log(f"started poll={POLL_SECS:.0f}s dip_fee<={DIP_FEE} episode_end>{EPISODE_END_FEE} "
+        f"spacing={TRIGGER_SPACING}s trigger_ttl={TRIGGER_TTL}s sustained=2of3 "
+        f"order={','.join(LOW_ORDER)} "
+        f"reclaim_mult=clamp(0.85*bal/{RECLAIM_FEE_PER_MULT},{RECLAIM_MULT_MIN},{RECLAIM_MULT_MAX}) "
+        f"order={','.join(RECLAIM_ORDER)}")
     ep = load_episode()
-    dip_count = 0        # consecutive polls fee<=DIP_FEE with ok sources
-    reclaim_count = 0    # consecutive polls mult<=RECLAIM_MULT with ok sources
+    dip_hist = []        # last 3 ok fees (None = not-ok poll)
+    reclaim_hist = []    # last 3 ok mults (None = not-ok poll)
     live_fee, live_ts = None, 0.0
     while True:
         now = time.time()
@@ -289,19 +368,31 @@ def main():
             atomic_json(FEE_STATE, state)
         except Exception as e:
             log(f"WARN cannot write {FEE_STATE}: {e}")
-        # --- episode / sustained counters ---
-        if ok and fee is not None and fee <= DIP_FEE:
-            dip_count += 1
-        else:
-            dip_count = 0
-        if ok and mult is not None and mult <= RECLAIM_MULT:
-            reclaim_count += 1
-        else:
-            reclaim_count = 0
+        # --- heartbeat for watchdog hung-detection ---
+        try:
+            hb = os.path.join(AGENT01_DIR, "state", "fee_sniper_heartbeat")
+            tmp = f"{hb}.tmp.{os.getpid()}"
+            with open(tmp, "w") as f:
+                f.write(str(int(now)))
+            os.replace(tmp, hb)
+        except Exception:
+            pass
+        # --- episode / sustained counters: 2 of last 3 polls, so one
+        # flapping source read does not reset a real dip ---
+        dip_hist.append(fee if (ok and fee is not None) else None)
+        dip_hist = dip_hist[-3:]
+        dip_count = sum(1 for f in dip_hist if f is not None and f <= DIP_FEE)
+        reclaim_hist.append(mult if (ok and mult is not None) else None)
+        reclaim_hist = reclaim_hist[-3:]
+        reclaim_count = sum(1 for m in reclaim_hist
+                            if m is not None and m <= RECLAIM_MULT_MAX)
+        def reclaim_sustained(thr):
+            return sum(1 for m in reclaim_hist
+                       if m is not None and m <= thr) >= 2
         if fee is not None and fee > EPISODE_END_FEE and ep["dip"]["active"]:
             ep["dip"] = {"active": False, "triggered": []}
             log(f"dip episode ended fee={fee:.4f} > {EPISODE_END_FEE}")
-        if mult is not None and mult > RECLAIM_MULT + 2 and ep["reclaim"]["active"]:
+        if mult is not None and mult > RECLAIM_MULT_MAX + 2 and ep["reclaim"]["active"]:
             ep["reclaim"] = {"active": False, "triggered": []}
             log(f"reclaim episode ended mult={mult:.2f}")
         # --- test override (dry wake proof; records nothing) ---
@@ -321,7 +412,7 @@ def main():
                 and ep.get("last_test_token") != test_token and not ONCE):
             reg = registry_agents(now)
             for n in LOW_ORDER:
-                why = low_eligible(n, now, reg)
+                why = low_eligible(n, now, reg, fee)
                 if why:
                     log(f"test trigger skip agent-{n}: {why}")
                     continue
@@ -336,7 +427,7 @@ def main():
                 ep["last_test_token"] = test_token
         elif not ONCE and ok and fee is not None:
             # --- real triggers: low-balance first, then reclaim ---
-            outstanding = any_trigger_outstanding()
+            outstanding = any_trigger_outstanding(now)
             spacing_ok = now - float(ep.get("last_trigger_ts") or 0) >= TRIGGER_SPACING
             reg = registry_agents(now)
             if outstanding:
@@ -356,7 +447,7 @@ def main():
                     if not cooldown_ok(n, "dip", now):
                         log(f"skip agent-{n}: 30min trigger cooldown")
                         continue
-                    why = low_eligible(n, now, reg)
+                    why = low_eligible(n, now, reg, fee)
                     if why:
                         log(f"skip agent-{n}: {why}")
                         continue
@@ -368,10 +459,10 @@ def main():
                         f"episode_triggered={ep['dip']['triggered']}")
                     triggered = True
                     break
-                if not triggered and reclaim_count < 2:
+                if not triggered:
                     log("dip sustained but no eligible low-balance agent left this episode")
             if (not triggered and not outstanding and spacing_ok
-                    and reg is not None and len(reg) < 5 and reclaim_count >= 2):
+                    and reg is not None and len(reg) < 5):
                 if not ep["reclaim"]["active"]:
                     ep["reclaim"] = {"active": True, "triggered": []}
                     log(f"reclaim episode started mult={mult:.2f} fee={fee:.4f}")
@@ -383,11 +474,19 @@ def main():
                         continue
                     if os.path.exists(trigger_path(n)):
                         continue
+                    why, thr = reclaim_eligible(n, now, reg, mult)
+                    if why:
+                        log(f"reclaim skip agent-{n}: {why}")
+                        continue
+                    if not reclaim_sustained(thr):
+                        log(f"reclaim skip agent-{n}: mult<={thr:.2f} not sustained 2of3 yet")
+                        continue
                     touch_trigger(n, "reclaim", fee, mult)
                     record_cooldown(n, "reclaim", now)
                     ep["reclaim"]["triggered"].append(n)
                     ep["last_trigger_ts"] = int(now)
-                    log(f"TRIGGER agent-{n} reclaim early-wake mult={mult:.2f} fee={fee:.4f} "
+                    log(f"TRIGGER agent-{n} reclaim early-wake mult={mult:.2f} "
+                        f"threshold={thr:.2f} fee={fee:.4f} "
                         f"episode_triggered={ep['reclaim']['triggered']}")
                     triggered = True
                     break
