@@ -411,8 +411,12 @@ pub fn decide(
     now: i64,
 ) -> FaucetAction {
     if egress.blocked_until > now {
+        // Full backoff (was capped 60s): spend-missing locked agents
+        // cannot grant until they settle, so re-shooting the Node
+        // claim bridge every ~90s was the fleet's dominant CPU sink.
+        // Driver wakes early if refill flips unlocked (settle proof).
         return FaucetAction::Wait {
-            secs: (egress.blocked_until - now).min(60),
+            secs: (egress.blocked_until - now).min(300),
             why: "faucet backoff".into(),
         };
     }
@@ -420,7 +424,7 @@ pub fn decide(
         if let Some(next) = c.next_at_epoch {
             if next > now {
                 return FaucetAction::Wait {
-                    secs: (next - now).min(60),
+                    secs: (next - now).min(300),
                     why: "claim nextAt".into(),
                 };
             }
@@ -449,7 +453,7 @@ pub fn decide(
     } else if direct_locked {
         if !proxy_available {
             return FaucetAction::Wait {
-                secs: (egress.direct_blocked_until - now).clamp(1, 60),
+                secs: (egress.direct_blocked_until - now).clamp(1, 300),
                 why: "direct IP locked and all proxies cooled".into(),
             };
         }
@@ -595,6 +599,12 @@ pub fn proxy_key(proxy: &str) -> &str {
     proxy.rsplit('@').next().unwrap_or(proxy)
 }
 /// Pace: never faster than 30s, jitter only lengthens.
+/// Thread sleep between faucet shots: honour the computed wait
+/// (backoff/retry-after) with the 30s pace floor, capped at 300s so
+/// heartbeat/state re-decision stays fresh on long caps.
+pub fn sleep_secs(wait_secs: i64) -> u64 {
+    wait_secs.clamp(30, 300) as u64
+}
 pub fn pace_secs(requested: i64, jitter: i64) -> i64 {
     requested.max(30) + jitter.clamp(0, 10)
 }
@@ -720,6 +730,9 @@ mod tests {
         cd.insert("2.2.2.2:80".to_string(), 2000i64);
         assert!(choose_proxy(&proxies, &cd, 1000, 0).is_none());
         assert_eq!(pace_secs(5, 0), 30);
+        assert_eq!(sleep_secs(5), 30);
+        assert_eq!(sleep_secs(120), 120);
+        assert_eq!(sleep_secs(86_400), 300);
         assert_eq!(pace_secs(45, 10), 55);
         assert_eq!(next_nonce(100, Some(100)), 101);
         assert_eq!(next_nonce(200, Some(100)), 200);
