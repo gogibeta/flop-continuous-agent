@@ -33,6 +33,7 @@ fn usage() -> &'static str {
        fee-sniper          fee-dip early-wake poller (--once for one poll)\n\
        watchdog            supervision scan (--execute to revive; staging=report-only)\n\
        reclaim --agent N   reclaim scan (--dry-run default; --live submits via Node bridge)\n\
+       reclaim --hourly    hourly scan+reclaim all agents once (watchdog parity)\n\
        self-test           config/guard check, no network, no spend\n\
        simulate            staging simulation: 10 agents vs fixtures, latency/CPU/RSS\n\
        cpu-bench           guard/candidate hot-loop benchmark\n\
@@ -64,6 +65,7 @@ struct Args {
     once: bool,
     execute: bool,
     live: bool,
+    hourly: bool,
 }
 fn parse_args() -> Args {
     let mut a = Args::default();
@@ -78,6 +80,7 @@ fn parse_args() -> Args {
             "--once" => a.once = true,
             "--execute" => a.execute = true,
             "--live" => a.live = true,
+            "--hourly" => a.hourly = true,
             "--root" => {
                 i += 1;
                 a.root = argv.get(i).map(PathBuf::from);
@@ -250,8 +253,38 @@ fn fixture_transport() -> Arc<FixtureTransport> {
             "live.138".into(),
             200,
             json!({"miner":"miner000","endpoint":"https://miner000.example",
-                   "model":"qwen/qwen3-14b","network_open_fee_flop_now":0.09})
+                   "model":"qwen/qwen3-14b","network_open_fee_flop_now":0.09,
+                   "min_escrow_flop":0.5,"waiting":0,"in_progress":0})
             .to_string(),
+        ),
+        (
+            "flop-catalog.firstset.xyz/v1/pick".into(),
+            200,
+            json!({"pick":{"account":"miner000","origin":"https://miner000.example",
+                   "ready24h":0.9,"modelHash":"hash0","latencyMs":100,
+                   "price":{"minEscrow":0.5,"maxDuration":1200}},
+                   "fallbacks":[]})
+            .to_string(),
+        ),
+        (
+            "flop-catalog.firstset.xyz/v1/miners".into(),
+            200,
+            json!({"miners":[]}).to_string(),
+        ),
+        (
+            "flopmesh.com/api/miners".into(),
+            200,
+            json!({"data":[]}).to_string(),
+        ),
+        (
+            "flopmesh.com/api/session-offers".into(),
+            200,
+            json!({"data":[]}).to_string(),
+        ),
+        (
+            "flopscan.io/api/accounts".into(),
+            200,
+            json!({"error":"fixture flap"}).to_string(),
         ),
         (
             "flopscan.io/api/miners".into(),
@@ -370,6 +403,19 @@ fn cpu_bench() -> i32 {
     0
 }
 
+/// Acquire lifetime single-instance flock(s); a second daemon (Rust or
+/// shell, same flock(2) paths) exits instead of overlapping spenders.
+fn acquire_locks(paths: &[PathBuf]) -> Result<Vec<util::DaemonLock>, PathBuf> {
+    let mut held = Vec::new();
+    for path in paths {
+        match util::DaemonLock::try_acquire(path) {
+            Some(l) => held.push(l),
+            None => return Err(path.clone()),
+        }
+    }
+    Ok(held)
+}
+
 fn main() {
     let args = parse_args();
     let code = match args.cmd.as_str() {
@@ -424,6 +470,13 @@ fn main() {
         }
         "fee-sniper" => {
             let cfg = build_config(&args);
+            let _locks = match acquire_locks(&[cfg.root.join("flop-fee-sniper.lock")]) {
+                Ok(l) => l,
+                Err(path) => {
+                    eprintln!("fee-sniper: another instance holds {} — exiting", path.display());
+                    std::process::exit(1);
+                }
+            };
             let engine = engine::curl_engine(cfg);
             let mut state = ops::SniperState::default();
             let write = !args.dry_run;
@@ -438,7 +491,36 @@ fn main() {
         }
         "watchdog" => {
             let cfg = build_config(&args);
+            let _locks = match acquire_locks(&[cfg.root.join("flop-watchdog.lock")]) {
+                Ok(l) => l,
+                Err(path) => {
+                    eprintln!("watchdog: another instance holds {} — exiting", path.display());
+                    std::process::exit(1);
+                }
+            };
+            let engine = engine::curl_engine(cfg.clone());
+            let mut last_reclaim: i64 = 0;
             loop {
+                // Hourly scan+reclaim (master watchdog): immediate first
+                // run, then hourly; background thread so revival scan
+                // is never blocked. Own flock inside hourly_scan_reclaim.
+                let now = util::now_epoch();
+                if ops::hourly_due(last_reclaim, now) {
+                    last_reclaim = now;
+                    let live = engine.cfg.reclaim_allowed();
+                    if args.once {
+                        for m in engine.hourly_scan_reclaim(live) {
+                            println!("watchdog: {}", m);
+                        }
+                    } else {
+                        let e = engine::curl_engine(cfg.clone());
+                        std::thread::spawn(move || {
+                            for m in e.hourly_scan_reclaim(live) {
+                                println!("watchdog: {}", m);
+                            }
+                        });
+                    }
+                }
                 let checks = ops::watchdog_scan(&cfg, args.execute);
                 for c in &checks {
                     if c.action != "ok" {
@@ -468,13 +550,20 @@ fn main() {
                 eprintln!("reclaim: --live refused under staging/dry-run/no-spend; running dry-run");
             }
             let engine = engine::curl_engine(cfg);
-            let num = args.agent.unwrap_or(1);
-            match engine.cfg.agents.iter().find(|a| a.num == num) {
-                Some(agent) => {
-                    println!("{}", engine.run_reclaim(agent, live));
-                    0
+            if args.hourly {
+                for m in engine.hourly_scan_reclaim(live) {
+                    println!("{}", m);
                 }
-                None => 2,
+                0
+            } else {
+                let num = args.agent.unwrap_or(1);
+                match engine.cfg.agents.iter().find(|a| a.num == num) {
+                    Some(agent) => {
+                        println!("{}", engine.run_reclaim(agent, live));
+                        0
+                    }
+                    None => 2,
+                }
             }
         }
         "run" => {
@@ -487,8 +576,43 @@ fn main() {
                     cfg.staging, cfg.dry_run, cfg.no_spend, cfg.confirm_spend
                 );
             }
+            // Single-instance flock for the daemon lifetime: fleet +
+            // sniper + per-agent shell loop/faucet locks. A second
+            // Rust daemon, or a still-running shell daemon for any
+            // agent, makes this exit instead of double-spending.
+            let _locks = match acquire_locks(&cfg.daemon_lock_paths()) {
+                Ok(l) => {
+                    println!("run: daemon flock held ({} locks)", l.len());
+                    l
+                }
+                Err(path) => {
+                    eprintln!(
+                        "run: another daemon already holds {} — exiting (single spender/claim owner)",
+                        path.display()
+                    );
+                    std::process::exit(1);
+                }
+            };
             let interval = cfg.loop_interval_secs;
             let engine = Arc::new(engine::curl_engine(cfg));
+            // hourly stranded-escrow scan+reclaim thread (master
+            // watchdog schedule: immediate, then hourly)
+            {
+                let e = engine.clone();
+                std::thread::spawn(move || {
+                    let mut last: i64 = 0;
+                    loop {
+                        let now = util::now_epoch();
+                        if ops::hourly_due(last, now) {
+                            last = now;
+                            for m in e.hourly_scan_reclaim(e.cfg.reclaim_allowed()) {
+                                println!("{}", m);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                });
+            }
             // fee-sniper thread (30s)
             {
                 let e = engine.clone();
@@ -512,53 +636,89 @@ fn main() {
                         % 30;
                     std::thread::sleep(Duration::from_secs(stagger));
                     loop {
-                        let msg = e.faucet_shot(&agent, util::now_epoch());
+                        let (msg, wait) = e.faucet_shot(&agent, util::now_epoch());
                         println!("{} {}", agent.label(), msg);
-                        std::thread::sleep(Duration::from_secs(30));
+                        // Honour faucet backoff (was fixed 30s: Node
+                        // claim bridge spawned far above server pacing).
+                        // Long backoff sleeps wake early if refill flips
+                        // unlocked (a settle just landed -> grant due).
+                        let refill_at_start = std::fs::read_to_string(
+                            agent.state_dir().join("mintfleet_refill_unlocked"),
+                        )
+                        .map(|v| v.trim() == "true")
+                        .unwrap_or(false);
+                        let total = faucet::sleep_secs(wait);
+                        let mut slept = 0u64;
+                        while slept < total {
+                            let chunk = (total - slept).min(5);
+                            std::thread::sleep(Duration::from_secs(chunk));
+                            slept += chunk;
+                            if total > 60 && !refill_at_start {
+                                let now_unlocked = std::fs::read_to_string(
+                                    agent.state_dir().join("mintfleet_refill_unlocked"),
+                                )
+                                .map(|v| v.trim() == "true")
+                                .unwrap_or(false);
+                                if now_unlocked {
+                                    println!(
+                                        "{} faucet: refill unlocked — waking from backoff",
+                                        agent.label()
+                                    );
+                                    break;
+                                }
+                            }
+                        }
                     }
                 });
             }
-            // agent cycles
-            let mut cycle = 0u64;
-            loop {
-                cycle += 1;
-                let now = util::now_epoch();
-                let results: Vec<String> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = engine
-                        .cfg
-                        .agents
-                        .iter()
-                        .map(|agent| {
-                            let e = &engine;
-                            scope.spawn(move || e.agent_cycle(agent, now))
-                        })
-                        .collect();
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
-                });
-                println!("run cycle {}: {:?}", cycle, results);
-                if let Some(max) = args.cycles {
-                    if cycle >= max {
-                        break;
-                    }
-                }
-                // interruptible sleep: fee-dip trigger wakes early (5s poll)
-                let mut waited = 0;
-                while waited < interval {
-                    if engine
-                        .cfg
-                        .agents
-                        .iter()
-                        .any(|a| a.state_dir().join("fee_dip_trigger").exists())
-                    {
-                        for a in &engine.cfg.agents {
-                            let _ = std::fs::remove_file(a.state_dir().join("fee_dip_trigger"));
+            // Agent cycles: one thread per agent. Previously all 10
+            // cycled concurrently then joined, so curl/merge/dashboard
+            // bursts hit the 1.3 vCPU cap together and one long
+            // session stalled every other agent. Per-agent threads
+            // keep the same start-to-start cadence (interval+jitter
+            // after own cycle), stay de-synchronised via the startup
+            // stagger, and a fee-dip trigger wakes only its agent.
+            let max_cycles = args.cycles;
+            let mut handles = Vec::new();
+            for agent in engine.cfg.agents.clone() {
+                let e = engine.clone();
+                handles.push(std::thread::spawn(move || {
+                    let stagger = agent
+                        .address
+                        .bytes()
+                        .fold(0u64, |a, b| a.wrapping_add(b as u64))
+                        % 120;
+                    std::thread::sleep(Duration::from_secs(stagger));
+                    let mut cycle = 0u64;
+                    loop {
+                        cycle += 1;
+                        let result = e.agent_cycle(&agent, util::now_epoch());
+                        println!("run cycle {} {}: {}", cycle, agent.label(), result);
+                        if let Some(max) = max_cycles {
+                            if cycle >= max {
+                                break;
+                            }
                         }
-                        println!("run: fee-dip trigger consumed — starting cycle now");
-                        break;
+                        let wait = interval + util::rand_below(16) as u64;
+                        let mut waited = 0;
+                        while waited < wait {
+                            let trigger = agent.state_dir().join("fee_dip_trigger");
+                            if trigger.exists() {
+                                let _ = std::fs::remove_file(&trigger);
+                                println!(
+                                    "run: fee-dip trigger consumed for {} — starting cycle now",
+                                    agent.label()
+                                );
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_secs(5));
+                            waited += 5;
+                        }
                     }
-                    std::thread::sleep(Duration::from_secs(5));
-                    waited += 5;
-                }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
             }
             0
         }
