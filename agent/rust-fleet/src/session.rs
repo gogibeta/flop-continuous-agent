@@ -169,39 +169,59 @@ pub fn run_with_timeout(
             }
         }
     };
+    // Drain both pipes concurrently: verbose wrapper/CLI output can
+    // exceed the 64KB pipe buffer; polling try_wait without reading
+    // blocks the child until the timeout kill (wasted CPU + lost
+    // output). rc=124-on-timeout semantics preserved.
+    let drain = |pipe: Option<std::process::ChildStdout>| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_reader = drain(child.stdout.take());
+    let err_reader = std::thread::spawn({
+        let mut pipe = child.stderr.take();
+        move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Some(p) = pipe.as_mut() {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        }
+    });
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if Instant::now() > deadline {
                     timed_out = true;
                     let _ = child.kill();
-                    break;
+                    break child.wait().ok();
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
             }
-            Err(_) => break,
+            Err(_) => break None,
         }
-    }
-    match child.wait_with_output() {
-        Ok(out) => CommandResult {
-            rc: if timed_out {
-                124
-            } else {
-                out.status.code().unwrap_or(1)
-            },
-            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-            timed_out,
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    CommandResult {
+        rc: if timed_out {
+            124
+        } else {
+            status.and_then(|s| s.code()).unwrap_or(1)
         },
-        Err(e) => CommandResult {
-            rc: 1,
-            stdout: String::new(),
-            stderr: e.to_string(),
-            timed_out,
-        },
+        stdout: String::from_utf8_lossy(&stdout).to_string(),
+        stderr: String::from_utf8_lossy(&stderr).to_string(),
+        timed_out,
     }
 }
 
@@ -333,6 +353,21 @@ mod tests {
         // stale settle proof from before attempt window does not count
         let last = json!({"settle_tx":"0xabc","finished_at":500});
         assert_eq!(classify_outcome(&snap, &last, 0, Some(8.47), Some(true)), Outcome::Unknown);
+    }
+    #[test]
+    fn run_with_timeout_drains_large_output() {
+        // >64KB pipe buffer on both streams must not deadlock to timeout.
+        let res = run_with_timeout(
+            "python3",
+            &["-c".into(), "import sys; sys.stdout.write('x'*300000); sys.stderr.write('y'*300000)".into()],
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(20),
+        );
+        assert_eq!(res.rc, 0);
+        assert_eq!(res.stdout.len(), 300_000);
+        assert_eq!(res.stderr.len(), 300_000);
+        assert!(!res.timed_out);
     }
     #[test]
     fn reclaim_safeguards() {
