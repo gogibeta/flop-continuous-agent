@@ -64,7 +64,7 @@ only, using `recent[]` as a fallback when `streams` is empty.
 
 ## 8. The claim script had the builder's home directory hardcoded
 **What happened:** `claim-agent-faucet.mjs` referenced
-`/home/hatch/.npm/_npx/...` and `/home/hatch/workspace/flop-testnet/keys/...`.
+`~/.npm/_npx/...` and `~/workspace/flop-testnet/keys/...`.
 Method (a) failed on wowo with `ERR_MODULE_NOT_FOUND` on the first live window.
 **Rule:** never hardcode a home directory. Install the script's deps on the
 box (`/opt/flop-agent/claim-deps`) and point the script at the box paths.
@@ -99,7 +99,7 @@ no auth → 401, right user/password → 200.
 **What happened:** after a restart, SSH failed with host-key verification,
 and the local `known_hosts` had been truncated to 0 bytes by a service
 restart. **Rule:** verify the box first (hostname must be
-`3442e13a-99b7-4189-ae91-aa4b33d2f1ac`, `/opt/flop-agent/` present, tmux
+`PLACE_YOUR_SERVER_ID_HERE`, `/opt/flop-agent/` present, tmux
 timestamps sane), then re-accept with `StrictHostKeyChecking=accept-new`.
 Never blindly accept a changed key without checking the hostname + files.
 
@@ -409,7 +409,7 @@ stalled from wowo — CLI balance hung 6+ min and wedged the loop (#29),
 "RPC unreachable", and two more sessions died the same way. It looked
 like the endpoint was down. It was not: the endpoint is behind
 Cloudflare and returns **HTTP 429 "Too many connections"** from wowo's
-shared Altare egress IP 23.109.214.191 — verified with a raw `ws`
+shared Altare egress IP PLACE_YOUR_EGRESS_IP_HERE — verified with a raw `ws`
 handshake test (429 in 0.55s, three times; the HTTPS JSON-RPC POST
 429s too, while a plain GET to / returns 404 fast). The shared IP's
 connection budget is spent by other Altare users as well as us. The
