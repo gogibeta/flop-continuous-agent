@@ -270,7 +270,7 @@ Verified on-chain this install: <b>{esc(st.get('spending_wallet_verified', 'no')
 
 <div class="card"><h2>Altare server</h2>
 <p>{esc(st.get('altare_server', ''))}</p>
-<p>Public dashboard: <a href="https://flop.go.altare.global/">https://flop.go.altare.global/</a> (password protected, port 27117) · SSH: wowo.go.tryaltare.ai:25339 · Tailnet: 100.124.32.17</p>
+<p>Public dashboard: <a href="PLACE_YOUR_DASHBOARD_URL_HERE">PLACE_YOUR_DASHBOARD_URL_HERE</a> (password protected, port 27117)
 <p class="muted">Loop runs in tmux on wowo, 30-second continuous cycles. Checked every 2 hours from Muse; fixes are deployed back to wowo automatically.</p></div>
 
 
