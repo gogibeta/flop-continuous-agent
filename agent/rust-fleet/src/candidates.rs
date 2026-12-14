@@ -1,0 +1,911 @@
+//! Offer candidate merge/sort/gates ported from offer_scan + spend_plan's
+//! catalog / live-pick / offer paths: mailbox (300) + flopmesh offers +
+//! flopmesh miners + catalog miners endpoint discovery, mailbox-present
+//! first, duration>=1200, 14B preference, recent-paid freshness,
+//! low-balance affordable-first re-sort before top-30 truncation.
+//! Join is by miner address only (never enclaveKey); the mailbox signed
+//! offer terms are binding, snapshot terms are only a pre-filter — every
+//! spend still revalidates via the CLI live-offer check (catalog/offer)
+//! or the fresh live-pick terms (force).
+use crate::util::{flop_amount, json_f64};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub miner: String,
+    pub model_slug: String,
+    pub endpoint: String,
+    pub model_hash: String,
+    pub min_escrow: f64,
+    pub max_duration: i64,
+    pub routable: bool,
+    pub source: String,
+    pub mailbox_present: bool,
+    pub mailbox_min_escrow: Option<f64>,
+    pub settle_rate: Option<f64>,
+    pub settled_count: f64,
+    pub timeout_count: f64,
+    pub recent_paid_at: Option<f64>,
+    pub capacity_free_slots: Option<f64>,
+    pub capacity_fits: Option<bool>,
+    pub blacklisted: bool,
+    pub active: Option<bool>,
+}
+impl Candidate {
+    pub fn is_14b(&self) -> bool {
+        self.model_slug.to_lowercase().contains("14b")
+    }
+}
+
+fn inner(o: &Value) -> &Value {
+    o.get("offer").unwrap_or(o)
+}
+fn s(v: Option<&Value>) -> String {
+    v.and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+fn esc_of(v: Option<&Value>) -> f64 {
+    v.and_then(flop_amount).unwrap_or(999.0)
+}
+fn dur_of(v: Option<&Value>) -> i64 {
+    v.and_then(json_f64).map(|x| x as i64).unwrap_or(0)
+}
+
+pub fn rows_of(d: &Value) -> Vec<Value> {
+    if let Some(a) = d.as_array() {
+        return a.clone();
+    }
+    for k in ["data", "offers", "items", "results", "miners"] {
+        if let Some(a) = d.get(k).and_then(|v| v.as_array()) {
+            return a.clone();
+        }
+    }
+    Vec::new()
+}
+
+/// Merge mailbox + flopmesh offers with endpoint discovery from catalog
+/// miners (first, broadest) overridden by flopmesh miners, then flopmesh
+/// offers — the master's exact precedence. Candidates without endpoint
+/// or slug, escrow outside (0,cap], duration<600, capacity-unfit,
+/// blacklisted or inactive are dropped, exactly as the master.
+/// `low_scan` selects the low-balance mailbox best-offer key (affordable
+/// escrow beats long duration for a ~0.85 wallet).
+pub fn merge_candidates(
+    mailbox: &[Value],
+    flopmesh: &[Value],
+    flopmesh_miners: Option<&Value>,
+    catalog_miners: Option<&Value>,
+    cap: f64,
+    low_scan: bool,
+) -> Vec<Candidate> {
+    let mut miner_endpoint: BTreeMap<String, String> = BTreeMap::new();
+    let mut miner_slug: BTreeMap<String, String> = BTreeMap::new();
+    let mut hash_slug: BTreeMap<String, String> = BTreeMap::new();
+    // Catalog endpoints first (broadest discovery).
+    if let Some(cm) = catalog_miners {
+        for c in rows_of(cm) {
+            let miner = s(c.get("account"));
+            if miner.is_empty() {
+                continue;
+            }
+            let model = s(c.get("model"));
+            let hash = s(c.get("modelHash"));
+            if !hash.is_empty() && !model.is_empty() {
+                hash_slug.insert(hash, model.clone());
+            }
+            if let Some(eps) = c.get("endpoints").and_then(|v| v.as_array()) {
+                for e in eps {
+                    let origin = s(e.get("origin"));
+                    if !origin.is_empty() && s(e.get("status")) == "ok" {
+                        miner_endpoint.insert(miner.clone(), origin);
+                        let slug = {
+                            let m = s(e.get("model"));
+                            if m.is_empty() {
+                                model.clone()
+                            } else {
+                                m
+                            }
+                        };
+                        miner_slug.insert(miner.clone(), slug);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Flopmesh miners override catalog (fresher for their own fleet).
+    if let Some(fm) = flopmesh_miners {
+        for m in rows_of(fm) {
+            let miner = s(m.get("miner"));
+            if miner.is_empty() {
+                continue;
+            }
+            let ep = s(m.get("endpoint"));
+            if !ep.is_empty() {
+                miner_endpoint.insert(miner.clone(), ep);
+            }
+            let model = s(m.get("model"));
+            if !model.is_empty() {
+                miner_slug.insert(miner.clone(), model.clone());
+                let hash = s(m.get("modelHash"));
+                if !hash.is_empty() {
+                    hash_slug.insert(hash, model);
+                }
+            }
+        }
+    }
+    // Flopmesh offers override both.
+    for o in flopmesh {
+        let i = inner(o);
+        let miner = s(i.get("miner").or_else(|| o.get("miner")));
+        let slug = s(o.get("model_slug").or_else(|| o.get("model")).or_else(|| i.get("model")));
+        let hash = s(i.get("modelHash").or_else(|| o.get("modelHash")));
+        if !hash.is_empty() && !slug.is_empty() {
+            hash_slug.insert(hash, slug.clone());
+        }
+        if !miner.is_empty() {
+            let ep = s(o.get("endpoint"));
+            if !ep.is_empty() {
+                miner_endpoint.insert(miner.clone(), ep);
+            }
+            if !slug.is_empty() {
+                miner_slug.insert(miner, slug);
+            }
+        }
+    }
+    // Known live 14B hash fallback (master).
+    hash_slug
+        .entry("0x4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce".into())
+        .or_insert_with(|| "qwen/qwen3-14b".into());
+
+    let mut mailbox_by_miner: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    for o in mailbox {
+        let i = inner(o);
+        let miner = s(i.get("miner").or_else(|| o.get("miner")));
+        if !miner.is_empty() {
+            mailbox_by_miner.entry(miner).or_default().push(o);
+        }
+    }
+
+    let mut out: Vec<Candidate> = Vec::new();
+    let add = |o: &Value, source: &str, out: &mut Vec<Candidate>| {
+        let i = inner(o);
+        let miner = s(i.get("miner").or_else(|| o.get("miner")));
+        if miner.is_empty() {
+            return;
+        }
+        let hash = s(i.get("modelHash").or_else(|| o.get("modelHash")));
+        let mut slug = s(o
+            .get("model_slug")
+            .or_else(|| o.get("model"))
+            .or_else(|| i.get("model")));
+        if slug.is_empty() {
+            slug = hash_slug.get(&hash).cloned().unwrap_or_default();
+        }
+        if slug.is_empty() {
+            slug = miner_slug.get(&miner).cloned().unwrap_or_default();
+        }
+        let mut endpoint = s(o.get("endpoint"));
+        if endpoint.is_empty() {
+            if let Some(venue) = o.get("venue").and_then(|v| v.as_str()) {
+                if venue.starts_with("https://") {
+                    endpoint = venue.to_string();
+                }
+            }
+        }
+        if endpoint.is_empty() {
+            endpoint = miner_endpoint.get(&miner).cloned().unwrap_or_default();
+        }
+        if endpoint.is_empty() || slug.is_empty() {
+            return;
+        }
+        let mut cand = Candidate {
+            miner: miner.clone(),
+            model_slug: slug,
+            endpoint,
+            model_hash: hash.clone(),
+            min_escrow: esc_of(
+                i.get("minEscrow")
+                    .or_else(|| o.get("minEscrow"))
+                    .or_else(|| o.get("escrow")),
+            ),
+            max_duration: dur_of(i.get("maxDuration").or_else(|| o.get("maxDuration"))),
+            routable: o
+                .get("routable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(source == "mailbox"),
+            source: source.to_string(),
+            mailbox_present: false,
+            mailbox_min_escrow: None,
+            settle_rate: None,
+            settled_count: 0.0,
+            timeout_count: 0.0,
+            recent_paid_at: None,
+            capacity_free_slots: o
+                .get("capacity_free_slots")
+                .and_then(json_f64)
+                .or_else(|| o.get("capacityFreeSlots").and_then(json_f64)),
+            capacity_fits: o
+                .get("capacity_fits")
+                .and_then(|v| v.as_bool())
+                .or_else(|| o.get("capacityFits").and_then(|v| v.as_bool())),
+            blacklisted: false,
+            active: None,
+        };
+        if cand.min_escrow <= 0.0 || cand.min_escrow > cap || cand.max_duration < 600 {
+            // Master drops on snapshot terms before enrich; mailbox terms
+            // can only replace them for candidates that pass here. (A
+            // flopmesh row above cap with a cheaper mailbox offer is
+            // still represented by its mailbox row itself.)
+            if source != "mailbox" {
+                // fall through to enrich: mailbox binding terms may be
+                // within cap even when the flopmesh snapshot is not —
+                // but the master drops it; keep master behaviour.
+                return;
+            }
+            return;
+        }
+        if cand.capacity_fits == Some(false) {
+            return;
+        }
+        if cand.capacity_free_slots.map(|v| v <= 0.0).unwrap_or(false) {
+            return;
+        }
+        // Mailbox binding terms for this miner (hash-matched when possible).
+        if let Some(rows) = mailbox_by_miner.get(&miner) {
+            let matching: Vec<&&Value> = if hash.is_empty() {
+                Vec::new()
+            } else {
+                rows.iter()
+                    .filter(|r| {
+                        let ri = inner(r);
+                        s(ri.get("modelHash").or_else(|| r.get("modelHash"))) == hash
+                    })
+                    .collect()
+            };
+            let usable_rows: Vec<&&Value> = if matching.is_empty() {
+                rows.iter().collect()
+            } else {
+                matching
+            };
+            // Best mailbox row by the master's key.
+            let mut best: Option<((i64, i64, f64, i64, f64, f64), &Value)> = None;
+            for r in usable_rows {
+                let ri = inner(r);
+                let esc = esc_of(ri.get("minEscrow"));
+                let dur = dur_of(ri.get("maxDuration"));
+                let facts = r.get("onChainFacts").cloned().unwrap_or(Value::Null);
+                let rel = facts
+                    .get("reliability")
+                    .cloned()
+                    .unwrap_or_else(|| r.get("reliability").cloned().unwrap_or(Value::Null));
+                let settled = rel.get("settledCount").and_then(json_f64).unwrap_or(0.0);
+                let timeout = rel.get("timeoutCount").and_then(json_f64).unwrap_or(0.0);
+                let rate = if settled + timeout > 0.0 {
+                    settled / (settled + timeout)
+                } else {
+                    0.0
+                };
+                let recent = facts
+                    .get("recentPaidSettlementAt")
+                    .and_then(json_f64)
+                    .or_else(|| rel.get("recentPaidSettlementAt").and_then(json_f64))
+                    .map(|v| if v > 1e12 { v / 1000.0 } else { v })
+                    .unwrap_or(0.0);
+                let usable = esc <= cap && dur >= 600;
+                let key = if low_scan {
+                    (
+                        if usable { 0 } else { 1 },
+                        if esc <= 0.5 { 0 } else { 1 },
+                        esc,
+                        if dur >= 1200 { 0 } else { 1 },
+                        -rate,
+                        -recent,
+                    )
+                } else {
+                    (
+                        if usable { 0 } else { 1 },
+                        if dur >= 1200 { 0 } else { 1 },
+                        esc,
+                        0,
+                        -rate,
+                        -recent,
+                    )
+                };
+                let better = match &best {
+                    None => true,
+                    Some((bk, _)) => {
+                        key.0 < bk.0
+                            || (key.0 == bk.0
+                                && (key.1 < bk.1
+                                    || (key.1 == bk.1
+                                        && (key.2 < bk.2
+                                            || (key.2 == bk.2
+                                                && (key.3 < bk.3
+                                                    || (key.3 == bk.3
+                                                        && (key.4 < bk.4
+                                                            || (key.4 == bk.4
+                                                                && key.5 < bk.5)))))))))
+                    }
+                };
+                if better {
+                    best = Some((key, r));
+                }
+            }
+            if let Some((_, r)) = best {
+                let ri = inner(r);
+                let facts = r.get("onChainFacts").cloned().unwrap_or(Value::Null);
+                let rel = facts
+                    .get("reliability")
+                    .cloned()
+                    .unwrap_or_else(|| r.get("reliability").cloned().unwrap_or(Value::Null));
+                let settled = rel.get("settledCount").and_then(json_f64).unwrap_or(0.0);
+                let timeout = rel.get("timeoutCount").and_then(json_f64).unwrap_or(0.0);
+                cand.mailbox_present = true;
+                cand.settled_count = settled;
+                cand.timeout_count = timeout;
+                cand.settle_rate = if settled + timeout > 0.0 {
+                    Some(settled / (settled + timeout))
+                } else {
+                    None
+                };
+                cand.recent_paid_at = facts
+                    .get("recentPaidSettlementAt")
+                    .and_then(json_f64)
+                    .or_else(|| rel.get("recentPaidSettlementAt").and_then(json_f64))
+                    .map(|v| if v > 1e12 { v / 1000.0 } else { v });
+                cand.blacklisted = facts
+                    .get("blacklisted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                cand.active = facts.get("active").and_then(|v| v.as_bool());
+                let mb_esc = esc_of(ri.get("minEscrow"));
+                cand.mailbox_min_escrow = Some(mb_esc);
+                if mb_esc < 999.0 {
+                    cand.min_escrow = mb_esc;
+                }
+                let mb_dur = dur_of(ri.get("maxDuration"));
+                if mb_dur > 0 {
+                    cand.max_duration = mb_dur;
+                }
+                let mb_hash = s(ri.get("modelHash").or_else(|| r.get("modelHash")));
+                if !mb_hash.is_empty() {
+                    cand.model_hash = mb_hash;
+                }
+            }
+        }
+        if cand.min_escrow > cap || cand.blacklisted || cand.active == Some(false) {
+            return;
+        }
+        out.push(cand);
+    };
+    for o in flopmesh {
+        if o.get("routable").and_then(|v| v.as_bool()).unwrap_or(false) {
+            add(o, "flopmesh", &mut out);
+        }
+    }
+    for o in mailbox {
+        add(o, "mailbox", &mut out);
+    }
+    // Dedup by (miner, modelHash or slug) keeping cheaper/longer (master).
+    let mut dedup: BTreeMap<(String, String), Candidate> = BTreeMap::new();
+    for c in out {
+        let key = (
+            c.miner.clone(),
+            if c.model_hash.is_empty() {
+                c.model_slug.clone()
+            } else {
+                c.model_hash.clone()
+            },
+        );
+        match dedup.get(&key) {
+            Some(old)
+                if (old.min_escrow, -old.max_duration) <= (c.min_escrow, -c.max_duration) => {}
+            _ => {
+                dedup.insert(key, c);
+            }
+        }
+    }
+    dedup.into_values().collect()
+}
+
+/// Candidate gates before probe/live-offer: routable, duration>=600,
+/// min_escrow<=cap, capacity fits/slots, not blacklisted/inactive.
+pub fn candidate_gate(c: &Candidate, cap: f64) -> Result<(), &'static str> {
+    if !c.routable {
+        return Err("not routable");
+    }
+    if c.max_duration < 600 {
+        return Err("duration<600");
+    }
+    if c.min_escrow > cap {
+        return Err("min_escrow>cap");
+    }
+    if c.capacity_fits == Some(false) {
+        return Err("capacity does not fit");
+    }
+    if c.capacity_free_slots.map(|v| v <= 0.0).unwrap_or(false) {
+        return Err("no capacity slots");
+    }
+    if c.blacklisted {
+        return Err("blacklisted (facts)");
+    }
+    if c.active == Some(false) {
+        return Err("inactive (facts)");
+    }
+    Ok(())
+}
+
+fn recent_fresh(c: &Candidate, now: i64) -> bool {
+    c.recent_paid_at
+        .map(|t| t > 0.0 && now as f64 - t <= 1800.0)
+        .unwrap_or(false)
+}
+/// Funded sort (master sort_key): mailbox-present, duration>=1200, 14B,
+/// recent-fresh, settle rate, chosen-normal escrow, min escrow, duration.
+pub fn sort_funded(cands: &mut [Candidate], now: i64) {
+    cands.sort_by(|a, b| {
+        b.mailbox_present
+            .cmp(&a.mailbox_present)
+            .then((b.max_duration >= 1200).cmp(&(a.max_duration >= 1200)))
+            .then(b.is_14b().cmp(&a.is_14b()))
+            .then(recent_fresh(b, now).cmp(&recent_fresh(a, now)))
+            .then(
+                b.settle_rate
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.settle_rate.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(
+                a.min_escrow
+                    .max(0.6)
+                    .partial_cmp(&b.min_escrow.max(0.6))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(
+                a.min_escrow
+                    .partial_cmp(&b.min_escrow)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(b.max_duration.cmp(&a.max_duration))
+    });
+}
+/// Low-balance sort before top-30 truncation (master low_sort_key):
+/// mailbox-present, affordable min_escrow first, then duration/model.
+pub fn sort_low(cands: &mut [Candidate], now: i64) {
+    cands.sort_by(|a, b| {
+        b.mailbox_present
+            .cmp(&a.mailbox_present)
+            .then((b.min_escrow <= 0.5).cmp(&(a.min_escrow <= 0.5)))
+            .then(
+                a.min_escrow
+                    .max(0.5)
+                    .partial_cmp(&b.min_escrow.max(0.5))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(
+                a.min_escrow
+                    .partial_cmp(&b.min_escrow)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then((b.max_duration >= 1200).cmp(&(a.max_duration >= 1200)))
+            .then(b.is_14b().cmp(&a.is_14b()))
+            .then(recent_fresh(b, now).cmp(&recent_fresh(a, now)))
+            .then(
+                b.settle_rate
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.settle_rate.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(b.max_duration.cmp(&a.max_duration))
+    });
+}
+fn model_rank(slug: &str) -> i64 {
+    let s = slug.to_lowercase();
+    let has = |pat: &str| -> bool {
+        // (?<![0-9])pat — not preceded by a digit
+        let mut start = 0;
+        while let Some(pos) = s[start..].find(pat) {
+            let idx = start + pos;
+            if idx == 0 || !s.as_bytes()[idx - 1].is_ascii_digit() {
+                return true;
+            }
+            start = idx + 1;
+        }
+        false
+    };
+    if has("14b") {
+        0
+    } else if has("4b") {
+        1
+    } else if s.contains("1.7b") || s.contains("1_7b") {
+        2
+    } else if has("32b") {
+        3
+    } else if has("8b") {
+        4
+    } else {
+        5
+    }
+}
+/// Low-balance offer-path re-sort (master spend_plan low_key): preference
+/// only — every gate still applies per candidate afterwards.
+pub fn sort_low_offer(cands: &mut [Candidate], now: i64) {
+    let quality = |c: &Candidate| -> i64 {
+        let ok = c.settle_rate.map(|r| r >= 0.60).unwrap_or(false)
+            && c.settled_count >= 500.0
+            && c.recent_paid_at
+                .map(|t| t > 0.0 && now as f64 - t <= 1800.0)
+                .unwrap_or(false);
+        if ok {
+            0
+        } else {
+            1
+        }
+    };
+    cands.sort_by(|a, b| {
+        b.mailbox_present
+            .cmp(&a.mailbox_present)
+            .then((b.min_escrow <= 0.5).cmp(&(a.min_escrow <= 0.5)))
+            .then(
+                a.min_escrow
+                    .partial_cmp(&b.min_escrow)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then((b.max_duration >= 1200).cmp(&(a.max_duration >= 1200)))
+            .then(quality(a).cmp(&quality(b)))
+            .then(model_rank(&a.model_slug).cmp(&model_rank(&b.model_slug)))
+            .then(
+                b.settle_rate
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.settle_rate.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(b.max_duration.cmp(&a.max_duration))
+    });
+}
+
+/// Best live mailbox offer from CLI `session offers --json` output.
+/// Returns (live_min_escrow, max_duration). Low-balance prefers
+/// affordable escrow; funded prefers duration>=1200 then cheap.
+pub fn best_live_offer(cli_json: &Value, low_eligible: bool) -> Option<(f64, i64)> {
+    let offers = rows_of(cli_json);
+    let mut best: Option<((i64, f64, i64, i64), f64, i64)> = None;
+    for o in &offers {
+        let i = inner(o);
+        let esc = match i.get("minEscrow").and_then(flop_amount) {
+            Some(e) => e,
+            None => continue,
+        };
+        let dur = dur_of(i.get("maxDuration"));
+        if esc <= 0.0 || dur < 600 {
+            continue;
+        }
+        let key = if low_eligible {
+            (
+                if esc <= 0.5 { 0 } else { 1 },
+                esc,
+                if dur >= 1200 { 0 } else { 1 },
+                -dur,
+            )
+        } else {
+            (if dur >= 1200 { 0 } else { 1 }, esc, 0, -dur)
+        };
+        if best.as_ref().map(|(k, _, _)| key < *k).unwrap_or(true) {
+            best = Some((key, esc, dur));
+        }
+    }
+    best.map(|(_, e, d)| (e, d))
+}
+
+/// Catalog 14B pick parsing (master catalog_pick): pick + fallbacks[],
+/// price{minEscrow,maxDuration,seenAt}, ready24h>=0.55, escrow in
+/// (0,cap], duration>=600, dedup by account, sorted ready desc, latency
+/// asc, escrow asc, top 5. Catalog price is only a pre-filter (may be
+/// stale); live mailbox terms still bind before spend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogChoice {
+    pub account: String,
+    pub origin: String,
+    pub model: String,
+    pub model_hash: String,
+    pub min_escrow: f64,
+    pub max_duration: i64,
+    pub ready24h: f64,
+    pub latency_ms: f64,
+}
+pub fn catalog_choices(d: &Value, cap: f64) -> Vec<CatalogChoice> {
+    let mut rows: Vec<Value> = Vec::new();
+    if let Some(p) = d.get("pick") {
+        if p.is_object() {
+            rows.push(p.clone());
+        }
+    }
+    if let Some(f) = d.get("fallbacks").and_then(|v| v.as_array()) {
+        rows.extend(f.iter().cloned());
+    }
+    if rows.is_empty() {
+        rows = rows_of(d);
+    }
+    let mut out: Vec<CatalogChoice> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for c in &rows {
+        let account = s(c.get("account").or_else(|| c.get("miner")).or_else(|| c.get("address")));
+        let origin = s(c.get("origin").or_else(|| c.get("endpoint")));
+        if account.is_empty() || origin.is_empty() || !seen.insert(account.clone()) {
+            continue;
+        }
+        let price = c.get("price").cloned().unwrap_or(Value::Null);
+        let esc = price
+            .get("minEscrow")
+            .and_then(flop_amount)
+            .or_else(|| c.get("minEscrow").and_then(flop_amount))
+            .or_else(|| c.get("escrow").and_then(flop_amount))
+            .unwrap_or(0.0);
+        let ready = c.get("ready24h").and_then(json_f64).unwrap_or(0.0);
+        let dur = {
+            let d = dur_of(price.get("maxDuration").or_else(|| c.get("maxDuration")));
+            if d == 0 {
+                1200
+            } else {
+                d
+            }
+        };
+        if ready < 0.55 || esc <= 0.0 || esc > cap || dur < 600 {
+            continue;
+        }
+        out.push(CatalogChoice {
+            account,
+            origin,
+            model: "qwen/qwen3-14b".to_string(),
+            model_hash: s(c.get("modelHash")),
+            min_escrow: esc,
+            max_duration: dur,
+            ready24h: ready,
+            latency_ms: c.get("latencyMs").and_then(json_f64).unwrap_or(999_999.0),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.ready24h
+            .partial_cmp(&a.ready24h)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                a.latency_ms
+                    .partial_cmp(&b.latency_ms)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(
+                a.min_escrow
+                    .partial_cmp(&b.min_escrow)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    out.truncate(5);
+    out
+}
+
+/// Catalog path mailbox-snapshot presence gate (master): any mailbox row
+/// for this miner with 0 < minEscrow <= cap. No gated attempt is burned
+/// when the catalog miner is absent from the binding index.
+pub fn mailbox_snapshot_has(mailbox: &[Value], miner: &str, cap: f64) -> bool {
+    mailbox.iter().any(|o| {
+        let i = inner(o);
+        if s(i.get("miner").or_else(|| o.get("miner"))) != miner {
+            return false;
+        }
+        match i.get("minEscrow").and_then(flop_amount) {
+            Some(esc) => esc > 0.0 && esc <= cap,
+            None => false,
+        }
+    })
+}
+
+/// Resolve modelHash from flopmesh/mailbox snapshots (master
+/// offer_model_hash): slug match wins; a row omitting slug is a fallback.
+pub fn resolve_model_hash(
+    flopmesh: &[Value],
+    mailbox: &[Value],
+    miner: &str,
+    slug: &str,
+) -> String {
+    let mut fallback = String::new();
+    for rows in [flopmesh, mailbox] {
+        for o in rows {
+            let i = inner(o);
+            if s(i.get("miner").or_else(|| o.get("miner"))) != miner {
+                continue;
+            }
+            let h = s(i.get("modelHash").or_else(|| o.get("modelHash")));
+            if h.is_empty() {
+                continue;
+            }
+            let row_slug = s(o
+                .get("model_slug")
+                .or_else(|| o.get("model"))
+                .or_else(|| i.get("model")));
+            if slug.is_empty() || row_slug == slug {
+                return h;
+            }
+            if row_slug.is_empty() && fallback.is_empty() {
+                fallback = h;
+            }
+        }
+    }
+    fallback
+}
+
+/// Fresh live-pick force candidate (master spend_plan step 2). The pick
+/// is only usable at age<=180s with miner/model/endpoint/escrow present;
+/// busy thresholds in_progress>=5 / waiting>=10 skip to the offer path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LivePick {
+    pub miner: String,
+    pub model: String,
+    pub endpoint: String,
+    pub rpc: String,
+    pub min_escrow: f64,
+    pub waiting: Option<i64>,
+    pub in_progress: Option<i64>,
+}
+pub fn parse_live_pick(d: &Value) -> Option<LivePick> {
+    let miner = s(d.get("miner"));
+    let model = s(d.get("model")).to_lowercase();
+    let endpoint = s(d.get("endpoint"));
+    let esc = d
+        .get("min_escrow_flop")
+        .and_then(json_f64)
+        .or_else(|| d.get("max_flop").and_then(json_f64))?;
+    if miner.is_empty() || model.is_empty() || endpoint.is_empty() || esc <= 0.0 {
+        return None;
+    }
+    Some(LivePick {
+        miner,
+        model,
+        endpoint,
+        rpc: s(d.get("rpc")),
+        min_escrow: esc,
+        waiting: d.get("waiting").and_then(json_f64).map(|v| v as i64),
+        in_progress: d.get("in_progress").and_then(json_f64).map(|v| v as i64),
+    })
+}
+impl LivePick {
+    pub fn busy(&self, max_in_progress: i64, max_waiting: i64) -> bool {
+        self.in_progress.map(|v| v >= max_in_progress).unwrap_or(false)
+            || self.waiting.map(|v| v >= max_waiting).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn fixture() -> (Vec<Value>, Vec<Value>) {
+        let mailbox = vec![
+            json!({"offer":{"miner":"m14","modelHash":"h14","minEscrow":"980000000000000000","maxDuration":1200},"endpoint":"https://m14.example","model":"qwen/qwen3-14b",
+                   "onChainFacts":{"active":true,"blacklisted":false,"recentPaidSettlementAt":1765000000,
+                                   "reliability":{"settledCount":600,"timeoutCount":40,"recentPaidSettlementAt":1765000000}}}),
+            json!({"offer":{"miner":"mcheap","modelHash":"h4","minEscrow":0.5,"maxDuration":900},"endpoint":"https://mc.example","model":"qwen/qwen3-4b"}),
+            json!({"offer":{"miner":"mnoep","modelHash":"h4","minEscrow":0.5,"maxDuration":900},"model":"qwen/qwen3-4b"}),
+        ];
+        let flopmesh = vec![
+            json!({"miner":"m14","model":"qwen/qwen3-14b","modelHash":"h14","endpoint":"https://m14.example","minEscrow":0.98,"maxDuration":1200,"routable":true}),
+        ];
+        (mailbox, flopmesh)
+    }
+    #[test]
+    fn merge_drops_no_endpoint_and_binds_mailbox() {
+        let (mb, fm) = fixture();
+        let cands = merge_candidates(&mb, &fm, None, None, 2.5, false);
+        assert!(cands.iter().all(|c| c.miner != "mnoep"));
+        let m14 = cands.iter().find(|c| c.miner == "m14").unwrap();
+        assert!(m14.mailbox_present);
+        assert!((m14.min_escrow - 0.98).abs() < 1e-9);
+        assert_eq!(m14.settled_count, 600.0);
+        assert!(m14.settle_rate.unwrap() > 0.93);
+        assert!(candidate_gate(m14, 2.5).is_ok());
+    }
+    #[test]
+    fn merge_catalog_endpoint_discovery() {
+        // Mailbox-only signed offer with no endpoint/slug becomes usable
+        // via catalog miners (MISTAKES #53: 1 usable -> 39 with endpoints).
+        let (mb, fm) = fixture();
+        let catalog = json!({"miners":[
+            {"account":"mnoep","model":"qwen/qwen3-4b","modelHash":"h4",
+             "endpoints":[{"origin":"https://mnoep.example","status":"ok","model":"qwen/qwen3-4b"}]}
+        ]});
+        let cands = merge_candidates(&mb, &fm, None, Some(&catalog), 2.5, false);
+        let c = cands.iter().find(|c| c.miner == "mnoep").expect("catalog endpoint");
+        assert_eq!(c.endpoint, "https://mnoep.example");
+        assert!(c.mailbox_present);
+        // flopmesh miners override catalog endpoint (fresher)
+        let fm_miners = json!({"data":[{"miner":"mnoep","endpoint":"https://fresh.example","model":"qwen/qwen3-4b","modelHash":"h4"}]});
+        let cands = merge_candidates(&mb, &fm, Some(&fm_miners), Some(&catalog), 2.5, false);
+        // mailbox row carries no endpoint, so discovery map decides
+        let c = cands.iter().find(|c| c.miner == "mnoep").unwrap();
+        assert_eq!(c.endpoint, "https://fresh.example");
+    }
+    #[test]
+    fn merge_low_scan_prefers_affordable_mailbox_terms() {
+        let mb = vec![
+            json!({"offer":{"miner":"m1","modelHash":"h","minEscrow":0.98,"maxDuration":1200},"endpoint":"https://m1.example","model":"qwen/qwen3-14b"}),
+            json!({"offer":{"miner":"m1","modelHash":"h","minEscrow":0.5,"maxDuration":600},"endpoint":"https://m1.example","model":"qwen/qwen3-14b"}),
+        ];
+        let funded = merge_candidates(&mb, &[], None, None, 2.5, false);
+        assert_eq!(funded[0].min_escrow, 0.98, "funded prefers duration>=1200");
+        let low = merge_candidates(&mb, &[], None, None, 2.5, true);
+        assert_eq!(low[0].min_escrow, 0.5, "low prefers affordable escrow");
+    }
+    #[test]
+    fn sort_funded_14b_first_low_cheap_first() {
+        let (mb, fm) = fixture();
+        let mut cands = merge_candidates(&mb, &fm, None, None, 2.5, false);
+        sort_funded(&mut cands, 1_765_000_000);
+        assert_eq!(cands[0].miner, "m14");
+        sort_low(&mut cands, 1_765_000_000);
+        assert_eq!(cands[0].miner, "mcheap");
+    }
+    #[test]
+    fn gates_and_live_offer() {
+        let (mb, fm) = fixture();
+        let cands = merge_candidates(&mb, &fm, None, None, 2.5, false);
+        let mut bad = cands[0].clone();
+        bad.capacity_fits = Some(false);
+        assert!(candidate_gate(&bad, 2.5).is_err());
+        bad.capacity_fits = None;
+        bad.capacity_free_slots = Some(0.0);
+        assert!(candidate_gate(&bad, 2.5).is_err());
+        let cli = json!({"offers":[
+            {"offer":{"minEscrow":0.98,"maxDuration":1200}},
+            {"offer":{"minEscrow":0.5,"maxDuration":900}},
+            {"offer":{"minEscrow":0.4,"maxDuration":300}}
+        ]});
+        assert_eq!(best_live_offer(&cli, true), Some((0.5, 900)));
+        assert_eq!(best_live_offer(&cli, false), Some((0.98, 1200)));
+    }
+    #[test]
+    fn catalog_real_shape_pick_fallbacks() {
+        let d = json!({
+            "pick":{"account":"a1","origin":"https://a1","ready24h":0.9,"modelHash":"h14","latencyMs":500,
+                    "price":{"minEscrow":"1480000000000000000","maxDuration":1200,"seenAt":"2026-12-14T00:00:00Z"}},
+            "fallbacks":[
+                {"account":"a2","origin":"https://a2","ready24h":0.4,"price":{"minEscrow":0.8,"maxDuration":1200}},
+                {"account":"a3","origin":"https://a3","ready24h":0.95,"price":{"minEscrow":3.0,"maxDuration":1200}},
+                {"account":"a1","origin":"https://dup","ready24h":0.99,"price":{"minEscrow":0.6,"maxDuration":1200}},
+                {"account":"a4","origin":"https://a4","ready24h":0.8,"latencyMs":100,"price":{"minEscrow":0.98,"maxDuration":900}},
+                {"account":"a5","origin":"https://a5","ready24h":0.9,"price":{"minEscrow":0.7,"maxDuration":300}}
+            ]});
+        let ch = catalog_choices(&d, 2.5);
+        assert_eq!(ch.len(), 2, "ready/escrow/duration/dedup filters: {:?}", ch);
+        assert_eq!(ch[0].account, "a1");
+        assert!((ch[0].min_escrow - 1.48).abs() < 1e-9);
+        assert_eq!(ch[0].max_duration, 1200);
+        assert_eq!(ch[1].account, "a4");
+    }
+    #[test]
+    fn live_pick_parse_and_busy() {
+        let d = json!({"miner":"m1","model":"Qwen/Qwen3-14B","endpoint":"https://m1.example",
+                       "rpc":"wss://rpc.example","min_escrow_flop":0.98,"waiting":3,"in_progress":4,
+                       "network_open_fee_flop_now":0.09});
+        let p = parse_live_pick(&d).unwrap();
+        assert_eq!(p.model, "qwen/qwen3-14b");
+        assert!(!p.busy(5, 10));
+        let busy = parse_live_pick(&json!({"miner":"m1","model":"qwen/qwen3-14b","endpoint":"https://m1",
+                                           "max_flop":0.5,"in_progress":5,"waiting":0})).unwrap();
+        assert!(busy.busy(5, 10), "in_progress>=5 busy");
+        let busy2 = parse_live_pick(&json!({"miner":"m1","model":"qwen/qwen3-14b","endpoint":"https://m1",
+                                            "min_escrow_flop":0.5,"waiting":10})).unwrap();
+        assert!(busy2.busy(5, 10), "waiting>=10 busy");
+        assert!(parse_live_pick(&json!({"miner":"m1"})).is_none());
+        assert!(parse_live_pick(&json!({"miner":"m1","model":"x","endpoint":"https://m1","min_escrow_flop":0})).is_none());
+    }
+    #[test]
+    fn mailbox_has_and_resolve_hash() {
+        let (mb, fm) = fixture();
+        assert!(mailbox_snapshot_has(&mb, "m14", 2.5));
+        assert!(!mailbox_snapshot_has(&mb, "absent", 2.5));
+        assert!(!mailbox_snapshot_has(&mb, "m14", 0.5), "above cap");
+        assert_eq!(resolve_model_hash(&fm, &mb, "m14", "qwen/qwen3-14b"), "h14");
+        assert_eq!(resolve_model_hash(&[], &mb, "mcheap", "qwen/qwen3-4b"), "h4");
+        assert_eq!(resolve_model_hash(&fm, &mb, "absent", "qwen/qwen3-14b"), "");
+    }
+}

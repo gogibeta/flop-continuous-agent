@@ -1,0 +1,300 @@
+//! HTTP via curl subprocess (same transport the master claim script uses:
+//! it gives HTTPS + HTTP-proxy support without a TLS/async stack, and proxy
+//! credentials travel in env, never argv/logs). Plus a fixture transport
+//! for tests/simulation and a shared single-flight TTL cache so the fleet
+//! polls fee/mailbox once, not 10x.
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: i64,
+    pub body: String,
+    pub retry_after: i64,
+}
+impl HttpResponse {
+    pub fn json(&self) -> Option<Value> {
+        serde_json::from_str(self.body.trim()).ok()
+    }
+}
+
+pub trait Transport: Send + Sync {
+    fn get(&self, url: &str, timeout_secs: u64) -> Option<HttpResponse>;
+    fn post_json(&self, url: &str, body: &Value, timeout_secs: u64) -> Option<HttpResponse>;
+}
+
+#[derive(Debug, Default)]
+pub struct CurlTransport {
+    /// Proxy for claim-only egress: "user:pass@host:port". Passed via env.
+    pub proxy: Option<String>,
+}
+impl CurlTransport {
+    fn run(&self, args: &[String], timeout_secs: u64) -> Option<HttpResponse> {
+        let mut cmd = Command::new("curl");
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(p) = &self.proxy {
+            cmd.env("HTTPS_PROXY", format!("http://{}", p));
+            cmd.env("HTTP_PROXY", format!("http://{}", p));
+        }
+        let mut child = cmd.spawn().ok()?;
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs + 5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() > deadline {
+                        let _ = child.kill();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => return None,
+            }
+        }
+        let out = child.wait_with_output().ok()?;
+        let raw = String::from_utf8_lossy(&out.stdout).to_string();
+        Some(parse_curl_output(&raw))
+    }
+}
+pub fn parse_curl_output(raw: &str) -> HttpResponse {
+    // curl -D - : headers then body; last HTTP block wins (redirects/proxy)
+    let sep = if raw.contains("\r\n\r\n") { "\r\n\r\n" } else { "\n\n" };
+    let parts: Vec<&str> = raw.split(sep).collect();
+    let mut hdr = "";
+    let mut body = raw;
+    for i in 0..parts.len().saturating_sub(1) {
+        if parts[i].starts_with("HTTP/") {
+            hdr = parts[i];
+            body = &raw[raw.find(parts[i]).unwrap_or(0) + parts[i].len() + sep.len()..];
+        }
+    }
+    let status = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let retry_after = hdr
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("retry-after") {
+                v.trim().parse::<i64>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    HttpResponse {
+        status,
+        body: body.trim().to_string(),
+        retry_after,
+    }
+}
+impl Transport for CurlTransport {
+    fn get(&self, url: &str, timeout_secs: u64) -> Option<HttpResponse> {
+        self.run(
+            &[
+                "-sS".into(),
+                "-m".into(),
+                timeout_secs.to_string(),
+                "-D".into(),
+                "-".into(),
+                "-H".into(),
+                "User-Agent: Mozilla/5.0".into(),
+                "-H".into(),
+                "Accept: application/json".into(),
+                url.to_string(),
+            ],
+            timeout_secs,
+        )
+    }
+    fn post_json(&self, url: &str, body: &Value, timeout_secs: u64) -> Option<HttpResponse> {
+        // Body via stdin (--data-binary @-) so signatures never hit argv.
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-sS",
+            "-m",
+            &timeout_secs.to_string(),
+            "-D",
+            "-",
+            "-X",
+            "POST",
+            "-H",
+            "User-Agent: Mozilla/5.0",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+            url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        if let Some(p) = &self.proxy {
+            cmd.env("HTTPS_PROXY", format!("http://{}", p));
+            cmd.env("HTTP_PROXY", format!("http://{}", p));
+        }
+        let mut child = cmd.spawn().ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(body.to_string().as_bytes());
+        }
+        let out = child.wait_with_output().ok()?;
+        Some(parse_curl_output(&String::from_utf8_lossy(&out.stdout)))
+    }
+}
+
+/// Recorded-fixture transport: URL substring -> response. Counts calls so
+/// simulation can prove the shared cache collapses fleet polling.
+#[derive(Debug, Default)]
+pub struct FixtureTransport {
+    pub routes: Vec<(String, HttpResponse)>,
+    pub calls: Mutex<Vec<String>>,
+}
+impl FixtureTransport {
+    pub fn new(routes: Vec<(String, i64, String)>) -> Self {
+        FixtureTransport {
+            routes: routes
+                .into_iter()
+                .map(|(u, s, b)| {
+                    (
+                        u,
+                        HttpResponse {
+                            status: s,
+                            body: b,
+                            retry_after: 0,
+                        },
+                    )
+                })
+                .collect(),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+    pub fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+    fn lookup(&self, url: &str) -> Option<HttpResponse> {
+        self.calls.lock().unwrap().push(url.to_string());
+        self.routes
+            .iter()
+            .find(|(pat, _)| url.contains(pat.as_str()))
+            .map(|(_, r)| r.clone())
+    }
+}
+impl Transport for FixtureTransport {
+    fn get(&self, url: &str, _t: u64) -> Option<HttpResponse> {
+        self.lookup(url)
+    }
+    fn post_json(&self, url: &str, _b: &Value, _t: u64) -> Option<HttpResponse> {
+        self.lookup(url)
+    }
+}
+
+/// Shared polling cache: one snapshot per key fleet-wide, TTL + single-flight
+/// (the fetching thread holds the per-key lock; waiters reuse its result).
+pub struct SharedCache {
+    inner: Mutex<BTreeMap<String, (Instant, Value)>>,
+    locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+}
+impl Default for SharedCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl SharedCache {
+    pub fn new() -> Self {
+        SharedCache {
+            inner: Mutex::new(BTreeMap::new()),
+            locks: Mutex::new(BTreeMap::new()),
+        }
+    }
+    pub fn get_or_fetch<F: FnOnce() -> Option<Value>>(
+        &self,
+        key: &str,
+        ttl: Duration,
+        fetch: F,
+    ) -> Option<Value> {
+        if let Some(v) = self.fresh(key, ttl) {
+            return Some(v);
+        }
+        let lock = {
+            let mut locks = self.locks.lock().unwrap();
+            locks
+                .entry(key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().unwrap();
+        if let Some(v) = self.fresh(key, ttl) {
+            return Some(v); // another thread fetched while we waited
+        }
+        let v = fetch()?;
+        self.inner
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), (Instant::now(), v.clone()));
+        Some(v)
+    }
+    fn fresh(&self, key: &str, ttl: Duration) -> Option<Value> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .get(key)
+            .filter(|(t, _)| t.elapsed() < ttl)
+            .map(|(_, v)| v.clone())
+    }
+    pub fn age_secs(&self, key: &str) -> Option<i64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|(t, _)| t.elapsed().as_secs() as i64)
+    }
+    /// Drop a cached snapshot so the next read refetches. Required after
+    /// a session/claim: proven-outcome and grant verification must read
+    /// post-action MintFleet values, never the pre-action cache.
+    pub fn invalidate(&self, key: &str) {
+        self.inner.lock().unwrap().remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[test]
+    fn parse_curl_headers() {
+        let raw = "HTTP/2 429\r\nretry-after: 900\r\ncontent-type: application/json\r\n\r\n{\"reason\":\"ip_cooldown\"}";
+        let r = parse_curl_output(raw);
+        assert_eq!(r.status, 429);
+        assert_eq!(r.retry_after, 900);
+        assert_eq!(r.json().unwrap()["reason"], "ip_cooldown");
+    }
+    #[test]
+    fn cache_single_flight() {
+        let cache = Arc::new(SharedCache::new());
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let mut hs = Vec::new();
+        for _ in 0..10 {
+            let c = cache.clone();
+            let f = fetches.clone();
+            hs.push(std::thread::spawn(move || {
+                c.get_or_fetch("fee", Duration::from_secs(30), || {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(50));
+                    Some(serde_json::json!({"fee":0.09}))
+                })
+            }));
+        }
+        for h in hs {
+            assert!(h.join().unwrap().is_some());
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "10 agents, 1 fetch");
+    }
+}

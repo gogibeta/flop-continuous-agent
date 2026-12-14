@@ -1,0 +1,513 @@
+//! Pure guard math ported 1:1 from flop-loop.sh. Every function here is
+//! deterministic and unit-tested; the daemon must refuse exactly where the
+//! shell master refuses.
+use crate::config::Guards;
+use crate::util::parse_iso;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub fn effective_reserve(g: &Guards, balance: Option<f64>) -> f64 {
+    match balance {
+        Some(b) if b < g.bootstrap_balance_below => g.bootstrap_reserve,
+        Some(_) => g.reserve,
+        None => g.bootstrap_reserve, // master: unknown -> bal 0 -> 0.05; spend still refuses on unknown balance earlier
+    }
+}
+
+/// fee_too_high: escrow<=0, fee<=0/missing, fee>cap, or fee>50% escrow.
+pub fn fee_too_high(g: &Guards, escrow: f64, fee: Option<f64>) -> bool {
+    match fee {
+        None => true,
+        Some(fee) => escrow <= 0.0 || fee <= 0.0 || fee > g.fee_max || fee > g.fee_ratio_max * escrow,
+    }
+}
+/// CLI 50x ceiling gate: refuse pre-attempt at >=49x.
+pub fn ceiling_refuse(g: &Guards, mult: Option<f64>) -> bool {
+    mult.map(|m| m >= g.ceiling_mult_refuse).unwrap_or(false)
+}
+pub fn ratio_floor(g: &Guards, floor: f64, fee: f64) -> f64 {
+    floor.max(fee / g.fee_ratio_max)
+}
+/// Funded target: min(cap, balance-fee-reserve) when that covers the ratio
+/// floor, else the ratio floor (candidates then skip honestly).
+/// Low-balance wallets never inherit the cap target.
+pub fn spend_target(
+    g: &Guards,
+    balance: f64,
+    fee: f64,
+    reserve: f64,
+    ratio_floor: f64,
+    low_eligible: bool,
+) -> f64 {
+    if low_eligible {
+        return ratio_floor;
+    }
+    let affordable = balance - fee - reserve;
+    let target = g.escrow_cap.min(affordable);
+    if target >= ratio_floor {
+        target
+    } else {
+        ratio_floor
+    }
+}
+/// Low-balance eligibility: enabled, refill not unlocked, 0.49<=bal<3.
+pub fn low_balance_eligible(enabled: bool, refill_unlocked: bool, balance: f64) -> bool {
+    enabled && !refill_unlocked && (0.49..3.0).contains(&balance)
+}
+pub fn escrow_floor(g: &Guards, low_eligible: bool) -> f64 {
+    if low_eligible {
+        g.low_balance_floor
+    } else {
+        g.funded_floor
+    }
+}
+/// Chosen escrow for a candidate: max(floor-or-target, live_min), but for
+/// low-balance prefer 0.6 whenever affordable; never above cap (caller
+/// checks spend_covered). `desired` is spend_target (funded) or the
+/// low-balance preference.
+pub fn chosen_escrow(desired: f64, live_min: f64) -> f64 {
+    desired.max(live_min)
+}
+#[allow(dead_code)] // guard reference; engine SpendCtx::escrow_target is the live path, equivalence unit-tested below
+pub fn low_balance_desired(
+    g: &Guards,
+    balance: f64,
+    fee: f64,
+    reserve: f64,
+    live_min: f64,
+) -> f64 {
+    // MISTAKES #58 (14 Dec 2026): low-balance escrow is variable
+    // max(0.5, 2x fee) via ratio_floor; the old hard 0.25 recheck cap is
+    // gone. Prefer 0.6 only when ratio_floor < 0.6 and affordable.
+    let ratio = ratio_floor(g, g.low_balance_floor, fee);
+    let target = if ratio < g.low_balance_prefer
+        && spend_covered(g, Some(balance), chosen_escrow(live_min, g.low_balance_prefer), fee, reserve, g.low_balance_floor)
+    {
+        g.low_balance_prefer
+    } else {
+        ratio
+    };
+    chosen_escrow(target, live_min)
+}
+/// Low-balance fresh-fee recheck (post-#58): abort on unavailable fee,
+/// fee above balance-fit (bal-escrow-reserve), or fee_too_high. No 0.25 cap.
+pub fn low_recheck_abort(g: &Guards, recheck_fee: Option<f64>, escrow: f64, balance: f64, reserve: f64) -> bool {
+    match recheck_fee {
+        None => true,
+        Some(fee) => fee > balance - escrow - reserve || fee_too_high(g, escrow, Some(fee)),
+    }
+}
+pub fn spend_covered(
+    g: &Guards,
+    balance: Option<f64>,
+    escrow: f64,
+    fee: f64,
+    reserve: f64,
+    floor: f64,
+) -> bool {
+    match balance {
+        None => false,
+        Some(bal) => floor <= escrow && escrow <= g.escrow_cap && bal >= escrow + fee + reserve,
+    }
+}
+pub fn session_duration(g: &Guards, offer_duration: Option<f64>) -> u32 {
+    let d = offer_duration.map(|v| v as i64).unwrap_or(1200);
+    d.clamp(g.duration_min as i64, g.duration_max as i64) as u32
+}
+
+/// Attempt accounting with UTC-day rollover. State files keep the master's
+/// names: last_spend_date / spend_count_today.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attempts {
+    pub date: String,
+    pub count: u32,
+}
+impl Attempts {
+    pub fn today(stored_date: &str, stored_count: &str, today: &str) -> Attempts {
+        if stored_date == today {
+            Attempts {
+                date: today.to_string(),
+                count: stored_count.trim().parse().unwrap_or(0),
+            }
+        } else {
+            Attempts {
+                date: today.to_string(),
+                count: 0,
+            }
+        }
+    }
+    pub fn exhausted(&self, g: &Guards) -> bool {
+        self.count >= g.max_attempts_per_day
+    }
+}
+
+/// 3 consecutive proven failures -> 30-min pause. Unknown neither resets
+/// nor increments; settled resets and clears faucet spend gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Settled,
+    Failed,
+    Unknown,
+    Preopen, // fee_ceiling/discovery_503/no_live_offer/nonce_used, no channel
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailTracker {
+    pub consec: u32,
+    pub paused_until: i64,
+}
+impl FailTracker {
+    pub fn note(&mut self, g: &Guards, outcome: Outcome, now: i64) -> bool {
+        // returns true if this note triggered the pause
+        match outcome {
+            Outcome::Settled => {
+                self.consec = 0;
+                false
+            }
+            Outcome::Failed => {
+                self.consec += 1;
+                if self.consec >= g.consec_fail_limit {
+                    self.paused_until = now + g.consec_fail_pause_secs;
+                    self.consec = 0;
+                    return true;
+                }
+                false
+            }
+            Outcome::Unknown | Outcome::Preopen => false,
+        }
+    }
+    pub fn paused(&self, now: i64) -> bool {
+        now < self.paused_until
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MinerOutcome {
+    pub settled: u32,
+    pub failed: u32,
+    pub last: String,
+    pub last_utc: String,
+}
+pub fn parse_miner_outcomes(v: &Value) -> BTreeMap<String, MinerOutcome> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = v.as_object() {
+        for (k, e) in obj {
+            out.insert(
+                k.clone(),
+                MinerOutcome {
+                    settled: e.get("settled").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    failed: e.get("failed").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    last: e
+                        .get("last")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    last_utc: e
+                        .get("last_utc")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                },
+            );
+        }
+    }
+    out
+}
+/// Blacklist: >=3 fails, 0 settled, last failure <24h ago.
+pub fn miner_blacklisted(g: &Guards, e: Option<&MinerOutcome>, now: i64) -> bool {
+    match e {
+        Some(e) if e.failed >= g.blacklist_min_fails && e.settled == 0 && !e.last_utc.is_empty() => {
+            parse_iso(&e.last_utc)
+                .map(|t| now - t < g.blacklist_window_secs)
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+pub fn miner_cooled(cooled: &BTreeMap<String, f64>, miner: &str, now: i64) -> bool {
+    cooled.get(miner).map(|until| *until > now as f64).unwrap_or(false)
+}
+pub fn parse_cooled(v: &Value) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            if let Some(n) = crate::util::json_f64(val) {
+                out.insert(k.clone(), n);
+            }
+        }
+    }
+    out
+}
+
+/// Flopscan miner gate (miner_gate_ok): 1 ok / 0 hard skip / 2 soft skip.
+/// Fail-open when the API read itself failed (None) — probe+live-offer
+/// still gate. Capacity: calibrated headroom cap-reserved >=6000 G_n/s
+/// only when both cap and reserved are present (fail-open no data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinerGate {
+    Ok,
+    HardSkip,
+    SoftSkip,
+}
+pub fn miner_gate(g: &Guards, r: Option<&Value>, now_ms: i64) -> MinerGate {
+    let r = match r {
+        None => return MinerGate::Ok,
+        Some(r) if !r.is_object() || r.get("error").is_some() => return MinerGate::Ok,
+        Some(r) => r,
+    };
+    if r.get("blacklisted").and_then(|v| v.as_bool()) == Some(true)
+        || r.get("isActive").and_then(|v| v.as_bool()) == Some(false)
+        || r.get("availability").and_then(|v| v.as_str()) == Some("unavailable")
+    {
+        return MinerGate::HardSkip;
+    }
+    let sess = r
+        .get("work")
+        .and_then(|w| w.get("recentSessions"))
+        .or_else(|| r.get("recentSessions"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let ts = |x: &Value| -> f64 {
+        let v = x
+            .get("updatedAt")
+            .and_then(crate::util::json_f64)
+            .or_else(|| x.get("timestamp").and_then(crate::util::json_f64))
+            .unwrap_or(0.0);
+        if v > 0.0 && v < 1e12 {
+            v * 1000.0
+        } else {
+            v
+        }
+    };
+    let esc = |x: &Value| -> f64 {
+        let v = x.get("escrow").and_then(crate::util::json_f64).unwrap_or(0.0);
+        if v > 10_000.0 {
+            v / 1e18
+        } else {
+            v
+        }
+    };
+    let now = now_ms as f64;
+    let paid: Vec<&Value> = sess
+        .iter()
+        .filter(|x| {
+            x.get("paymentStatus").and_then(|v| v.as_str()) == Some("PAID")
+                && now - ts(x) < 2.0 * 3600e3
+        })
+        .collect();
+    let min_paid = paid.iter().map(|x| esc(x)).fold(None::<f64>, |a, b| {
+        Some(a.map(|a: f64| a.min(b)).unwrap_or(b))
+    });
+    let refunded = sess
+        .iter()
+        .filter(|x| {
+            x.get("paymentStatus").and_then(|v| v.as_str()) == Some("REFUNDED")
+                && now - ts(x) < 2.0 * 3600e3
+                && min_paid.map(|m| esc(x) >= m).unwrap_or(true)
+        })
+        .count();
+    if refunded > 0 && refunded >= paid.len() {
+        return MinerGate::SoftSkip;
+    }
+    let open_sess: Vec<&Value> = sess
+        .iter()
+        .filter(|x| {
+            matches!(
+                x.get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .as_str(),
+                "open" | "pendingack" | "pending_ack"
+            )
+        })
+        .collect();
+    if open_sess.len() >= 50 {
+        return MinerGate::SoftSkip;
+    }
+    let cal = r.get("calibration").cloned().unwrap_or(Value::Null);
+    let cap = cal
+        .get("capGflopsPerSec")
+        .and_then(crate::util::json_f64)
+        .or_else(|| cal.get("gnMax").and_then(crate::util::json_f64))
+        .unwrap_or(0.0);
+    if cap > 0.0 {
+        let reserved: f64 = open_sess
+            .iter()
+            .map(|x| {
+                x.get("capGflopsPerSec")
+                    .and_then(crate::util::json_f64)
+                    .or_else(|| x.get("reservedGflopsPerSec").and_then(crate::util::json_f64))
+                    .unwrap_or(0.0)
+            })
+            .sum();
+        if reserved > 0.0 && cap - reserved < g.capacity_free_min_gn {
+            return MinerGate::SoftSkip;
+        }
+    }
+    MinerGate::Ok
+}
+
+/// Probe /session/info-proof response validation (ready, genesis, model).
+pub fn probe_ok(resp: Option<&Value>, expected_model: &str) -> bool {
+    let d = match resp {
+        Some(d) if d.is_object() => d,
+        _ => return false,
+    };
+    if d.get("ready").and_then(|v| v.as_bool()) != Some(true) {
+        return false;
+    }
+    let genesis = d
+        .get("genesisHash")
+        .or_else(|| d.get("genesis_hash"))
+        .or_else(|| d.get("genesis"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let genesis = genesis.strip_prefix("0x").unwrap_or(&genesis);
+    if !genesis.is_empty()
+        && genesis != "918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800"
+    {
+        return false;
+    }
+    let model = d
+        .get("model")
+        .or_else(|| d.get("modelSlug"))
+        .or_else(|| d.get("model_slug"))
+        .or_else(|| d.get("slug"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let expected = expected_model.to_lowercase();
+    if !expected.is_empty() && !model.is_empty() && !model.contains(&expected) && !expected.contains(&model) {
+        return false;
+    }
+    true
+}
+
+pub const PROMPT_POOL: [&str; 3] = [
+    "Write a comprehensive ~900-word technical analysis of state-channel settlement and off-chain payment-channel architectures in decentralized inference networks. Cover cryptographic commitment schemes, HTLC and voucher-based metering, dispute-resolution windows, on-chain finality vs. off-chain throughput trade-offs, griefing and liveness attack vectors, and concrete mitigation strategies.",
+    "Write a comprehensive ~900-word technical analysis of verifiable compute and deterministic inference metering in peer-to-peer GPU and LLM networks. Cover token-level accounting, cryptographic attestation vs. optimistic verification, latency and overhead trade-offs, Sybil and collusive-miner defenses, dynamic fee markets, and incentive alignment.",
+    "Write a comprehensive ~900-word technical analysis of decentralized peer-to-peer mesh routing, NAT traversal, and adaptive congestion control for high-throughput AI inference workloads. Cover DHT and gossip discovery, multi-hop relay economics, backpressure and circuit-breaker mechanisms, tail-latency optimization, and fault-tolerant failover.",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn g() -> Guards {
+        Guards::default()
+    }
+    #[test]
+    fn reserve_bootstrap() {
+        assert_eq!(effective_reserve(&g(), Some(0.85)), 0.05);
+        assert_eq!(effective_reserve(&g(), Some(2.99)), 0.05);
+        assert_eq!(effective_reserve(&g(), Some(3.0)), 1.2);
+        assert_eq!(effective_reserve(&g(), Some(41.91)), 1.2);
+    }
+    #[test]
+    fn fee_gates() {
+        assert!(fee_too_high(&g(), 0.5, Some(0.26))); // ratio
+        assert!(!fee_too_high(&g(), 0.5, Some(0.25)));
+        assert!(fee_too_high(&g(), 2.5, Some(1.01))); // cap
+        assert!(!fee_too_high(&g(), 2.5, Some(1.0)));
+        assert!(fee_too_high(&g(), 2.5, None));
+        assert!(fee_too_high(&g(), 0.0, Some(0.1)));
+        assert!(ceiling_refuse(&g(), Some(49.0)));
+        assert!(ceiling_refuse(&g(), Some(62.0)));
+        assert!(!ceiling_refuse(&g(), Some(48.99)));
+        assert!(!ceiling_refuse(&g(), None));
+    }
+    #[test]
+    fn escrow_sizing_partial_and_low() {
+        // MISTAKES #56: balance 3.79 fee 0.44 -> target 2.15; dip fee 0.09 -> 2.5
+        let rf = ratio_floor(&g(), 0.6, 0.44);
+        assert!((spend_target(&g(), 3.79, 0.44, 1.2, rf, false) - 2.15).abs() < 1e-9);
+        let rf = ratio_floor(&g(), 0.6, 0.09);
+        assert_eq!(spend_target(&g(), 3.79, 0.09, 1.2, rf, false), 2.5);
+        // unaffordable ratio floor stays at ratio floor
+        let rf = ratio_floor(&g(), 0.6, 0.9);
+        assert_eq!(spend_target(&g(), 2.0, 0.9, 0.05, rf, false), rf);
+        // low-balance never inherits cap
+        assert_eq!(spend_target(&g(), 0.85, 0.09, 0.05, 0.5, true), 0.5);
+        // low prefer 0.6 when affordable: bal 0.85 fee 0.09 res 0.05 -> 0.6+0.14=0.74 ok
+        assert_eq!(low_balance_desired(&g(), 0.85, 0.09, 0.05, 0.5), 0.6);
+        // bal 0.70 -> prefer not affordable -> 0.5
+        assert_eq!(low_balance_desired(&g(), 0.70, 0.09, 0.05, 0.5), 0.5);
+        // live_min above prefer wins
+        assert_eq!(low_balance_desired(&g(), 2.0, 0.09, 0.05, 0.98), 0.98);
+        // #58: fee 0.27 -> escrow max(0.5, 0.54)=0.54 (old 0.25 cap refused)
+        assert!((low_balance_desired(&g(), 0.90, 0.27, 0.05, 0.5) - 0.54).abs() < 1e-9);
+        assert!(!low_recheck_abort(&g(), Some(0.27), 0.54, 0.90, 0.05));
+        assert!(low_recheck_abort(&g(), Some(0.27), 0.5, 0.90, 0.05), "ratio still gates");
+        assert!(low_recheck_abort(&g(), None, 0.54, 0.90, 0.05));
+        assert!(low_recheck_abort(&g(), Some(0.32), 0.54, 0.90, 0.05), "balance-fit");
+        assert!(low_balance_eligible(true, false, 0.85));
+        assert!(!low_balance_eligible(true, true, 0.85));
+        assert!(!low_balance_eligible(false, false, 0.85));
+        assert!(!low_balance_eligible(true, false, 3.0));
+        assert!(spend_covered(&g(), Some(0.85), 0.6, 0.09, 0.05, 0.5));
+        assert!(!spend_covered(&g(), Some(0.85), 0.6, 0.21, 0.05, 0.5));
+        assert!(!spend_covered(&g(), None, 0.6, 0.09, 0.05, 0.5));
+        assert!(!spend_covered(&g(), Some(99.0), 2.51, 0.09, 1.2, 0.6));
+    }
+    #[test]
+    fn attempts_rollover_and_pause() {
+        let a = Attempts::today("2026-12-13", "24", "2026-12-14");
+        assert_eq!(a.count, 0);
+        assert!(!a.exhausted(&g()));
+        let a = Attempts::today("2026-12-14", "24", "2026-12-14");
+        assert!(a.exhausted(&g()));
+        let a = Attempts::today("2026-12-14", "garbage", "2026-12-14");
+        assert_eq!(a.count, 0);
+        let mut t = FailTracker { consec: 0, paused_until: 0 };
+        assert!(!t.note(&g(), Outcome::Failed, 1000));
+        assert!(!t.note(&g(), Outcome::Unknown, 1000));
+        assert_eq!(t.consec, 1);
+        assert!(!t.note(&g(), Outcome::Failed, 1000));
+        assert!(t.note(&g(), Outcome::Failed, 1000));
+        assert!(t.paused(1000 + 1799));
+        assert!(!t.paused(1000 + 1800));
+        let mut t = FailTracker { consec: 2, paused_until: 0 };
+        t.note(&g(), Outcome::Settled, 0);
+        assert_eq!(t.consec, 0);
+    }
+    #[test]
+    fn blacklist_and_cooldown() {
+        let now = crate::util::parse_iso("2026-12-14T00:00:00Z").unwrap();
+        let e = MinerOutcome { settled: 0, failed: 3, last: "failed".into(), last_utc: "2026-12-13T12:00:00Z".into() };
+        assert!(miner_blacklisted(&g(), Some(&e), now));
+        let old = MinerOutcome { last_utc: "2026-12-12T23:59:59Z".into(), ..e.clone() };
+        assert!(!miner_blacklisted(&g(), Some(&old), now));
+        let settled = MinerOutcome { settled: 1, ..e.clone() };
+        assert!(!miner_blacklisted(&g(), Some(&settled), now));
+        let mut cooled = BTreeMap::new();
+        cooled.insert("m1".to_string(), (now + 60) as f64);
+        assert!(miner_cooled(&cooled, "m1", now));
+        assert!(!miner_cooled(&cooled, "m2", now));
+    }
+    #[test]
+    fn capacity_gate_fail_open() {
+        let now_ms = 1_765_000_000_000i64;
+        assert_eq!(miner_gate(&g(), None, now_ms), MinerGate::Ok);
+        // no calibration data -> fail-open
+        let v = serde_json::json!({"isActive": true});
+        assert_eq!(miner_gate(&g(), Some(&v), now_ms), MinerGate::Ok);
+        // cap 10000 reserved 5000 -> free 5000 <6000 soft skip
+        let v = serde_json::json!({"calibration":{"capGflopsPerSec":10000},
+            "recentSessions":[{"status":"open","capGflopsPerSec":5000,"updatedAt":now_ms}]});
+        assert_eq!(miner_gate(&g(), Some(&v), now_ms), MinerGate::SoftSkip);
+        // free exactly 6000 -> ok
+        let v = serde_json::json!({"calibration":{"capGflopsPerSec":11000},
+            "recentSessions":[{"status":"open","capGflopsPerSec":5000,"updatedAt":now_ms}]});
+        assert_eq!(miner_gate(&g(), Some(&v), now_ms), MinerGate::Ok);
+        let v = serde_json::json!({"blacklisted": true});
+        assert_eq!(miner_gate(&g(), Some(&v), now_ms), MinerGate::HardSkip);
+    }
+    #[test]
+    fn probe_validation() {
+        assert!(probe_ok(Some(&serde_json::json!({"ready":true,"model":"qwen/qwen3-14b"})), "qwen/qwen3-14b"));
+        assert!(!probe_ok(Some(&serde_json::json!({"ready":false})), ""));
+        assert!(!probe_ok(None, ""));
+        assert!(!probe_ok(Some(&serde_json::json!({"ready":true,"genesisHash":"0xdead"})), ""));
+    }
+}

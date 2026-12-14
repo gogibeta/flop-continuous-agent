@@ -1,0 +1,410 @@
+//! Configuration: exact guard defaults from the shell master (14 Dec 2026,
+//! MISTAKES #56), per-agent directory discovery compatible with the live
+//! layout (/opt/flop-agent, /opt/flop-agent-02..10), run-loop.sh export
+//! parsing, and staging isolation (separate root/ports/state, no-spend
+//! default).
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Guards {
+    pub max_attempts_per_day: u32, // 24
+    pub escrow_cap: f64,           // 2.5
+    pub reserve: f64,              // 1.2 (effective 0.05 while balance < 3)
+    pub bootstrap_reserve: f64,    // 0.05
+    pub bootstrap_balance_below: f64, // 3.0
+    pub fee_max: f64,              // 1.0
+    pub fee_ratio_max: f64,        // fee <= 50% of escrow
+    pub ceiling_mult_refuse: f64,  // >=49x refuse pre-attempt (CLI ceiling 50x)
+    pub funded_floor: f64,         // 0.6
+    pub low_balance_floor: f64,    // 0.5 (miner_paid 0.425 exactly)
+    pub low_balance_prefer: f64,   // 0.6 whenever affordable
+    pub consec_fail_pause_secs: i64, // 3 proven fails -> 1800s
+    pub consec_fail_limit: u32,    // 3
+    pub blacklist_min_fails: u32,  // >=3 fails, 0 settled, last fail <24h
+    pub blacklist_window_secs: i64, // 86400
+    pub miner_cool_mins: f64,      // 120 after proven failure
+    pub probe_cool_mins: f64,      // 45 after probe failure
+    pub preopen_cool_mins: f64,    // 10 for no_live_offer/nonce_used
+    pub capacity_free_min_gn: f64, // >=6000 G_n/s headroom, fail-open no data
+    pub fleet_max_concurrent: usize, // 5
+    pub fleet_claim_ttl_secs: i64, // 1900
+    pub mailbox_limit: usize,      // 300 offers (3 pages x 100)
+    pub max_tokens: u32,           // 1536 hard
+    pub wrapper_timeout_secs: u64, // 1800 hard
+    pub duration_min: u32,         // 600
+    pub duration_max: u32,         // 1200
+    pub live_pick_max_in_progress: i64, // 5
+    pub live_pick_max_waiting: i64,     // 10
+    pub faucet_pace_secs: i64,          // 30 floor, never faster
+    pub grant_pause_secs: i64,          // 300, no local 24h park
+    pub spend_missing_backoff_min: i64, // 300
+    pub reclaim_max_per_run: usize,     // 3
+    pub reclaim_fee_budget_cap: f64,    // min(1.0, 0.85*free)
+    pub reclaim_fee_budget_frac: f64,   // 0.85
+    pub identity_cache_ttl_secs: i64,   // 21600 (6h CLI keys-inspect cache)
+}
+impl Default for Guards {
+    fn default() -> Self {
+        Guards {
+            max_attempts_per_day: 24,
+            escrow_cap: 2.5,
+            reserve: 1.2,
+            bootstrap_reserve: 0.05,
+            bootstrap_balance_below: 3.0,
+            fee_max: 1.0,
+            fee_ratio_max: 0.5,
+            ceiling_mult_refuse: 49.0,
+            funded_floor: 0.6,
+            low_balance_floor: 0.5,
+            low_balance_prefer: 0.6,
+            consec_fail_pause_secs: 1800,
+            consec_fail_limit: 3,
+            blacklist_min_fails: 3,
+            blacklist_window_secs: 86_400,
+            miner_cool_mins: 120.0,
+            probe_cool_mins: 45.0,
+            preopen_cool_mins: 10.0,
+            capacity_free_min_gn: 6000.0,
+            fleet_max_concurrent: 5,
+            fleet_claim_ttl_secs: 1900,
+            mailbox_limit: 300,
+            max_tokens: 1536,
+            wrapper_timeout_secs: 1800,
+            duration_min: 600,
+            duration_max: 1200,
+            live_pick_max_in_progress: 5,
+            live_pick_max_waiting: 10,
+            faucet_pace_secs: 30,
+            grant_pause_secs: 300,
+            spend_missing_backoff_min: 300,
+            reclaim_max_per_run: 3,
+            reclaim_fee_budget_cap: 1.0,
+            reclaim_fee_budget_frac: 0.85,
+            identity_cache_ttl_secs: 21_600,
+        }
+    }
+}
+impl Guards {
+    /// Overlay env exactly as flop-loop.sh does (same variable names).
+    pub fn from_env_map(env: &BTreeMap<String, String>) -> Guards {
+        let mut g = Guards::default();
+        let f = |k: &str| env.get(k).and_then(|v| v.trim().parse::<f64>().ok());
+        let u = |k: &str| env.get(k).and_then(|v| v.trim().parse::<u32>().ok());
+        if let Some(v) = u("MAX_SPENDS_PER_DAY") {
+            g.max_attempts_per_day = v;
+        }
+        if let Some(v) = f("SPEND_MAX_ESCROW_FLOP") {
+            g.escrow_cap = v;
+        }
+        if let Some(v) = f("MIN_FREE_RESERVE_FLOP") {
+            g.reserve = v;
+        }
+        if let Some(v) = f("FEE_MAX_FLOP") {
+            g.fee_max = v;
+        }
+        if let Some(v) = env
+            .get("FLEET_MAX_CONCURRENT")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            g.fleet_max_concurrent = v;
+        }
+        if let Some(v) = env
+            .get("FLEET_CLAIM_TTL_SECS")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+        {
+            g.fleet_claim_ttl_secs = v;
+        }
+        if let Some(v) = env
+            .get("LIVE_PICK_MAX_IN_PROGRESS")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+        {
+            g.live_pick_max_in_progress = v;
+        }
+        if let Some(v) = env
+            .get("LIVE_PICK_MAX_WAITING")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+        {
+            g.live_pick_max_waiting = v;
+        }
+        if let Some(v) = env
+            .get("IDENTITY_CACHE_TTL_SECS")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+        {
+            g.identity_cache_ttl_secs = v;
+        }
+        g
+    }
+    pub fn validate(&self) -> Vec<String> {
+        let mut errs = Vec::new();
+        if self.max_attempts_per_day == 0 || self.max_attempts_per_day > 24 {
+            errs.push(format!(
+                "max_attempts_per_day {} outside 1..=24 (user-approved cap)",
+                self.max_attempts_per_day
+            ));
+        }
+        if !(0.5..=2.5).contains(&self.escrow_cap) {
+            errs.push(format!("escrow_cap {} outside 0.5..=2.5", self.escrow_cap));
+        }
+        if self.reserve < 0.0 || self.fee_max <= 0.0 || self.fee_max > 1.0 {
+            errs.push("reserve/fee_max outside approved bounds".into());
+        }
+        if self.max_tokens != 1536 {
+            errs.push("max_tokens must stay 1536 (hard guard)".into());
+        }
+        if self.wrapper_timeout_secs != 1800 {
+            errs.push("wrapper timeout must stay 1800s (hard guard)".into());
+        }
+        errs
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub num: u32, // 1..=10
+    pub base_dir: PathBuf,
+    pub address: String, // SS58, from keys/.identity or AGENT env; may be empty in staging fixtures
+    pub did: String,
+    pub keystore: PathBuf,
+    pub password_file: PathBuf,
+    pub low_balance_enabled: bool,
+    pub env: BTreeMap<String, String>,
+}
+impl AgentConfig {
+    pub fn state_dir(&self) -> PathBuf {
+        self.base_dir.join("state")
+    }
+    pub fn log_dir(&self) -> PathBuf {
+        self.base_dir.join("logs")
+    }
+    pub fn dash_dir(&self) -> PathBuf {
+        self.base_dir.join("dashboard")
+    }
+    pub fn label(&self) -> String {
+        format!("agent-{:02}", self.num)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FleetConfig {
+    pub root: PathBuf, // parent of flop-agent[-NN]
+    pub staging: bool,
+    pub dry_run: bool,
+    pub no_spend: bool,
+    pub confirm_spend: bool, // explicit flag AND env CONFIRM_SPEND=yes
+    pub dashboard_port: u16,
+    pub dashboard_bind: String,
+    pub loop_interval_secs: u64,
+    pub rpc_url: String,
+    pub guards: Guards,
+    pub agents: Vec<AgentConfig>,
+}
+impl FleetConfig {
+    pub fn agent_dir(root: &Path, num: u32) -> PathBuf {
+        if num == 1 {
+            root.join("flop-agent")
+        } else {
+            root.join(format!("flop-agent-{:02}", num))
+        }
+    }
+    pub fn registry_path(&self) -> PathBuf {
+        self.root.join("flop-fleet-miner-inuse.json")
+    }
+    pub fn fee_state_path(&self) -> PathBuf {
+        self.root.join("flop-fee-state.json")
+    }
+    pub fn proxy_cooldown_path(&self) -> PathBuf {
+        self.root.join("flop-fleet-proxy-cooldowns.json")
+    }
+    /// Live spend is allowed only when every gate agrees. Default-safe:
+    /// staging, dry-run or no-spend each independently forbid it.
+    pub fn spend_allowed(&self) -> bool {
+        self.confirm_spend && !self.dry_run && !self.no_spend && !self.staging
+    }
+    /// Live reclaim (timeout/expire/finalize tx) gate: master reclaim_check
+    /// and the watchdog hourly scan submit without CONFIRM_SPEND (the
+    /// script's own fee budget min(1.0, 0.85*free) binds), but staging /
+    /// dry-run / no-spend still forbid any tx from this binary.
+    pub fn reclaim_allowed(&self) -> bool {
+        !self.dry_run && !self.no_spend && !self.staging
+    }
+    /// Single-instance daemon lock paths for `run`: fleet lock + sniper
+    /// lock + per-agent shell loop/faucet locks. Holding the per-agent
+    /// locks is what prevents Rust and a still-running shell daemon from
+    /// both spending/claiming for the same wallet during migration.
+    pub fn daemon_lock_paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![
+            self.root.join("flop-fleetd.lock"),
+            self.root.join("flop-fee-sniper.lock"),
+        ];
+        for a in &self.agents {
+            if a.base_dir.exists() {
+                paths.push(a.state_dir().join("loop.lock"));
+                paths.push(a.state_dir().join("faucet-loop.lock"));
+            }
+        }
+        paths
+    }
+}
+
+/// Parse `export KEY=value` / `KEY=value` lines from a run-loop.sh copy.
+/// Values may be quoted; no shell expansion is performed (paths on the box
+/// are literal). This is how per-agent guards/paths are discovered without
+/// executing shell.
+pub fn parse_env_exports(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            if k.is_empty()
+                || !k.chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            {
+                continue;
+            }
+            let mut v = v.trim().to_string();
+            // strip trailing comment first (quoted values may precede it)
+            if let Some(pos) = v.find(" #") {
+                v.truncate(pos);
+                v = v.trim().to_string();
+            }
+            if (v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
+                || (v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2)
+            {
+                v = v[1..v.len() - 1].to_string();
+            }
+            out.insert(k.to_string(), v);
+        }
+    }
+    out
+}
+
+pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, String>) -> AgentConfig {
+    let base_dir = FleetConfig::agent_dir(root, num);
+    let mut env = BTreeMap::new();
+    if let Ok(text) = std::fs::read_to_string(base_dir.join("run-loop.sh")) {
+        env.extend(parse_env_exports(&text));
+    }
+    // Process env wins over run-loop exports, as in shell.
+    for (k, v) in process_env {
+        env.insert(k.clone(), v.clone());
+    }
+    let identity = crate::util::read_trim(&base_dir.join("keys/.identity"));
+    let mut id_lines = identity.lines();
+    let address = env
+        .get("AGENT")
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .or_else(|| id_lines.next().map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+    let did = env
+        .get("DID")
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .or_else(|| id_lines.next().map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+    let keystore = env
+        .get("KEYSTORE")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            // keys/agent-*.json, first sorted (master behaviour)
+            let keys = base_dir.join("keys");
+            let mut names: Vec<PathBuf> = std::fs::read_dir(&keys)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| {
+                            p.file_name()
+                                .map(|n| {
+                                    let n = n.to_string_lossy();
+                                    n.starts_with("agent-") && n.ends_with(".json")
+                                })
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| base_dir.join(format!("keys/agent-{:02}.json", num)))
+        });
+    let password_file = env
+        .get("PASSWORD_FILE")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| base_dir.join("keys/.password"));
+    let low_balance_enabled = env.get("LOW_BALANCE_ENABLED").map(|v| v == "1").unwrap_or(false)
+        || base_dir.join("state/low_balance_enabled").exists();
+    AgentConfig {
+        num,
+        base_dir,
+        address,
+        did,
+        keystore,
+        password_file,
+        low_balance_enabled,
+        env,
+    }
+}
+
+pub fn process_env_map() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn guard_defaults_exact() {
+        let g = Guards::default();
+        assert_eq!(g.max_attempts_per_day, 24);
+        assert_eq!(g.escrow_cap, 2.5);
+        assert_eq!(g.reserve, 1.2);
+        assert_eq!(g.fee_max, 1.0);
+        assert_eq!(g.ceiling_mult_refuse, 49.0);
+        assert!(g.validate().is_empty());
+    }
+    #[test]
+    fn parse_run_loop_exports() {
+        let text = "# comment\nexport CONFIRM_SPEND=yes\nexport SPEND_MAX_ESCROW_FLOP=2.5\nMAX_SPENDS_PER_DAY=\"24\" # cap\nexport FLOP_DIR=/opt/flop-agent\ncd /opt/flop-agent && exec ./flop-loop.sh \"$@\"\n";
+        let m = parse_env_exports(text);
+        assert_eq!(m["CONFIRM_SPEND"], "yes");
+        assert_eq!(m["SPEND_MAX_ESCROW_FLOP"], "2.5");
+        assert_eq!(m["MAX_SPENDS_PER_DAY"], "24");
+        assert_eq!(m["FLOP_DIR"], "/opt/flop-agent");
+        let g = Guards::from_env_map(&m);
+        assert_eq!(g.escrow_cap, 2.5);
+        assert_eq!(g.max_attempts_per_day, 24);
+    }
+    #[test]
+    fn spend_gate_default_safe() {
+        let mut c = FleetConfig {
+            root: PathBuf::from("/tmp/x"),
+            staging: true,
+            dry_run: false,
+            no_spend: false,
+            confirm_spend: true,
+            dashboard_port: 18080,
+            dashboard_bind: "127.0.0.1".into(),
+            loop_interval_secs: 120,
+            rpc_url: "wss://flop-testnet-rpc.publicnode.com".into(),
+            guards: Guards::default(),
+            agents: vec![],
+        };
+        assert!(!c.spend_allowed(), "staging forbids spend");
+        c.staging = false;
+        assert!(c.spend_allowed());
+        c.dry_run = true;
+        assert!(!c.spend_allowed());
+        c.dry_run = false;
+        c.no_spend = true;
+        assert!(!c.spend_allowed());
+    }
+}
