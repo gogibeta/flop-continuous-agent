@@ -1,22 +1,23 @@
-//! Fleet engine: shared fee/mailbox snapshots, per-agent cycle
-//! (balance/vouchers -> offers -> spend plan -> reclaim -> status),
-//! faucet driver (Node claim bridge), fee-sniper driver, watchdog.
-//! Spend/claim execution is gated: staging/dry-run/no-spend never invoke
-//! the wrapper or claim bridge for real.
+//! Fleet engine: shared snapshots, per-agent cycle in master order
+//! (identity -> mintfleet/balance/vouchers -> offer scan incl. catalog
+//! pick -> spend plan catalog/live-pick-force/offer -> reclaim ->
+//! status + dashboard.py), faucet driver (Node claim bridge), hourly
+//! scan+reclaim. Spend/claim/reclaim execution is gated: staging /
+//! dry-run / no-spend never invoke the wrapper or bridges for real.
 use crate::candidates::*;
 use crate::config::{AgentConfig, FleetConfig};
 use crate::faucet;
 use crate::fee;
 use crate::guards::*;
-use crate::http::{CurlTransport, SharedCache, Transport};
+use crate::http::{CurlTransport, Semaphore, SharedCache, Transport};
 use crate::registry::Registry;
 use crate::session::{self, SessionRequest};
 use crate::state::AgentState;
-use crate::util::{date_utc, esc6, iso_utc, now_epoch, read_trim};
+use crate::util::{date_utc, esc6, file_age_secs, iso_utc, now_epoch, read_trim};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub struct Engine {
@@ -24,7 +25,71 @@ pub struct Engine {
     pub transport: Arc<dyn Transport>,
     pub cache: Arc<SharedCache>,
     pub registry: Registry,
+    /// Cap concurrent short Node bridges (faucet/reclaim/CLI reads):
+    /// each is a ~300MB Node runtime; 10 agents bursting together
+    /// throttles the 1.3 vCPU sandbox. Queueing only — nonce/attempt
+    /// decisions happen after a permit is held. Session wrapper is
+    /// excluded (long-running, registry already caps it at 5).
+    bridge_permits: Semaphore,
+    /// Last per-cycle reclaim bridge run per agent (throttle below).
+    last_reclaim: Mutex<BTreeMap<u32, i64>>,
 }
+
+/// Spend-plan context computed once per cycle (master spend_plan locals).
+#[derive(Debug, Clone)]
+pub struct SpendCtx {
+    pub balance: f64,
+    pub fee: f64,
+    pub reserve: f64,
+    pub floor: f64,
+    pub ratio_floor: f64,
+    pub target: f64,
+    pub low: bool,
+    pub attempts: u32,
+    pub now: i64,
+}
+impl SpendCtx {
+    /// Master per-path escrow target: funded = spend_target; low-balance
+    /// = ratio floor, preferring 0.6 only when ratio<0.6 and the
+    /// snapshot-min escrow at 0.6 is covered (MISTAKES #58 variable
+    /// escrow max(0.5, 2x fee) otherwise).
+    pub fn escrow_target(&self, g: &crate::config::Guards, snapshot_min: f64) -> f64 {
+        if !self.low {
+            return self.target;
+        }
+        if self.ratio_floor < g.low_balance_prefer
+            && spend_covered(
+                g,
+                Some(self.balance),
+                chosen_escrow(g.low_balance_prefer, snapshot_min),
+                self.fee,
+                self.reserve,
+                g.low_balance_floor,
+            )
+        {
+            g.low_balance_prefer
+        } else {
+            self.ratio_floor
+        }
+    }
+    pub fn escrow_for(&self, g: &crate::config::Guards, snapshot_min: f64, live_min: f64) -> f64 {
+        chosen_escrow(self.escrow_target(g, snapshot_min), live_min)
+    }
+    pub fn affordable(&self, g: &crate::config::Guards, escrow: f64) -> bool {
+        !fee_too_high(g, escrow, Some(self.fee))
+            && spend_covered(g, Some(self.balance), escrow, self.fee, self.reserve, self.floor)
+    }
+}
+
+/// Everything offer_scan produced for one cycle.
+pub struct SpendInputs {
+    pub candidates: Vec<Candidate>, // top-30 cheapest_le_cap, sorted
+    pub catalog: Vec<CatalogChoice>,
+    pub live_pick: Option<(Value, i64)>, // (json, age_secs)
+    pub mailbox: Vec<Value>,
+    pub flopmesh: Vec<Value>,
+}
+
 impl Engine {
     pub fn new(cfg: FleetConfig, transport: Arc<dyn Transport>) -> Engine {
         let registry = Registry::new(
@@ -37,6 +102,8 @@ impl Engine {
             transport,
             cache: Arc::new(SharedCache::new()),
             registry,
+            bridge_permits: Semaphore::new(3),
+            last_reclaim: Mutex::new(BTreeMap::new()),
         }
     }
     fn get_json(&self, url: &str, timeout: u64) -> Option<Value> {
@@ -48,10 +115,23 @@ impl Engine {
             }
         })
     }
-    /// One mailbox snapshot fleet-wide: 3 pages x 100 = 300 offers, TTL 60s.
-    pub fn mailbox_snapshot(&self) -> Vec<Value> {
+    fn cached_json(&self, key: &str, ttl_secs: u64, url: &str, timeout: u64) -> Option<Value> {
         let transport = self.transport.clone();
-        let v = self.cache.get_or_fetch("mailbox", Duration::from_secs(60), || {
+        let url = url.to_string();
+        self.cache.get_or_fetch(key, Duration::from_secs(ttl_secs), || {
+            transport.get(&url, timeout).and_then(|r| {
+                if r.status == 200 || r.status == 0 {
+                    r.json()
+                } else {
+                    None
+                }
+            })
+        })
+    }
+    /// One mailbox snapshot fleet-wide: 3 pages x 100 = 300 offers, TTL 60s.
+    pub fn mailbox_snapshot(&self) -> Option<Vec<Value>> {
+        let transport = self.transport.clone();
+        let v = self.cache.get_or_fetch("mailbox", Duration::from_secs(30), || {
             let mut rows = Vec::new();
             for offset in [0, 100, 200] {
                 let url = format!(
@@ -76,58 +156,100 @@ impl Engine {
                 Some(json!(rows))
             }
         });
-        v.and_then(|v| v.as_array().cloned()).unwrap_or_default()
+        v.and_then(|v| v.as_array().cloned())
     }
     pub fn mintfleet(&self, address: &str) -> Option<Value> {
         if address.is_empty() {
             return None;
         }
-        let key = format!("mintfleet:{}", address);
-        let transport = self.transport.clone();
-        let url = format!("https://flop.mintfleet.app/api/lookup?address={}", address);
-        self.cache.get_or_fetch(&key, Duration::from_secs(60), || {
-            transport.get(&url, 15).and_then(|r| r.json())
-        })
+        self.cached_json(
+            &format!("mintfleet:{}", address),
+            30,
+            &format!("https://flop.mintfleet.app/api/lookup?address={}", address),
+            15,
+        )
     }
-    /// Shared fee snapshot: live-pick (models rotate) + agent-01 MintFleet,
-    /// TTL 30s single-flight. Falls back to fee-sniper state file.
-    pub fn fee_snapshot(&self, now: i64) -> Option<fee::FeeSnapshot> {
+    /// Post-action MintFleet read: never the pre-action cache.
+    pub fn mintfleet_fresh(&self, address: &str) -> Option<Value> {
+        self.cache.invalidate(&format!("mintfleet:{}", address));
+        self.mintfleet(address)
+    }
+    /// Shared live-pick snapshot (14b -> 8b -> 4b until miner+endpoint+
+    /// model present, master offer_scan order), TTL 30s single-flight.
+    pub fn live_pick_snapshot(&self) -> Option<(Value, i64)> {
         let transport = self.transport.clone();
-        let live = self.cache.get_or_fetch("live-pick", Duration::from_secs(30), || {
+        let v = self.cache.get_or_fetch("live-pick", Duration::from_secs(30), || {
             for model in ["qwen/qwen3-14b", "qwen/qwen3-8b", "qwen/qwen3-4b"] {
                 let url = format!(
                     "https://live.138-201-203-184.sslip.io/pick?model={}&flop=1",
                     model
                 );
                 if let Some(d) = transport.get(&url, 20).and_then(|r| r.json()) {
-                    if d.get("network_open_fee_flop_now").is_some() {
+                    let ok = ["miner", "endpoint", "model"].iter().all(|k| {
+                        d.get(k).and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+                    });
+                    if ok {
                         return Some(d);
                     }
                 }
             }
             None
-        });
-        let agent01 = self.cfg.agents.first().map(|a| a.address.clone()).unwrap_or_default();
-        let mf = self.mintfleet(&agent01);
-        let live_age = self.cache.age_secs("live-pick").unwrap_or(999_999);
-        let mf_age = self
-            .cache
-            .age_secs(&format!("mintfleet:{}", agent01))
-            .unwrap_or(999_999);
-        let fee_state = std::fs::read_to_string(self.cfg.fee_state_path())
+        })?;
+        let age = self.cache.age_secs("live-pick").unwrap_or(999_999);
+        Some((v, age))
+    }
+    fn fee_state_file(&self) -> Option<Value> {
+        std::fs::read_to_string(self.cfg.fee_state_path())
             .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        fee::fresh_fee_recheck(
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    }
+    /// Last-good per-agent snapshot fallback for fee sources (master
+    /// reads state/live-pick.json + state/mintfleet-lookup.json by age).
+    fn agent01_state_json(&self, name: &str, now: i64) -> Option<(Value, i64)> {
+        let a = self.cfg.agents.first()?;
+        let path = a.state_dir().join(name);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+        Some((v, file_age_secs(&path, now)))
+    }
+    /// Planning fee snapshot (master live_fee_estimate ages, with the
+    /// fresher fee-sniper state preferred when ok).
+    pub fn fee_snapshot(&self, now: i64) -> Option<fee::FeeSnapshot> {
+        self.fee_snapshot_inner(now, false)
+    }
+    /// Pre-attempt recheck fee: ONLY master fresh_fee_recheck sources
+    /// (sniper state <=60s, else tight live estimate 60/60). Using the
+    /// planning fee here would let a low-balance spend open on a
+    /// 180s-old quote after a dip ended.
+    pub fn fee_recheck_snapshot(&self, now: i64) -> Option<fee::FeeSnapshot> {
+        self.fee_snapshot_inner(now, true)
+    }
+    fn fee_snapshot_inner(&self, now: i64, recheck_only: bool) -> Option<fee::FeeSnapshot> {
+        let live = self
+            .live_pick_snapshot()
+            .or_else(|| self.agent01_state_json("live-pick.json", now));
+        let agent01 = self.cfg.agents.first().map(|a| a.address.clone()).unwrap_or_default();
+        let mf = self.mintfleet(&agent01).map(|v| {
+            let age = self
+                .cache
+                .age_secs(&format!("mintfleet:{}", agent01))
+                .unwrap_or(999_999);
+            (v, age)
+        }).or_else(|| self.agent01_state_json("mintfleet-lookup.json", now));
+        let fee_state = self.fee_state_file();
+        let fresh = fee::fresh_fee_recheck(
             fee_state.as_ref(),
-            live.as_ref().map(|v| (v, live_age)),
-            mf.as_ref().map(|v| (v, mf_age)),
+            live.as_ref().map(|(v, age)| (v, *age)),
+            mf.as_ref().map(|(v, age)| (v, *age)),
             self.cfg.guards.fee_max,
             now,
-        )
-        .or_else(|| {
+        );
+        if recheck_only {
+            return fresh;
+        }
+        fresh.or_else(|| {
             fee::live_fee_estimate(
-                live.as_ref().map(|v| (v, live_age)),
-                mf.as_ref().map(|v| (v, mf_age)),
+                live.as_ref().map(|(v, age)| (v, *age)),
+                mf.as_ref().map(|(v, age)| (v, *age)),
                 self.cfg.guards.fee_max,
                 180,
                 300,
@@ -136,31 +258,160 @@ impl Engine {
         })
     }
     pub fn fee_multiplier(&self, now: i64) -> Option<f64> {
-        let fee_state = std::fs::read_to_string(self.cfg.fee_state_path())
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let fee_state = self.fee_state_file();
         let agent01 = self.cfg.agents.first().map(|a| a.address.clone()).unwrap_or_default();
-        let mf = self.mintfleet(&agent01);
-        let mf_age = self
-            .cache
-            .age_secs(&format!("mintfleet:{}", agent01))
-            .unwrap_or(999_999);
-        fee::fresh_fee_multiplier(fee_state.as_ref(), mf.as_ref().map(|v| (v, mf_age)), now)
+        let mf = self.mintfleet(&agent01).map(|v| {
+            let age = self
+                .cache
+                .age_secs(&format!("mintfleet:{}", agent01))
+                .unwrap_or(999_999);
+            (v, age)
+        }).or_else(|| self.agent01_state_json("mintfleet-lookup.json", now));
+        fee::fresh_fee_multiplier(
+            fee_state.as_ref(),
+            mf.as_ref().map(|(v, age)| (v, *age)),
+            now,
+        )
+    }
+    pub fn cli_path(&self, st: &AgentState) -> String {
+        st.cfg
+            .env
+            .get("CLI")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                st.cfg
+                    .base_dir
+                    .join("cli/node_modules/.bin/flop")
+                    .display()
+                    .to_string()
+            })
     }
 
-    /// Balance/voucher refresh: MintFleet primary in Rust engine (flopscan
-    /// fallback), unknown is never zero — failed reads keep last state.
-    pub fn refresh_balance(&self, st: &AgentState) {
+    /// Identity verification (master verify_identities): keystore
+    /// presence every cycle; CLI --version + keys inspect cached 6h on
+    /// confirmed address match only (mismatch warns every cycle, never
+    /// blocks the cycle — master continues read-only steps and spend
+    /// guards still bind). Rust adds hard timeouts the shell lacked so
+    /// a wedged CLI cannot stall the daemon (MISTAKES #52 cost).
+    pub fn verify_identity(&self, st: &AgentState, now: i64) {
+        if !st.cfg.keystore.exists() {
+            if !self.cfg.staging {
+                st.log(
+                    "ERROR",
+                    &format!(
+                        "identity: keystore MISSING at {} — refusing to proceed with claims/spends",
+                        st.cfg.keystore.display()
+                    ),
+                    now,
+                );
+            }
+            return;
+        }
+        let ttl = st
+            .cfg
+            .env
+            .get("IDENTITY_CACHE_TTL_SECS")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(self.cfg.guards.identity_cache_ttl_secs);
+        let verified_at: i64 = st.get("identity_verified_at").parse().unwrap_or(0);
+        if identity_cache_fresh(verified_at, now, ttl) {
+            st.log(
+                "INFO",
+                &format!(
+                    "identity: CLI/keys verification cached ({}s old, TTL {}s) — skipping CLI calls this cycle",
+                    now - verified_at,
+                    ttl
+                ),
+                now,
+            );
+        } else if self.cfg.staging {
+            st.log("INFO", "identity: staging — CLI keys inspect skipped", now);
+        } else {
+            let cli = self.cli_path(st);
+            if std::path::Path::new(&cli).exists() {
+                let _permit = self.bridge_permits.acquire();
+                let ver = session::run_with_timeout(
+                    &cli,
+                    &["--version".into()],
+                    &BTreeMap::new(),
+                    None,
+                    Duration::from_secs(60),
+                );
+                let ver_line = ver.stdout.lines().next().unwrap_or("unknown").trim();
+                st.log(
+                    "INFO",
+                    &format!("identity: CLI version={} (want 0.12.1)", ver_line),
+                    now,
+                );
+                let insp = session::run_with_timeout(
+                    &cli,
+                    &[
+                        "keys".into(),
+                        "inspect".into(),
+                        st.cfg.keystore.display().to_string(),
+                    ],
+                    &BTreeMap::new(),
+                    None,
+                    Duration::from_secs(120),
+                );
+                let head: String = insp.stdout.lines().take(5).collect::<Vec<_>>().join("\n");
+                if !st.cfg.address.is_empty() && head.contains(&st.cfg.address) {
+                    st.log("INFO", "identity: keys inspect matches agent address", now);
+                    st.put("identity_verified_at", &now.to_string());
+                } else {
+                    let snippet: String = head.replace('\n', " ").chars().take(200).collect();
+                    st.log(
+                        "WARN",
+                        &format!(
+                            "identity: keys inspect did not confirm address (output: {}) — check manually, balance unknown != wrong",
+                            snippet
+                        ),
+                        now,
+                    );
+                }
+            } else {
+                st.log("WARN", &format!("identity: CLI not found at {}", cli), now);
+            }
+        }
+        // Spending wallet on-chain check (read-only, once until verified).
+        if st.get("spending_wallet_verified") != "yes" && !self.cfg.staging && !st.cfg.address.is_empty() {
+            let url = format!(
+                "https://testnet.flopscan.io/api/accounts/{}/transactions",
+                st.cfg.address
+            );
+            if let Some(r) = self.transport.get(&url, 30) {
+                if r.body.contains("createWallet") {
+                    st.put("spending_wallet_verified", "yes");
+                    st.log(
+                        "INFO",
+                        "identity: spending wallet verified on-chain (createWallet in tx history)",
+                        now,
+                    );
+                } else {
+                    st.log(
+                        "WARN",
+                        "identity: spending wallet NOT confirmed via flopscan tx list (explorer may be flaky) — NOT recreating",
+                        now,
+                    );
+                }
+            }
+        }
+    }
+
+    /// MintFleet check + balance + vouchers in master order: MintFleet
+    /// is the second source, flopscan authoritative, CLI confirms
+    /// unknown/zero balance, unknown is never zero and a failed read
+    /// keeps last-good state.
+    pub fn refresh_balance(&self, st: &AgentState, now: i64) {
+        // mintfleet_check
         if let Some(mf) = self.mintfleet(&st.cfg.address) {
             st.put_json("mintfleet-lookup.json", &mf);
             if let Some(free) = mf.get("freeFlop").and_then(crate::util::json_f64) {
-                st.put("balance", &esc6(free));
-                st.put("balance_source", "mintfleet");
+                st.put("mintfleet_balance", &esc6(free));
             }
             if let Some(v) = mf.get("agentVoucher").and_then(crate::util::json_f64) {
                 st.put("mintfleet_vouchers", &esc6(v));
-                st.put("voucher_units", &esc6(v));
-                st.put("voucher_source", "mintfleet");
             }
             if let Some(r) = mf.get("refillUnlocked") {
                 st.put(
@@ -171,60 +422,489 @@ impl Engine {
             if let Some(n) = mf.get("nextAction").and_then(|v| v.as_str()) {
                 st.put("mintfleet_next_action", n);
             }
-            return;
+            st.put("mintfleet_updated", &now.to_string());
         }
-        // flopscan fallback
+        // balance_check
+        let mut bal: Option<f64> = None;
+        let mut source = "flopscan";
         if !st.cfg.address.is_empty() {
-            if let Some(fs) = self.get_json(
+            let fs = self.cached_json(
+                &format!("flopscan-acct:{}", st.cfg.address),
+                20,
                 &format!("https://testnet.flopscan.io/api/accounts/{}", st.cfg.address),
-                15,
+                30,
+            );
+            bal = fs.as_ref().and_then(parse_flopscan_balance);
+        }
+        if bal.is_none() {
+            if let Some(cli_bal) = self.cli_balance(st) {
+                bal = Some(cli_bal);
+                source = "cli";
+            }
+        } else if bal == Some(0.0) {
+            // Zero is only trusted if the CLI agrees (Era-T flap guard).
+            match self.cli_balance(st) {
+                Some(0.0) => {}
+                Some(x) => {
+                    bal = Some(x);
+                    source = "cli";
+                }
+                None => bal = None,
+            }
+        }
+        let mf_bal: Option<f64> = st.get("mintfleet_balance").parse().ok();
+        match (bal, mf_bal) {
+            (Some(b), Some(m)) if (b - m).abs() > 0.001 => {
+                st.log(
+                    "WARN",
+                    &format!("balance: flopscan ({}) vs mintfleet ({}) mismatch — trusting {}", esc6(b), esc6(m), source),
+                    now,
+                );
+            }
+            (None, Some(m)) => {
+                bal = Some(m);
+                source = "mintfleet";
+                st.log(
+                    "INFO",
+                    &format!("balance: flopscan + CLI failed — using mintfleet fallback {} FLOP", esc6(m)),
+                    now,
+                );
+            }
+            _ => {}
+        }
+        match bal {
+            Some(b) => st.put("balance", &esc6(b)),
+            None => st.put("balance", "unknown"),
+        }
+        st.put("balance_source", source);
+        // voucher_check
+        let mut units: Option<f64> = None;
+        if !st.cfg.address.is_empty() {
+            if let Some(raw) = self.cached_json(
+                &format!("flopscan-vouch:{}", st.cfg.address),
+                20,
+                &format!("https://testnet.flopscan.io/api/accounts/{}/vouchers", st.cfg.address),
+                30,
             ) {
-                let raw = fs
-                    .get("balance")
-                    .or_else(|| fs.get("free"))
-                    .or_else(|| fs.get("total"))
-                    .and_then(crate::util::json_f64);
-                if let Some(raw) = raw {
-                    st.put("balance", &esc6(raw / 1e18));
-                    st.put("balance_source", "flopscan");
+                if let Some((ns, nr, u)) = parse_vouchers(&raw) {
+                    st.put("vouchers", &format!("{} {} {}", ns, nr, u));
+                    units = Some(u);
+                    st.put_json("voucher_detail.json", &voucher_detail(&raw));
                 }
             }
         }
+        let mf_v: Option<f64> = st.get("mintfleet_vouchers").parse().ok();
+        match (units, mf_v) {
+            (Some(u), Some(m)) => {
+                if (u - m).abs() > 0.01 {
+                    st.log(
+                        "WARN",
+                        &format!("vouchers: flopscan ({}) vs mintfleet ({}) mismatch — trusting flopscan", u, m),
+                        now,
+                    );
+                }
+                st.put("voucher_units", &esc6(u));
+                st.put("voucher_source", "flopscan");
+            }
+            (Some(u), None) => {
+                st.put("voucher_units", &esc6(u));
+                st.put("voucher_source", "flopscan");
+            }
+            (None, Some(m)) => {
+                st.put("voucher_units", &esc6(m));
+                st.put("voucher_source", "mintfleet");
+            }
+            (None, None) => {
+                st.put("voucher_source", "unknown");
+            }
+        }
+    }
+    fn cli_balance(&self, st: &AgentState) -> Option<f64> {
+        if self.cfg.staging || st.cfg.address.is_empty() {
+            return None;
+        }
+        let cli = self.cli_path(st);
+        if !std::path::Path::new(&cli).exists() {
+            return None;
+        }
+        let _permit = self.bridge_permits.acquire();
+        let res = session::run_with_timeout(
+            &cli,
+            &[
+                "--network".into(),
+                "testnet".into(),
+                "--rpc".into(),
+                self.cfg.rpc_url.clone(),
+                "balance".into(),
+                st.cfg.address.clone(),
+            ],
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(120),
+        );
+        parse_cli_balance(&res.stdout)
     }
 
-    /// One agent cycle. Returns a decision summary line.
+    /// Offer scan (master offer_scan + catalog_pick): shared snapshots,
+    /// last-good state files on fetch failure (catalog choices are the
+    /// exception — cleared on fetch failure, master behaviour), merge,
+    /// sort, top-30 truncation, cheapest.json in master shape.
+    pub fn offer_scan(&self, st: &AgentState, low_scan: bool, now: i64) -> (SpendInputs, Value) {
+        let cap = self.cfg.guards.escrow_cap;
+        // flopmesh offers / miners
+        let fm = self.cached_json("flopmesh-offers", 30, "https://flopmesh.com/api/session-offers", 30);
+        let flopmesh: Vec<Value> = match &fm {
+            Some(v) => {
+                st.put_json("flopmesh-offers.json", v);
+                rows_of(v)
+            }
+            None => st
+                .get_json("flopmesh-offers.json")
+                .map(|v| rows_of(&v))
+                .unwrap_or_default(),
+        };
+        let fm_miners = self.cached_json("flopmesh-miners", 30, "https://flopmesh.com/api/miners", 30);
+        if let Some(v) = &fm_miners {
+            if v.get("data").map(|d| d.is_array()).unwrap_or(false) {
+                st.put_json("flopmesh-miners.json", v);
+            }
+        }
+        let fm_miners = fm_miners.or_else(|| st.get_json("flopmesh-miners.json"));
+        // catalog miners (30-min cache, master)
+        let cat_miners = self.cached_json(
+            "catalog-miners",
+            1800,
+            "https://flop-catalog.firstset.xyz/v1/miners",
+            30,
+        );
+        if let Some(v) = &cat_miners {
+            if v.get("miners").map(|d| d.is_array()).unwrap_or(false) {
+                st.put_json("catalog-miners.json", v);
+            }
+        }
+        let cat_miners = cat_miners.or_else(|| st.get_json("catalog-miners.json"));
+        // mailbox 300
+        let mailbox: Vec<Value> = match self.mailbox_snapshot() {
+            Some(rows) => {
+                st.put_json("mailbox-offers.json", &json!({"data": rows}));
+                rows
+            }
+            None => st
+                .get_json("mailbox-offers.json")
+                .map(|v| rows_of(&v))
+                .unwrap_or_default(),
+        };
+        // live-pick (force candidate + fee source); last-good file kept
+        let live_pick = match self.live_pick_snapshot() {
+            Some((v, age)) => {
+                st.put_json("live-pick.json", &v);
+                Some((v, age))
+            }
+            None => st
+                .get_json("live-pick.json")
+                .map(|v| {
+                    let age = file_age_secs(&st.cfg.state_dir().join("live-pick.json"), now);
+                    (v, age)
+                }),
+        };
+        // catalog 14B pick; fetch failure clears choices this cycle
+        let cap_planck = format!("{}", (cap * 1e18) as u128);
+        let cat_pick = self.cached_json(
+            "catalog-pick",
+            30,
+            &format!(
+                "https://flop-catalog.firstset.xyz/v1/pick?model=Qwen/Qwen3-14B&max_escrow={}",
+                cap_planck
+            ),
+            20,
+        );
+        let catalog = match &cat_pick {
+            Some(v) => {
+                st.put_json("catalog-pick.json", v);
+                let choices = catalog_choices(v, cap);
+                if choices.is_empty() {
+                    st.del("catalog-choice.json");
+                    st.del("catalog-choices.json");
+                    st.log(
+                        "INFO",
+                        "catalog: no 14B choice qualified this cycle (ready>=0.55, escrow<=cap, duration>=600) — falling through",
+                        now,
+                    );
+                } else {
+                    st.put_json("catalog-choices.json", &json!(choices.iter().map(|c| json!({
+                        "account": c.account, "origin": c.origin, "model": c.model,
+                        "modelHash": c.model_hash, "minEscrow": c.min_escrow,
+                        "ready24h": c.ready24h, "latencyMs": c.latency_ms,
+                        "maxDuration": c.max_duration,
+                    })).collect::<Vec<_>>()));
+                    let c = &choices[0];
+                    st.put_json("catalog-choice.json", &json!({
+                        "account": c.account, "origin": c.origin, "model": c.model,
+                        "modelHash": c.model_hash, "minEscrow": c.min_escrow,
+                        "ready24h": c.ready24h, "latencyMs": c.latency_ms,
+                        "maxDuration": c.max_duration,
+                    }));
+                    st.log(
+                        "INFO",
+                        &format!(
+                            "catalog: 14B choices usable — choices={} first={} escrow={:.3} ready24h={:.3} (live mailbox terms still binding)",
+                            choices.len(),
+                            &c.account[..c.account.len().min(12)],
+                            c.min_escrow,
+                            c.ready24h
+                        ),
+                        now,
+                    );
+                }
+                choices
+            }
+            None => {
+                st.del("catalog-choice.json");
+                st.del("catalog-choices.json");
+                st.log("WARN", "catalog: pick request failed — catalog choices cleared this cycle", now);
+                Vec::new()
+            }
+        };
+        // merge + sort + truncate
+        let all = merge_candidates(
+            &mailbox,
+            &flopmesh,
+            fm_miners.as_ref(),
+            cat_miners.as_ref(),
+            cap,
+            low_scan,
+        );
+        let n_routable = all.len();
+        let mut funded_sorted = all.clone();
+        sort_funded(&mut funded_sorted, now);
+        let cheapest_overall: Vec<Value> = funded_sorted.iter().take(5).map(candidate_json).collect();
+        let mut sorted = all.clone();
+        if low_scan {
+            sort_low(&mut sorted, now);
+        } else {
+            sort_funded(&mut sorted, now);
+        }
+        let top: Vec<Candidate> = sorted.into_iter().take(30).collect();
+        let mut force: Vec<Candidate> = all
+            .iter()
+            .filter(|c| c.min_escrow <= 0.8)
+            .cloned()
+            .collect();
+        force.sort_by(|a, b| {
+            b.is_14b()
+                .cmp(&a.is_14b())
+                .then(a.min_escrow.partial_cmp(&b.min_escrow).unwrap_or(std::cmp::Ordering::Equal))
+                .then(b.max_duration.cmp(&a.max_duration))
+        });
+        let cheapest = json!({
+            "cheapest_le_cap": top.iter().map(candidate_json).collect::<Vec<_>>(),
+            "cheapest_overall": cheapest_overall,
+            "force_candidates": force.iter().take(30).map(candidate_json).collect::<Vec<_>>(),
+            "n_offers": flopmesh.len() + mailbox.len(),
+            "n_flopmesh": flopmesh.len(),
+            "n_mailbox": mailbox.len(),
+            "n_routable": n_routable,
+            "generated_at": now,
+        });
+        st.put_json("cheapest.json", &cheapest);
+        st.log(
+            "INFO",
+            &format!(
+                "offers: {} merged candidates; top={} | live-pick fee={}",
+                n_routable,
+                top.iter()
+                    .take(5)
+                    .map(|c| format!(
+                        "{}:{:.2}/{}s",
+                        c.model_slug.rsplit('/').next().unwrap_or(&c.model_slug),
+                        c.min_escrow,
+                        c.max_duration
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                live_pick
+                    .as_ref()
+                    .and_then(|(v, _)| v.get("network_open_fee_flop_now"))
+                    .and_then(crate::util::json_f64)
+                    .map(|f| format!("{:.6}", f))
+                    .unwrap_or_else(|| "?".into())
+            ),
+            now,
+        );
+        (
+            SpendInputs {
+                candidates: top,
+                catalog,
+                live_pick,
+                mailbox,
+                flopmesh,
+            },
+            cheapest,
+        )
+    }
+
+    /// One agent cycle, master order. Returns a decision summary line.
+    /// Live-mode spend impossibility precheck: a strict subset of
+    /// spend_plan's own gates (paused / attempts exhausted / balance
+    /// unread / no fresh fee / CLI ceiling / fee+floor unaffordable).
+    /// When it fires, spend_plan would refuse identically, so the
+    /// offer scan (shared fetches + 10x merge/sort/snapshot writes)
+    /// is skipped this cycle. Staging/dry-run always scan (simulate
+    /// must exercise the full path). Fee-dip wake cycles have a low
+    /// fresh fee by construction, so they never skip.
+    fn spend_precheck_blocked(&self, st: &AgentState, now: i64) -> bool {
+        if self.cfg.staging || self.cfg.dry_run || self.cfg.no_spend || !self.cfg.confirm_spend {
+            return false;
+        }
+        if st.fail_tracker().paused(now) {
+            return true;
+        }
+        if st.attempts(now).exhausted(&self.cfg.guards) {
+            return true;
+        }
+        let balance = match st.balance() {
+            Some(b) => b,
+            None => return true,
+        };
+        let fee = match self.fee_snapshot(now) {
+            Some(f) => f.fee,
+            None => return true,
+        };
+        if ceiling_refuse(&self.cfg.guards, self.fee_multiplier(now)) {
+            return true;
+        }
+        let refill = st.get("mintfleet_refill_unlocked") == "true";
+        let low = low_balance_eligible(st.cfg.low_balance_enabled, refill, balance);
+        let floor = escrow_floor(&self.cfg.guards, low);
+        let reserve = effective_reserve(&self.cfg.guards, Some(balance));
+        balance - fee - reserve < floor
+    }
+
     pub fn agent_cycle(&self, agent: &AgentConfig, now: i64) -> String {
         let st = AgentState::new(agent.clone());
-        // identity: keystore presence every cycle (cheap check)
-        if !agent.keystore.exists() && !self.cfg.staging {
-            st.log("ERROR", &format!("identity: keystore MISSING at {}", agent.keystore.display()), now);
+        self.verify_identity(&st, now);
+        self.refresh_balance(&st, now);
+        let refill = st.get("mintfleet_refill_unlocked") == "true";
+        let low_scan = st.balance().map(|b| {
+            low_balance_eligible(st.cfg.low_balance_enabled, refill, b)
+        }).unwrap_or(false);
+        let (inputs, cheapest) = if self.spend_precheck_blocked(&st, now) {
+            // Spend impossible this cycle: keep last cheapest snapshot
+            // for status/dashboard, spend_plan still logs the refusal.
+            let cheapest = st.get_json("cheapest.json").unwrap_or_else(|| {
+                json!({"cheapest_le_cap": [], "cheapest_overall": [],
+                       "force_candidates": [], "n_offers": 0, "n_flopmesh": 0,
+                       "n_mailbox": 0, "n_routable": 0, "generated_at": now})
+            });
+            (
+                SpendInputs {
+                    candidates: Vec::new(),
+                    catalog: Vec::new(),
+                    live_pick: None,
+                    mailbox: Vec::new(),
+                    flopmesh: Vec::new(),
+                },
+                cheapest,
+            )
+        } else {
+            self.offer_scan(&st, low_scan, now)
+        };
+        let decision = self.spend_plan(&st, &inputs, now);
+        // reclaim_check: tracked channels only, live only under
+        // reclaim_allowed(). Throttled to 10 min/agent (hourly scan
+        // also runs): the Node bridge spawn every 120s cycle for
+        // every tracked agent was pure CPU while fees make reclaim
+        // unaffordable; at affordable multipliers (<=5.5x, the
+        // sniper reclaim-wake zone) it runs immediately.
+        if !st.known_channels().is_empty() {
+            if self.cfg.reclaim_allowed() {
+                let affordable_zone = self
+                    .fee_multiplier(now)
+                    .map(|m| m <= 5.5)
+                    .unwrap_or(false);
+                let due = {
+                    let mut last = self.last_reclaim.lock().unwrap();
+                    let prev = last.get(&agent.num).copied().unwrap_or(0);
+                    if affordable_zone || now - prev >= 600 {
+                        last.insert(agent.num, now);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if due {
+                    let msg = self.run_reclaim(agent, true);
+                    st.log("INFO", &msg, now);
+                }
+            } else if self.cfg.dry_run {
+                st.log("INFO", "reclaim: DRY-RUN — would run reclaim-timeout.mjs (no tx)", now);
+            }
         }
-        self.refresh_balance(&st);
-        let mailbox = self.mailbox_snapshot();
-        st.put_json("mailbox-offers.json", &json!({"data": mailbox}));
-        let cands = merge_candidates(&mailbox, &[], &BTreeMap::new(), self.cfg.guards.escrow_cap);
-        let cheapest: Vec<Value> = cands
-            .iter()
-            .take(10)
-            .map(|c| {
-                json!({"miner": c.miner, "model": c.model_slug, "minEscrow": c.min_escrow,
-                       "endpoint": c.endpoint, "mailboxPresent": c.mailbox_present})
-            })
-            .collect();
-        st.put_json("cheapest.json", &json!(cheapest));
-        let decision = self.spend_plan(&st, &cands, now);
-        // reclaim: dry-run reports only; live invokes Node bridge under lock
-        if self.cfg.spend_allowed() && !st.known_channels().is_empty() {
-            let _ = self.run_reclaim(agent, true);
-        }
-        st.write_status(now, self.cfg.dry_run || self.cfg.no_spend, &json!(cheapest));
+        st.write_status(now, self.cfg.dry_run || self.cfg.no_spend, &cheapest);
+        self.generate_dashboard(&st, now);
         st.log("INFO", &format!("cycle done: {}", decision), now);
         decision
     }
 
-    /// Spend plan: every guard in master order. Returns decision; executes
-    /// at most one session, only when spend_allowed().
-    pub fn spend_plan(&self, st: &AgentState, cands: &[Candidate], now: i64) -> String {
+    /// dashboard.py HTML generation bridge (master write_status tail):
+    /// renders dashboard/index.html from status.json + log tail. The
+    /// Rust dashboard server serves that generated page when present
+    /// (master static compatibility / rollback), else its 11-tab index.
+    pub fn generate_dashboard(&self, st: &AgentState, now: i64) {
+        // daily human status (master logs/status-<day>.md)
+        let daily = format!(
+            "# FLOP loop status — {} (UTC)\n\n- Balance: {} FLOP (unknown = unread, not zero)\n- Vouchers earned: {} units (streams/recent: {})\n- Faucet refill (MintFleet): unlocked={}, next action={}\n- Last faucet: {}\n- Last spend decision: {}\n- Explorer: https://testnet.flopscan.io/account/{}\n",
+            date_utc(now),
+            st.get("balance"),
+            st.get("voucher_units"),
+            st.get("vouchers"),
+            st.get("mintfleet_refill_unlocked"),
+            st.get("mintfleet_next_action"),
+            st.get("last_faucet_result"),
+            st.get("last_spend_decision"),
+            st.cfg.address,
+        );
+        let _ = crate::util::atomic_write_str_fast_if_changed(
+            &st.cfg.log_dir().join(format!("status-{}.md", date_utc(now))),
+            &daily,
+        );
+        // Only agent-01's dashboard dir is ever served (8080/27117);
+        // spawning python3 dashboard.py for all 10 agents every cycle
+        // was 9 wasted startups per cycle. Daily status above is
+        // still written for every agent.
+        if st.cfg.num != 1 {
+            return;
+        }
+        let script = st.cfg.base_dir.join("dashboard.py");
+        if !script.exists() {
+            st.log("WARN", "dashboard: generation failed (dashboard.py missing?)", now);
+            return;
+        }
+        let status = st.cfg.dash_dir().join("status.json");
+        let index = st.cfg.dash_dir().join("index.html");
+        let log_file = st.cfg.log_dir().join(format!("flop-loop-{}.jsonl", date_utc(now)));
+        let res = session::run_with_timeout(
+            "python3",
+            &[
+                script.display().to_string(),
+                status.display().to_string(),
+                index.display().to_string(),
+                log_file.display().to_string(),
+            ],
+            &BTreeMap::new(),
+            Some(&st.cfg.base_dir),
+            Duration::from_secs(60),
+        );
+        if res.rc != 0 {
+            st.log("WARN", &format!("dashboard: generation failed rc={}", res.rc), now);
+        }
+    }
+
+    /// Spend plan: every guard in master order, then catalog 14B ->
+    /// fresh live-pick force -> merged signed offers. First counted
+    /// attempt ends the plan; a fresh-fee recheck abort counts nothing
+    /// and falls through to the next candidate/path (MISTAKES #57).
+    pub fn spend_plan(&self, st: &AgentState, inputs: &SpendInputs, now: i64) -> String {
         let g = &self.cfg.guards;
         let refuse = |st: &AgentState, why: &str| -> String {
             st.put("last_spend_decision", &format!("refused: {}", why));
@@ -277,148 +957,439 @@ impl Engine {
         if ceiling_refuse(g, self.fee_multiplier(now)) {
             return refuse(st, "fee multiplier >= CLI ceiling");
         }
-        // Candidate iteration: at most 8 gated candidates (master offer path)
-        let mut sorted: Vec<Candidate> = cands.to_vec();
-        if low {
-            sort_low(&mut sorted, now);
-        } else {
-            sort_funded(&mut sorted, now);
+        let ctx = SpendCtx {
+            balance,
+            fee,
+            reserve,
+            floor,
+            ratio_floor: ratio,
+            target,
+            low,
+            attempts: attempts.count,
+            now,
+        };
+        if let Some(d) = self.catalog_path(st, inputs, &ctx) {
+            return d;
         }
-        let outcomes = st.miner_outcomes();
-        let cooled = st.cooled_miners();
+        if let Some(d) = self.live_pick_path(st, inputs, &ctx) {
+            return d;
+        }
+        if let Some(d) = self.offer_path(st, inputs, &ctx) {
+            return d;
+        }
+        // flopmesh-force fallback stays DISABLED (proven dead, #52):
+        // not ported as a live path; FLOPMESH_FORCE opt-in is not
+        // honoured by the Rust daemon.
+        let max_esc = (balance - fee - reserve).max(0.0);
+        if low {
+            refuse(
+                st,
+                &format!(
+                    "low-balance fee/affordability (balance={} fee={} max_escrow={:.6})",
+                    balance,
+                    esc6(fee),
+                    max_esc
+                ),
+            )
+        } else {
+            refuse(
+                st,
+                &format!(
+                    "no candidate passed gates (fee={} max_escrow={:.6})",
+                    esc6(fee),
+                    max_esc
+                ),
+            )
+        }
+    }
+
+    fn miner_blocked(&self, st: &AgentState, miner: &str, now: i64) -> bool {
+        // miner_cooled_off: time-cooled OR blacklisted, all paths.
+        miner_cooled(&st.cooled_miners(), miner, now)
+            || miner_blacklisted(&self.cfg.guards, st.miner_outcomes().get(miner), now)
+    }
+    /// Flopscan miner gate with master cooldowns: hard skip cools
+    /// 120m, soft skip (refunds/saturation/capacity) cools 10m.
+    fn gate_ok_cool(&self, st: &AgentState, miner: &str, now: i64, label: &str) -> bool {
+        // 30s shared cache: same miner is gated by several agents/
+        // paths in one cycle; freshness matches the mailbox snapshot.
+        let miner_json = self.cached_json(
+            &format!("flopscan-miner:{}", miner),
+            30,
+            &format!("https://testnet.flopscan.io/api/miners/{}", miner),
+            15,
+        );
+        match miner_gate(&self.cfg.guards, miner_json.as_ref(), now * 1000) {
+            MinerGate::Ok => true,
+            MinerGate::HardSkip => {
+                st.log("INFO", &format!("spend: {} miner {} gated out (flopscan) — cooling 120m", label, miner), now);
+                st.cool_miner(miner, 120.0, now);
+                false
+            }
+            MinerGate::SoftSkip => {
+                st.log("INFO", &format!("spend: {} miner {} gated out (flopscan soft) — cooling 10m", label, miner), now);
+                st.cool_miner(miner, 10.0, now);
+                false
+            }
+        }
+    }
+    fn probe_ok_cool(&self, st: &AgentState, endpoint: &str, model: &str, miner: &str, now: i64, label: &str) -> bool {
+        if self.probe(endpoint, model) {
+            true
+        } else {
+            st.log("WARN", &format!("spend: {} miner {} not ready — cooling 45m", label, miner), now);
+            st.cool_miner(miner, self.cfg.guards.probe_cool_mins, now);
+            false
+        }
+    }
+
+    /// 1) Catalog 14B choices, up to 3 gated candidates (master).
+    fn catalog_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<String> {
+        let g = &self.cfg.guards;
         let mut gated = 0;
+        for choice in &inputs.catalog {
+            if gated >= 3 {
+                break;
+            }
+            let miner = &choice.account;
+            if self.miner_blocked(st, miner, ctx.now) {
+                st.log("INFO", &format!("spend: catalog miner {} cooled/blacklisted — next choice", miner), ctx.now);
+                continue;
+            }
+            if self.registry.in_use_by_other(miner, &st.cfg.address, ctx.now) {
+                st.log("INFO", &format!("spend: catalog miner {} fleet-in-use — next choice", miner), ctx.now);
+                continue;
+            }
+            let escrow = ctx.escrow_for(g, choice.min_escrow, choice.min_escrow);
+            if !ctx.affordable(g, escrow) {
+                st.log(
+                    "INFO",
+                    &format!("spend: catalog miner {} skipped before gates — escrow={:.6} fee~{} reserve={} balance={}", miner, escrow, esc6(ctx.fee), ctx.reserve, ctx.balance),
+                    ctx.now,
+                );
+                continue;
+            }
+            if !mailbox_snapshot_has(&inputs.mailbox, miner, g.escrow_cap) {
+                st.log(
+                    "INFO",
+                    &format!("spend: catalog miner {} not in mailbox snapshot within cap — next choice, no gated attempt", miner),
+                    ctx.now,
+                );
+                continue;
+            }
+            gated += 1;
+            if !self.gate_ok_cool(st, miner, ctx.now, "catalog") {
+                continue;
+            }
+            if !self.probe_ok_cool(st, &choice.origin, "qwen/qwen3-14b", miner, ctx.now, "catalog") {
+                continue;
+            }
+            let hash = if !choice.model_hash.is_empty() {
+                choice.model_hash.clone()
+            } else {
+                resolve_model_hash(&inputs.flopmesh, &inputs.mailbox, miner, "qwen/qwen3-14b")
+            };
+            if hash.is_empty() {
+                st.log("INFO", &format!("spend: catalog miner {} modelHash unresolved — cooling 10m", miner), ctx.now);
+                st.cool_miner(miner, 10.0, ctx.now);
+                continue;
+            }
+            let (live_min, live_dur) = match self.live_offer(st, miner, &hash, ctx.low, Some((choice.min_escrow, choice.max_duration))) {
+                Some(x) => x,
+                None => {
+                    st.log("INFO", &format!("spend: catalog miner {} no live mailbox offer — cooling 10m", miner), ctx.now);
+                    st.cool_miner(miner, 10.0, ctx.now);
+                    continue;
+                }
+            };
+            let escrow = ctx.escrow_for(g, choice.min_escrow, live_min);
+            if !ctx.affordable(g, escrow) {
+                st.log(
+                    "INFO",
+                    &format!("spend: catalog miner {} live terms unaffordable — live_min={} escrow={:.6} fee~{} balance={} reserve={}", miner, live_min, escrow, esc6(ctx.fee), ctx.balance, ctx.reserve),
+                    ctx.now,
+                );
+                continue;
+            }
+            if !self.registry.claim(miner, &st.cfg.address, ctx.now) {
+                st.log("INFO", &format!("spend: catalog miner {} fleet-busy/full — next choice", miner), ctx.now);
+                continue;
+            }
+            let req = SessionRequest {
+                label: "catalog-14b".into(),
+                miner: miner.clone(),
+                model: "qwen/qwen3-14b".into(),
+                endpoint: choice.origin.clone(),
+                escrow,
+                fee_estimate: ctx.fee,
+                duration: session_duration(g, Some(live_dur as f64)),
+                via: "offer".into(),
+                rpc: self.cfg.rpc_url.clone(),
+                prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
+            };
+            if let Some(d) = self.try_session(st, ctx, req) {
+                return Some(d);
+            }
+            st.log("INFO", "spend: catalog recheck abort (no attempt counted) — next candidate/path", ctx.now);
+        }
+        None
+    }
+
+    /// 2) Fresh live-pick force (age<=180s, never stale). Proven
+    /// earning path (#52: agent-01 +0.8 vouchers from a live-pick
+    /// force settle) — offer-only is NOT earning-equivalent.
+    fn live_pick_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<String> {
+        let g = &self.cfg.guards;
+        let (pick_json, age) = match &inputs.live_pick {
+            Some(x) => x,
+            None => {
+                st.log("INFO", "spend: live-pick stale/incomplete (age=999999s) — offer path", ctx.now);
+                return None;
+            }
+        };
+        let pick = match parse_live_pick(pick_json) {
+            Some(p) if age <= &180 => p,
+            _ => {
+                st.log(
+                    "INFO",
+                    &format!("spend: live-pick stale/incomplete (age={}s) — offer path", age),
+                    ctx.now,
+                );
+                return None;
+            }
+        };
+        let escrow = ctx.escrow_for(g, pick.min_escrow, pick.min_escrow);
+        if !ctx.affordable(g, escrow) {
+            st.log(
+                "INFO",
+                &format!("spend: live-pick skipped — escrow={:.6} fee~{} balance={} reserve={}", escrow, esc6(ctx.fee), ctx.balance, ctx.reserve),
+                ctx.now,
+            );
+            return None;
+        }
+        if pick.busy(g.live_pick_max_in_progress, g.live_pick_max_waiting) {
+            st.log(
+                "INFO",
+                &format!(
+                    "spend: live-pick miner {} busy in_progress={:?} waiting={:?} — offer path",
+                    pick.miner, pick.in_progress, pick.waiting
+                ),
+                ctx.now,
+            );
+            return None;
+        }
+        if self.miner_blocked(st, &pick.miner, ctx.now) {
+            st.log("INFO", &format!("spend: live-pick miner {} cooled/blacklisted — offer path", pick.miner), ctx.now);
+            return None;
+        }
+        if self.registry.in_use_by_other(&pick.miner, &st.cfg.address, ctx.now) {
+            st.log("INFO", &format!("spend: live-pick miner {} fleet-in-use — offer path", pick.miner), ctx.now);
+            return None;
+        }
+        if !self.gate_ok_cool(st, &pick.miner, ctx.now, "live-pick") {
+            return None;
+        }
+        if !self.probe_ok_cool(st, &pick.endpoint, &pick.model, &pick.miner, ctx.now, "live-pick") {
+            return None;
+        }
+        if !self.registry.claim(&pick.miner, &st.cfg.address, ctx.now) {
+            st.log("INFO", &format!("spend: live-pick miner {} fleet-busy/full — offer path", pick.miner), ctx.now);
+            return None;
+        }
+        let req = SessionRequest {
+            label: "live-pick-force".into(),
+            miner: pick.miner.clone(),
+            model: pick.model.clone(),
+            endpoint: pick.endpoint.clone(),
+            escrow,
+            fee_estimate: ctx.fee,
+            duration: 1200,
+            via: "force".into(),
+            rpc: if pick.rpc.is_empty() { self.cfg.rpc_url.clone() } else { pick.rpc.clone() },
+            prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
+        };
+        let d = self.try_session(st, ctx, req);
+        if d.is_none() {
+            st.log("INFO", "spend: live-pick recheck abort (no attempt counted) — falling through to offer path", ctx.now);
+        }
+        d
+    }
+
+    /// 3) Merged signed offers: at most 8 gated candidates; balance/fee
+    /// and non-mailbox skips do not consume the gated budget (master).
+    fn offer_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<String> {
+        let g = &self.cfg.guards;
+        let mut sorted = inputs.candidates.clone();
+        if ctx.low {
+            sort_low_offer(&mut sorted, ctx.now);
+        }
+        let mut gated = 0;
+        let mut skips = 0;
         for cand in &sorted {
             if gated >= 8 {
                 break;
             }
-            if candidate_gate(cand, g.escrow_cap).is_err() {
+            if !cand.mailbox_present {
+                skips += 1;
+                if skips <= 3 {
+                    st.log(
+                        "INFO",
+                        &format!("spend: offer miner {} not in mailbox snapshot — skipping without gate/probe/live-check", cand.miner),
+                        ctx.now,
+                    );
+                }
                 continue;
             }
-            if miner_blacklisted(g, outcomes.get(&cand.miner), now)
-                || miner_cooled(&cooled, &cand.miner, now)
-            {
+            if self.miner_blocked(st, &cand.miner, ctx.now) {
                 continue;
             }
-            if self.registry.in_use_by_other(&cand.miner, &st.cfg.address, now) {
+            if self.registry.in_use_by_other(&cand.miner, &st.cfg.address, ctx.now) {
+                continue;
+            }
+            let escrow = ctx.escrow_for(g, cand.min_escrow, cand.min_escrow);
+            if !ctx.affordable(g, escrow) {
+                skips += 1;
+                if skips <= 3 {
+                    st.log(
+                        "INFO",
+                        &format!(
+                            "spend: offer miner {} skipped before gates — model={} min={} escrow={:.6} fee~{} balance={} reserve={}",
+                            cand.miner, cand.model_slug, cand.min_escrow, escrow, esc6(ctx.fee), ctx.balance, ctx.reserve
+                        ),
+                        ctx.now,
+                    );
+                }
                 continue;
             }
             gated += 1;
-            // flopscan miner gate (fail-open on API down)
-            let miner_json = self.get_json(
-                &format!("https://testnet.flopscan.io/api/miners/{}", cand.miner),
-                15,
-            );
-            if miner_gate(g, miner_json.as_ref(), now * 1000) != MinerGate::Ok {
-                st.log("INFO", &format!("spend: miner {} flopscan gate skip", cand.miner), now);
+            if !self.gate_ok_cool(st, &cand.miner, ctx.now, "offer") {
                 continue;
             }
-            // probe
-            if !self.probe(cand) {
-                st.cool_miner(&cand.miner, g.probe_cool_mins, now);
+            if !self.probe_ok_cool(st, &cand.endpoint, &cand.model_slug, &cand.miner, ctx.now, "offer") {
                 continue;
             }
-            // live mailbox offer gate (CLI bridge; fixture mode uses snapshot terms)
-            let live = self.live_offer(st, cand, low);
-            let (live_min, live_dur) = match live {
+            let hash = if !cand.model_hash.is_empty() {
+                cand.model_hash.clone()
+            } else {
+                resolve_model_hash(&inputs.flopmesh, &inputs.mailbox, &cand.miner, &cand.model_slug)
+            };
+            if hash.is_empty() {
+                st.log("INFO", &format!("spend: offer miner {} modelHash unresolved — cooling 10m", cand.miner), ctx.now);
+                st.cool_miner(&cand.miner, 10.0, ctx.now);
+                continue;
+            }
+            let (live_min, live_dur) = match self.live_offer(st, &cand.miner, &hash, ctx.low, Some((cand.min_escrow, cand.max_duration))) {
                 Some(x) => x,
                 None => {
-                    st.log("INFO", &format!("spend: miner {} no live offer — next", cand.miner), now);
+                    st.log("INFO", &format!("spend: offer miner {} no live mailbox offer — cooling 10m", cand.miner), ctx.now);
+                    st.cool_miner(&cand.miner, 10.0, ctx.now);
                     continue;
                 }
             };
-            let escrow = if low {
-                low_balance_desired(g, balance, fee, reserve, live_min)
-            } else {
-                chosen_escrow(target, live_min)
-            };
-            if fee_too_high(g, escrow, Some(fee))
-                || !spend_covered(g, Some(balance), escrow, fee, reserve, floor)
-            {
+            let escrow = ctx.escrow_for(g, cand.min_escrow, live_min);
+            if !ctx.affordable(g, escrow) {
+                st.log(
+                    "INFO",
+                    &format!(
+                        "spend: offer miner {} live terms unaffordable — live_min={} escrow={:.6} fee~{} balance={} reserve={}",
+                        cand.miner, live_min, escrow, esc6(ctx.fee), ctx.balance, ctx.reserve
+                    ),
+                    ctx.now,
+                );
                 continue;
             }
-            if !self.registry.claim(&cand.miner, &st.cfg.address, now) {
+            if !self.registry.claim(&cand.miner, &st.cfg.address, ctx.now) {
+                st.log("INFO", &format!("spend: offer miner {} fleet-busy/full — next candidate", cand.miner), ctx.now);
                 continue;
             }
-            // Pre-attempt fresh-fee recheck before counting the attempt.
-            let recheck = self.fee_snapshot(now_epoch());
-            // Post-#58: no hard 0.25 low-balance recheck cap; ratio +
-            // balance-fit gate instead (low_recheck_abort).
-            let abort = if low {
-                low_recheck_abort(g, recheck.as_ref().map(|r| r.fee), escrow, balance, reserve)
-            } else {
-                match &recheck {
-                    None => false, // funded proceeds when sniper down
-                    Some(r) => {
-                        r.fee > g.fee_max
-                            || ceiling_refuse(g, self.fee_multiplier(now_epoch()))
-                    }
-                }
-            };
-            if abort {
-                self.registry.release(&cand.miner, &st.cfg.address, now_epoch());
-                st.put("last_spend_decision", "refused: fresh-fee recheck");
-                continue;
-            }
-            let fee_now = recheck.map(|r| r.fee).unwrap_or(fee);
             let req = SessionRequest {
+                label: "signed-offer".into(),
                 miner: cand.miner.clone(),
                 model: cand.model_slug.clone(),
                 endpoint: cand.endpoint.clone(),
                 escrow,
-                fee_estimate: fee_now,
+                fee_estimate: ctx.fee,
                 duration: session_duration(g, Some(live_dur as f64)),
                 via: "offer".into(),
-                prompt: PROMPT_POOL[(attempts.count as usize) % PROMPT_POOL.len()].to_string(),
+                rpc: self.cfg.rpc_url.clone(),
+                prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
             };
-            let outcome = self.execute_session(st, &req, attempts.count, now);
-            self.registry.release(&cand.miner, &st.cfg.address, now_epoch());
-            return format!("attempt outcome={:?} miner={} escrow={:.6}", outcome, cand.miner, escrow);
+            if let Some(d) = self.try_session(st, ctx, req) {
+                return Some(d);
+            }
+            st.log("INFO", "spend: offer recheck abort (no attempt counted) — next candidate", ctx.now);
         }
-        let max_esc = (balance - fee - reserve).max(0.0);
-        refuse(
-            st,
-            &format!(
-                "no candidate passed — balance={} fee~{} reserve={} max_affordable_escrow={:.6} floor={} gated_attempts={}",
-                balance, esc6(fee), reserve, max_esc, floor, gated
-            ),
-        )
+        None
     }
 
-    fn probe(&self, cand: &Candidate) -> bool {
+    /// Pre-attempt fresh-fee recheck + counted attempt (master
+    /// run_spend_session). Registry claim is held by the caller;
+    /// released here on both abort and completion. Returns Some only
+    /// when an attempt was counted.
+    fn try_session(&self, st: &AgentState, ctx: &SpendCtx, mut req: SessionRequest) -> Option<String> {
+        let g = &self.cfg.guards;
+        let recheck = self.fee_recheck_snapshot(now_epoch());
+        let abort = if ctx.low {
+            low_recheck_abort(g, recheck.as_ref().map(|r| r.fee), req.escrow, ctx.balance, ctx.reserve)
+        } else {
+            match &recheck {
+                None => false, // funded proceeds when sniper down (master)
+                Some(r) => {
+                    r.fee > g.fee_max || ceiling_refuse(g, self.fee_multiplier(now_epoch()))
+                }
+            }
+        };
+        if abort {
+            self.registry.release(&req.miner, &st.cfg.address, now_epoch());
+            st.put(
+                "last_spend_decision",
+                &format!(
+                    "refused: {} fresh-fee recheck (fee={} escrow={:.6})",
+                    if ctx.low { "low-balance" } else { "funded" },
+                    recheck.as_ref().map(|r| esc6(r.fee)).unwrap_or_else(|| "unavailable".into()),
+                    req.escrow
+                ),
+            );
+            return None;
+        }
+        if let Some(r) = recheck {
+            req.fee_estimate = r.fee;
+        }
+        let outcome = self.execute_session(st, &req, ctx.now);
+        self.registry.release(&req.miner, &st.cfg.address, now_epoch());
+        Some(format!(
+            "attempt outcome={:?} label={} miner={} escrow={:.6}",
+            outcome, req.label, req.miner, req.escrow
+        ))
+    }
+
+    fn probe(&self, endpoint: &str, model: &str) -> bool {
         if self.cfg.staging {
             return true; // fixture candidates carry no live endpoint
         }
-        let url = format!("{}/session/info-proof", cand.endpoint.trim_end_matches('/'));
+        let url = format!("{}/session/info-proof", endpoint.trim_end_matches('/'));
         let chal = crate::util::urandom_hex(32);
         match self.transport.post_json(&url, &json!({"challenge": chal}), 15) {
-            Some(r) => probe_ok(r.json().as_ref(), &cand.model_slug),
+            Some(r) => probe_ok(r.json().as_ref(), model),
             None => false,
         }
     }
-    fn live_offer(&self, st: &AgentState, cand: &Candidate, low: bool) -> Option<(f64, i64)> {
-        if cand.model_hash.is_empty() {
+    fn live_offer(
+        &self,
+        st: &AgentState,
+        miner: &str,
+        model_hash: &str,
+        low: bool,
+        staging_terms: Option<(f64, i64)>,
+    ) -> Option<(f64, i64)> {
+        if model_hash.is_empty() {
             return None;
         }
         if self.cfg.staging {
             // snapshot terms are the fixture's live terms
-            return if cand.mailbox_present {
-                Some((cand.min_escrow, cand.max_duration))
-            } else {
-                None
-            };
+            return staging_terms;
         }
-        let cli = st
-            .cfg
-            .env
-            .get("CLI")
-            .cloned()
-            .unwrap_or_else(|| {
-                st.cfg
-                    .base_dir
-                    .join("cli/node_modules/.bin/flop")
-                    .display()
-                    .to_string()
-            });
+        let cli = self.cli_path(st);
         let args: Vec<String> = vec![
             "--network".into(),
             "testnet".into(),
@@ -427,9 +1398,9 @@ impl Engine {
             "session".into(),
             "offers".into(),
             "--miner".into(),
-            cand.miner.clone(),
+            miner.to_string(),
             "--model-hash".into(),
-            cand.model_hash.clone(),
+            model_hash.to_string(),
             "--precision".into(),
             "2".into(),
             "--max-flop".into(),
@@ -438,26 +1409,21 @@ impl Engine {
             "https://mailbox.testnet.flop.network".into(),
             "--json".into(),
         ];
+        let _permit = self.bridge_permits.acquire();
         let res = session::run_with_timeout(&cli, &args, &BTreeMap::new(), None, Duration::from_secs(90));
         let start = res.stdout.find(['{', '['])?;
         let v: Value = serde_json::from_str(&res.stdout[start..]).ok()?;
         best_live_offer(&v, low)
     }
 
-    fn execute_session(
-        &self,
-        st: &AgentState,
-        req: &SessionRequest,
-        _attempts_before: u32,
-        now: i64,
-    ) -> Outcome {
+    fn execute_session(&self, st: &AgentState, req: &SessionRequest, now: i64) -> Outcome {
         let g = &self.cfg.guards;
-        st.begin_attempt(now, "offer", &req.miner, req.escrow);
+        st.begin_attempt(now, &req.label, &req.miner, req.escrow);
         st.log(
             "INFO",
             &format!(
-                "spend: CONFIRMED offer escrow={:.6} fee~{:.6} miner={} model={} duration={}",
-                req.escrow, req.fee_estimate, req.miner, req.model, req.duration
+                "spend: CONFIRMED {} escrow={:.6} fee~{:.6} miner={} model={} duration={} via={}",
+                req.label, req.escrow, req.fee_estimate, req.miner, req.model, req.duration, req.via
             ),
             now,
         );
@@ -466,6 +1432,7 @@ impl Engine {
             .env
             .get("SETTLED_WRAPPER")
             .cloned()
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| st.cfg.base_dir.join("run-settled-session.sh").display().to_string());
         let mut env: BTreeMap<String, String> = BTreeMap::new();
         env.insert("CONFIRM_SPEND".into(), "yes".into());
@@ -478,7 +1445,7 @@ impl Engine {
         env.insert("FEE_MAX_FLOP".into(), g.fee_max.to_string());
         env.insert("ESCROW_CAP_FLOP".into(), g.escrow_cap.to_string());
         env.insert("TIMEOUT_SECS".into(), g.wrapper_timeout_secs.to_string());
-        env.insert("RPC".into(), self.cfg.rpc_url.clone());
+        env.insert("RPC".into(), req.rpc.clone());
         env.insert("MAX_DURATION".into(), req.duration.to_string());
         env.insert("MAX_TOKENS".into(), g.max_tokens.to_string());
         env.insert("MINER".into(), req.miner.clone());
@@ -493,8 +1460,10 @@ impl Engine {
             Some(&st.cfg.base_dir),
             Duration::from_secs(g.wrapper_timeout_secs + 60),
         );
-        // proven outcome only
-        let mf = self.mintfleet(&st.cfg.address);
+        // proven outcome only; fresh MintFleet read (never pre-session cache)
+        self.cache.invalidate(&format!("flopscan-acct:{}", st.cfg.address));
+        self.cache.invalidate(&format!("flopscan-vouch:{}", st.cfg.address));
+        let mf = self.mintfleet_fresh(&st.cfg.address);
         let mf_v = mf
             .as_ref()
             .and_then(|m| m.get("agentVoucher"))
@@ -531,11 +1500,41 @@ impl Engine {
         }
         st.put(
             "last_spend_decision",
-            &format!("offer outcome={:?} wrapper_exit={} (attempt counted)", outcome, res.rc),
+            &format!("{} outcome={:?} wrapper_exit={} (attempt counted)", req.label, outcome, res.rc),
         );
         outcome
     }
 
+    fn run_node_bridge(
+        &self,
+        agent: &AgentConfig,
+        script_name: &str,
+        args: &[&str],
+        timeout_secs: u64,
+    ) -> Option<(i32, String)> {
+        let script = agent.base_dir.join(script_name);
+        if !script.exists() {
+            return None;
+        }
+        let mut argv: Vec<String> = vec![script.display().to_string()];
+        argv.extend(args.iter().map(|s| s.to_string()));
+        let _permit = self.bridge_permits.acquire();
+        let res = session::run_with_timeout(
+            "node",
+            &argv,
+            &BTreeMap::new(),
+            Some(&agent.base_dir),
+            Duration::from_secs(timeout_secs),
+        );
+        let tail: Vec<&str> = res.stdout.lines().rev().take(6).collect();
+        Some((
+            res.rc,
+            tail.into_iter().rev().collect::<Vec<_>>().join(" | "),
+        ))
+    }
+
+    /// Per-cycle reclaim (master reclaim_check): tracked channels only,
+    /// under the known_channels flock, Node bridge submits.
     pub fn run_reclaim(&self, agent: &AgentConfig, live: bool) -> String {
         let st = AgentState::new(agent.clone());
         if st.known_channels().is_empty() {
@@ -547,34 +1546,100 @@ impl Engine {
                 st.known_channels().len()
             );
         }
-        let script = agent.base_dir.join("reclaim-timeout.mjs");
-        if !script.exists() {
-            return "reclaim: reclaim-timeout.mjs missing — reported only".into();
-        }
-        let _lock = crate::util::FileLock::acquire(
+        let _lock = match crate::util::FileLock::acquire(
             &agent.state_dir().join("known_channels.lock"),
             Duration::from_secs(30),
             600,
-        );
-        let res = session::run_with_timeout(
-            "node",
-            &[script.display().to_string(), "--live".into()],
-            &BTreeMap::new(),
-            Some(&agent.base_dir),
-            Duration::from_secs(180),
-        );
-        let tail: Vec<&str> = res.stdout.lines().rev().take(6).collect();
-        format!("reclaim rc={} {}", res.rc, tail.into_iter().rev().collect::<Vec<_>>().join(" | "))
+        ) {
+            Some(l) => l,
+            None => return "reclaim: known_channels lock timeout — skipping this cycle".into(),
+        };
+        match self.run_node_bridge(agent, "reclaim-timeout.mjs", &["--live"], 180) {
+            Some((rc, tail)) => format!("reclaim rc={} {}", rc, tail),
+            None => "reclaim: reclaim-timeout.mjs missing — reported only".into(),
+        }
+    }
+
+    /// Hourly stranded-escrow scan+reclaim for all agents (master
+    /// watchdog run_hourly_scan_reclaim): sequential per agent under
+    /// that agent's known_channels flock, scan runs even with an empty
+    /// known list (stranded-unrecorded case, 30 recent opens), own
+    /// non-blocking hourly lock so a shell watchdog and Rust never
+    /// double-run. Dry mode reports only — no scan mutation, no tx.
+    pub fn hourly_scan_reclaim(&self, live: bool) -> Vec<String> {
+        let agent01 = FleetConfig::agent_dir(&self.cfg.root, 1);
+        let _hourly = match crate::util::DaemonLock::try_acquire(
+            &agent01.join("logs/watchdog-reclaim.lock"),
+        ) {
+            Some(l) => l,
+            None => return vec!["hourly scan/reclaim already running — skipping".into()],
+        };
+        if live {
+            let stamp_path = agent01.join("state/last_hourly_scan");
+            let last: i64 = crate::util::read_trim(&stamp_path).parse().unwrap_or(0);
+            let now = crate::util::now_epoch();
+            let mult = self.fee_multiplier(now);
+            if !crate::ops::hourly_scan_due(mult, last, now) {
+                return vec![format!(
+                    "hourly scan/reclaim skipped: fee mult {:?} >45x, last full scan {}s ago (6h gate, reclaim unaffordable)",
+                    mult.map(|m| (m * 10.0).round() / 10.0),
+                    now - last
+                )];
+            }
+            let _ = crate::util::atomic_write_str(&stamp_path, &now.to_string());
+        }
+        let mut out = Vec::new();
+        for agent in &self.cfg.agents {
+            if !live {
+                let st = AgentState::new(agent.clone());
+                out.push(format!(
+                    "hourly scan/reclaim {} dry-run — {} known channel(s), would scan 30 opens + reclaim (no tx)",
+                    agent.label(),
+                    st.known_channels().len()
+                ));
+                continue;
+            }
+            out.push(format!("hourly scan/reclaim {}", agent.label()));
+            let _lock = match crate::util::FileLock::acquire(
+                &agent.state_dir().join("known_channels.lock"),
+                Duration::from_secs(30),
+                600,
+            ) {
+                Some(l) => l,
+                None => {
+                    out.push(format!("hourly scan/reclaim {} lock timeout — skipping agent", agent.label()));
+                    continue;
+                }
+            };
+            match self.run_node_bridge(agent, "find-channel-by-tx.mjs", &["--scan", "", "30"], 120) {
+                Some((rc, tail)) => out.push(format!("{} scan_exit={} {}", agent.label(), rc, tail)),
+                None => out.push(format!("{} find-channel-by-tx.mjs missing — scan skipped", agent.label())),
+            }
+            match self.run_node_bridge(agent, "reclaim-timeout.mjs", &["--live"], 180) {
+                Some((rc, tail)) => out.push(format!("{} reclaim_exit={} {}", agent.label(), rc, tail)),
+                None => out.push(format!("{} reclaim-timeout.mjs missing — reported only", agent.label())),
+            }
+        }
+        out.push("hourly scan/reclaim done".into());
+        out
     }
 
     /// One faucet shot for an agent via the Node claim bridge. Decisions
     /// (nonce/egress/pace/bookkeeping) are the pure machine in faucet.rs;
     /// signing+POST+receipt poll stay in claim-async-faucet.mjs.
-    pub fn faucet_shot(&self, agent: &AgentConfig, now: i64) -> String {
+    /// Returns (log line, seconds to sleep before next shot). The
+    /// wait honours post_shot backoff (retry-after / spend-missing /
+    /// grant pause, pace floor 30s + jitter): the caller previously
+    /// slept a fixed 30s, spawning the Node claim bridge far more
+    /// often than the faucet's own pacing asked for.
+    pub fn faucet_shot(&self, agent: &AgentConfig, now: i64) -> (String, i64) {
         let st = AgentState::new(agent.clone());
         if self.cfg.staging || self.cfg.dry_run || self.cfg.no_spend {
-            return "faucet: staging/dry-run — no claim shot".into();
+            return ("faucet: staging/dry-run — no claim shot".into(), 30);
         }
+        // Permit before decide(): nonce/egress decisions must be made
+        // with a bridge slot held, never queued stale behind others.
+        let permit = self.bridge_permits.acquire();
         let claim = st
             .get_json("faucet_claim.json")
             .and_then(|v| faucet::ClaimState::from_json(&v));
@@ -599,7 +1664,7 @@ impl Engine {
         );
         let (mode, nonce, egress_key) = match action {
             faucet::FaucetAction::Wait { secs, why } => {
-                return format!("faucet: wait {}s ({})", secs, why);
+                return (format!("faucet: wait {}s ({})", secs, why), secs);
             }
             faucet::FaucetAction::PollReceipt { egress } => ("status", String::new(), egress),
             faucet::FaucetAction::Submit { nonce, egress, reuse } => {
@@ -625,7 +1690,7 @@ impl Engine {
                 .find(|p| faucet::proxy_key(p) == egress_key)
                 .cloned();
             if proxy_line.is_none() {
-                return format!("faucet: sticky proxy {} not in list — waiting", egress_key);
+                return (format!("faucet: sticky proxy {} not in list — waiting", egress_key), 30);
             }
             via = format!("proxy {}", egress_key);
             st.put("faucet_egress_key", &egress_key);
@@ -663,6 +1728,7 @@ impl Engine {
             Some(&agent.base_dir),
             Duration::from_secs(180),
         );
+        drop(permit); // grant-verify sleep/curl must not hold a bridge slot
         let parsed: Option<Value> = res
             .stdout
             .lines()
@@ -671,9 +1737,12 @@ impl Engine {
         let v = match parsed {
             Some(v) if v.get("status").is_some() || v.get("ok").is_some() => v,
             _ => {
-                return format!(
-                    "faucet: [async] {} shot [{}] rc={} no_json — egress kept, pace 30s",
-                    mode, via, res.rc
+                return (
+                    format!(
+                        "faucet: [async] {} shot [{}] rc={} no_json — egress kept, pace 30s",
+                        mode, via, res.rc
+                    ),
+                    30,
                 );
             }
         };
@@ -711,7 +1780,7 @@ impl Engine {
         if post.grant {
             // verify balance delta before parking (phantom-grant hole)
             std::thread::sleep(Duration::from_secs(5));
-            let mf = self.mintfleet(&agent.address);
+            let mf = self.mintfleet_fresh(&agent.address);
             let free = mf
                 .as_ref()
                 .and_then(|m| m.get("freeFlop"))
@@ -719,7 +1788,7 @@ impl Engine {
             if !faucet::grant_verified(pre_balance, free, outcome.amount_flop) {
                 st.del("faucet_egress_key");
                 let _ = std::fs::remove_file(agent.state_dir().join("faucet_claim.json"));
-                return format!("faucet: GRANT UNVERIFIED via [{}] — not parking", via);
+                return (format!("faucet: GRANT UNVERIFIED via [{}] — not parking", via), 30);
             }
             st.put("last_grant", &now.to_string());
             let _ = std::fs::remove_file(agent.state_dir().join("faucet_claim.json"));
@@ -750,15 +1819,18 @@ impl Engine {
                 mode, outcome.http_status, outcome.reason_code, via
             ),
         );
-        format!(
-            "faucet: [async] {} shot [{}] ok={} status={} reason={} reusable={} wait={}s",
-            mode,
-            via,
-            outcome.kind == faucet::ClaimKind::Granted,
-            outcome.http_status,
-            outcome.reason_code,
-            outcome.reusable,
-            post.wait_secs
+        (
+            format!(
+                "faucet: [async] {} shot [{}] ok={} status={} reason={} reusable={} wait={}s",
+                mode,
+                via,
+                outcome.kind == faucet::ClaimKind::Granted,
+                outcome.http_status,
+                outcome.reason_code,
+                outcome.reusable,
+                post.wait_secs
+            ),
+            post.wait_secs,
         )
     }
     pub fn proxy_cooldowns(&self) -> BTreeMap<String, i64> {
@@ -817,4 +1889,182 @@ pub fn today() -> String {
 }
 pub fn iso_now() -> String {
     iso_utc(now_epoch())
+}
+
+/// cheapest.json candidate row (master shape; dashboard.py reads
+/// miner/model_slug/minEscrow/endpoint).
+pub fn candidate_json(c: &Candidate) -> Value {
+    json!({
+        "miner": c.miner,
+        "model_slug": c.model_slug,
+        "endpoint": c.endpoint,
+        "modelHash": c.model_hash,
+        "minEscrow": c.min_escrow,
+        "maxDuration": c.max_duration,
+        "routable": c.routable,
+        "capacityFreeSlots": c.capacity_free_slots,
+        "capacityFits": c.capacity_fits,
+        "source": c.source,
+        "mailboxPresent": c.mailbox_present,
+        "mailboxMinEscrow": c.mailbox_min_escrow,
+        "settleRate": c.settle_rate,
+        "settledCount": c.settled_count,
+        "timeoutCount": c.timeout_count,
+        "recentPaidAt": c.recent_paid_at,
+        "blacklisted": c.blacklisted,
+        "active": c.active,
+        "chosenEscrowNormal": (c.min_escrow.max(0.6) * 1e6).round() / 1e6,
+        "chosenEscrowLow": (c.min_escrow.max(0.5) * 1e6).round() / 1e6,
+    })
+}
+
+/// Identity CLI cache: fresh only on a confirmed match timestamp
+/// within TTL; corrupt/future timestamps re-verify.
+pub fn identity_cache_fresh(verified_at: i64, now: i64, ttl_secs: i64) -> bool {
+    verified_at > 0 && now >= verified_at && now - verified_at < ttl_secs
+}
+
+/// CLI balance output: `free <planck>` -> FLOP (master cli_balance).
+pub fn parse_cli_balance(stdout: &str) -> Option<f64> {
+    let mut it = stdout.split_whitespace();
+    while let Some(tok) = it.next() {
+        if tok == "free" {
+            let raw: f64 = it.next()?.parse().ok()?;
+            return Some(raw / 1e18);
+        }
+    }
+    None
+}
+
+/// Flopscan account balance: balance|free|total, planck if >10000.
+pub fn parse_flopscan_balance(d: &Value) -> Option<f64> {
+    if d.get("error").is_some() {
+        return None;
+    }
+    let v = d
+        .get("balance")
+        .or_else(|| d.get("free"))
+        .or_else(|| d.get("total"))
+        .and_then(crate::util::json_f64)?;
+    Some(if v > 10_000.0 { v / 1e18 } else { v })
+}
+
+/// Flopscan vouchers: (streams, recent, total units). Error body or
+/// missing streams+recent = unknown (None), never zero.
+pub fn parse_vouchers(d: &Value) -> Option<(usize, usize, f64)> {
+    if d.get("error").is_some() {
+        return None;
+    }
+    let streams = d.get("streams").and_then(|v| v.as_array());
+    let recent = d.get("recent").and_then(|v| v.as_array());
+    if streams.is_none() && recent.is_none() {
+        return None;
+    }
+    let units_of = |e: &Value| -> f64 {
+        for k in ["totalUnits", "amount", "units", "value"] {
+            if let Some(v) = e.get(k).and_then(crate::util::json_f64) {
+                return v;
+            }
+        }
+        0.0
+    };
+    let (ns, nr) = (streams.map(|a| a.len()).unwrap_or(0), recent.map(|a| a.len()).unwrap_or(0));
+    let tot: f64 = if ns > 0 {
+        streams.unwrap().iter().map(units_of).sum()
+    } else {
+        recent.map(|a| a.iter().map(units_of).sum()).unwrap_or(0.0)
+    };
+    Some((ns, nr, tot / 1e18))
+}
+pub fn voucher_detail(d: &Value) -> Value {
+    let streams: Vec<Value> = d
+        .get("streams")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .map(|s| {
+                    json!({
+                        "instrument": s.get("instrument").cloned().unwrap_or(json!("")),
+                        "source": s.get("source").cloned().unwrap_or(json!("")),
+                        "mints": s.get("mints").cloned().unwrap_or(json!(0)),
+                        "firstBlock": s.get("firstBlock").cloned().unwrap_or(Value::Null),
+                        "lastBlock": s.get("lastBlock").cloned().unwrap_or(Value::Null),
+                        "totalUnits": s.get("totalUnits").and_then(|v| v.as_str()).unwrap_or("0"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let recent: Vec<Value> = d
+        .get("recent")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .take(5)
+                .map(|r| {
+                    json!({
+                        "blockNumber": r.get("blockNumber").cloned().unwrap_or(Value::Null),
+                        "units": r.get("units").and_then(|v| v.as_str()).unwrap_or("0"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({"streams": streams, "recent": recent})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn identity_cache_rules() {
+        assert!(identity_cache_fresh(1000, 1000 + 21_599, 21_600));
+        assert!(!identity_cache_fresh(1000, 1000 + 21_600, 21_600));
+        assert!(!identity_cache_fresh(0, 1000, 21_600));
+        assert!(!identity_cache_fresh(2000, 1000, 21_600), "future ts re-verifies");
+    }
+    #[test]
+    fn balance_parsers() {
+        assert_eq!(parse_cli_balance("free 1126703168506379445\n"), Some(1.1267031685063794));
+        assert_eq!(parse_cli_balance("nope"), None);
+        assert_eq!(
+            parse_flopscan_balance(&json!({"balance": "41910000000000000000"})),
+            Some(41.91)
+        );
+        assert_eq!(parse_flopscan_balance(&json!({"free": 0})), Some(0.0));
+        assert_eq!(parse_flopscan_balance(&json!({"error": "era-t"})), None);
+        assert_eq!(parse_flopscan_balance(&json!({})), None);
+    }
+    #[test]
+    fn voucher_parser_unknown_never_zero() {
+        let d = json!({"streams":[{"totalUnits":"880000000000000000"},{"totalUnits":"1040000000000000000"}],
+                       "recent":[{"units":"5"}]});
+        let (ns, nr, u) = parse_vouchers(&d).unwrap();
+        assert_eq!((ns, nr), (2, 1));
+        assert!((u - 1.92).abs() < 1e-9);
+        assert!(parse_vouchers(&json!({"error":"flap"})).is_none());
+        assert!(parse_vouchers(&json!({})).is_none());
+        let empty = parse_vouchers(&json!({"streams":[],"recent":[]})).unwrap();
+        assert_eq!(empty.2, 0.0, "explicit empty is a real zero");
+    }
+    #[test]
+    fn escrow_target_master_rules() {
+        let g = crate::config::Guards::default();
+        // funded: cap target, chosen max(target, live_min)
+        let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
+            ratio_floor: 0.88, target: 2.5, low: false, attempts: 0, now: 0 };
+        assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
+        // low dip: prefer 0.6 when covered
+        let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
+            ratio_floor: 0.5, target: 0.5, low: true, attempts: 0, now: 0 };
+        assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
+        // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
+        let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
+            ratio_floor: 0.54, target: 0.54, low: true, attempts: 0, now: 0 };
+        assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
+        assert!(ctx.affordable(&g, 0.54));
+        // live_min above target wins, then affordability decides
+        assert_eq!(ctx.escrow_for(&g, 0.5, 0.98), 0.98);
+        assert!(!ctx.affordable(&g, 0.98));
+    }
 }
