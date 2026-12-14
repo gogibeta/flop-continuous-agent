@@ -74,6 +74,7 @@ if (!pair.address) { console.log('ERROR: keystore address empty'); process.exit(
 
 let freeBal = null; // fresh chain read after connect; unknown refuses submit
 let feesSpent = 0;
+let dispatchErrors = 0;
 const submittedThisRun = [];
 function atomicWrite(path, value) {
   const tmp = path + '.tmp.' + process.pid;
@@ -163,8 +164,15 @@ async function submitAndWait(tx) {
 async function submitReclaim(tx, id, via, feeFlop) {
   const result = await submitAndWait(tx);
   if (result.status === 'dispatch_error') {
+    // A dispatch error still burns the weight fee on-chain, so it
+    // counts against the cumulative budget and the per-run cap —
+    // previously it counted as neither and a run could burn fees
+    // past both while reporting submitted=0.
+    feesSpent += feeFlop;
+    submitted++;
+    dispatchErrors++;
     logLine({ channel: id, action: via + '-dispatch-error', txHash: result.hash, feeFlop, reason: result.error });
-    console.log(`reclaim: ${via} dispatch error for ${id}: ${result.error}`);
+    console.log(`reclaim: ${via} dispatch error for ${id}: ${result.error} (fee counted, submitted=${submitted})`);
     return false; // keep tracking; do not record reclaimed
   }
   feesSpent += feeFlop;
@@ -180,6 +188,19 @@ async function submitReclaim(tx, id, via, feeFlop) {
   reclaimedIds.add(id);
   logLine({ channel: id, action: via + '-included', txHash: result.hash, feeFlop, status: result.status });
   console.log(`reclaim: ${via} included for ${id} tx=${result.hash} fee=${feeFlop}`);
+  // Refund landed: refresh free balance so the next channel's budget
+  // is judged against post-refund funds, not the stale initial read.
+  // feesSpent resets with the refresh (the new balance already
+  // reflects fees paid; counting them again would double-charge).
+  try {
+    const account = await api.query.system.account(ADDR);
+    const freeRaw = account?.data?.free?.toString();
+    if (freeRaw !== undefined) {
+      freeBal = Number(BigInt(freeRaw)) / 1e18;
+      feesSpent = 0;
+      console.log(`reclaim: free balance refreshed after refund: ${freeBal} FLOP`);
+    }
+  } catch {}
   return true; // safe to drop from known
 }
 
@@ -279,5 +300,5 @@ if (!Array.isArray(diskKnown)) diskKnown = [];
 const mergedKnown = diskKnown.filter((e) => { const eid = typeof e === 'string' ? e : e.id; return !eid || !knownIds.has(eid) || keptIds.has(eid); });
 for (const e of kept) { const eid = typeof e === 'string' ? e : e.id; if (eid && !mergedKnown.some((x) => (typeof x === 'string' ? x : x.id) === eid)) mergedKnown.push(e); }
 atomicWrite(`${BASE}/state/known_channels.json`, mergedKnown);
-console.log(`reclaim: done — submitted=${submitted} kept=${kept.length} reclaimed_total=${diskReclaimed.length}`);
+console.log(`reclaim: done — submitted=${submitted} dispatch_errors=${dispatchErrors} kept=${kept.length} reclaimed_total=${diskReclaimed.length}`);
 await api.disconnect();
