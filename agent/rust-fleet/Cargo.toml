@@ -11,6 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 serde_json = "=1.0.145"
+# Phase 2 native faucet signing (exact pins proven Phase 1, musl-static OK)
+ed25519-dalek = "=2.2.0"
+scrypt = "=0.11.0"
+xsalsa20poly1305 = "=0.9.1"
+blake2 = "=0.10.6"
+bs58 = "=0.5.1"
 
 [profile.release]
 opt-level = 3
