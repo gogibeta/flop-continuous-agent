@@ -30,7 +30,12 @@ ensure() { # name command
   fi
 }
 ensure_faucet() { # session dir
-  local name="$1" dir="$2" hb="$2/state/faucet_heartbeat" age=999999 mt now
+  # Heartbeat file is state/faucet_loop_active (epoch, rewritten by
+  # faucet-loop.sh sleep_heartbeat + every cycle). This previously
+  # checked state/faucet_heartbeat, which nothing writes: mt stayed
+  # 0, the stale branch never fired, and hung faucet loops were
+  # never restarted (no churn either — the mt>0 guard saved us).
+  local name="$1" dir="$2" hb="$2/state/faucet_loop_active" age=999999 mt now
   if tmux has-session -t "=$name" 2>/dev/null; then
     mt="$(stat -c %Y "$hb" 2>/dev/null || echo 0)"; now="$(date +%s)"
     case "$mt" in (*[!0-9]*|'') mt=0;; esac
@@ -44,6 +49,25 @@ ensure_faucet() { # session dir
   fi
   log "reviving $name"
   tmux new-session -d -s "$name" "cd $dir && bash faucet-loop.sh >> logs/faucet-loop-\$(date -u +%F).log 2>&1"
+}
+ensure_sniper() {
+  # fee-sniper writes state/fee_sniper_heartbeat every poll (~30s).
+  # A wedged sniper (session alive, heartbeat stale >300s) is
+  # restarted; a missing heartbeat (first start) never kills it.
+  local hb="/opt/flop-agent/state/fee_sniper_heartbeat" mt now age
+  if tmux has-session -t "=flop-fee-sniper" 2>/dev/null; then
+    mt="$(stat -c %Y "$hb" 2>/dev/null || echo 0)"; now="$(date +%s)"
+    case "$mt" in (*[!0-9]*|'') mt=0;; esac
+    age=$(( now - mt ))
+    if [ "$mt" -gt 0 ] && [ "$age" -gt 300 ]; then
+      log "fee-sniper heartbeat stale ${age}s — restarting sniper session only"
+      tmux kill-session -t "=flop-fee-sniper" 2>/dev/null || true
+    else
+      return 0
+    fi
+  fi
+  log "reviving flop-fee-sniper"
+  tmux new-session -d -s "flop-fee-sniper" "cd /opt/flop-agent && bash fee-sniper.sh >> logs/fee-sniper-\$(date -u +%F).log 2>&1"
 }
 run_hourly_scan_reclaim() {
   # Background + own flock: a slow 10-agent scan must never block the
@@ -69,7 +93,7 @@ while true; do
   # agent-01's copy only. It never spends; it touches
   # state/fee_dip_trigger for one low-balance/reclaim loop at a time
   # when the fee dips. Revived here like every other service.
-  ensure flop-fee-sniper "cd /opt/flop-agent && bash fee-sniper.sh >> logs/fee-sniper-\$(date -u +%F).log 2>&1"
+  ensure_sniper
   ensure flop-loop "cd /opt/flop-agent && bash run-loop.sh --daemon >> logs/loop-\$(date -u +%F).log 2>&1"
   ensure_faucet flop-faucet /opt/flop-agent
   ensure flop-dash "cd /opt/flop-agent && python3 serve-dashboard-auth.py 8080 127.0.0.1 dashboard"
