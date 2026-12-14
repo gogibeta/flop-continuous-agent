@@ -9,7 +9,7 @@ use crate::config::{AgentConfig, FleetConfig};
 use crate::faucet;
 use crate::fee;
 use crate::guards::*;
-use crate::http::{CurlTransport, SharedCache, Transport};
+use crate::http::{CurlTransport, Semaphore, SharedCache, Transport};
 use crate::registry::Registry;
 use crate::session::{self, SessionRequest};
 use crate::state::AgentState;
@@ -17,7 +17,7 @@ use crate::util::{date_utc, esc6, file_age_secs, iso_utc, now_epoch, read_trim};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub struct Engine {
@@ -25,6 +25,14 @@ pub struct Engine {
     pub transport: Arc<dyn Transport>,
     pub cache: Arc<SharedCache>,
     pub registry: Registry,
+    /// Cap concurrent short Node bridges (faucet/reclaim/CLI reads):
+    /// each is a ~300MB Node runtime; 10 agents bursting together
+    /// throttles the 1.3 vCPU sandbox. Queueing only — nonce/attempt
+    /// decisions happen after a permit is held. Session wrapper is
+    /// excluded (long-running, registry already caps it at 5).
+    bridge_permits: Semaphore,
+    /// Last per-cycle reclaim bridge run per agent (throttle below).
+    last_reclaim: Mutex<BTreeMap<u32, i64>>,
 }
 
 /// Spend-plan context computed once per cycle (master spend_plan locals).
@@ -94,6 +102,8 @@ impl Engine {
             transport,
             cache: Arc::new(SharedCache::new()),
             registry,
+            bridge_permits: Semaphore::new(3),
+            last_reclaim: Mutex::new(BTreeMap::new()),
         }
     }
     fn get_json(&self, url: &str, timeout: u64) -> Option<Value> {
@@ -320,6 +330,7 @@ impl Engine {
         } else {
             let cli = self.cli_path(st);
             if std::path::Path::new(&cli).exists() {
+                let _permit = self.bridge_permits.acquire();
                 let ver = session::run_with_timeout(
                     &cli,
                     &["--version".into()],
@@ -516,6 +527,7 @@ impl Engine {
         if !std::path::Path::new(&cli).exists() {
             return None;
         }
+        let _permit = self.bridge_permits.acquire();
         let res = session::run_with_timeout(
             &cli,
             &[
@@ -732,6 +744,42 @@ impl Engine {
     }
 
     /// One agent cycle, master order. Returns a decision summary line.
+    /// Live-mode spend impossibility precheck: a strict subset of
+    /// spend_plan's own gates (paused / attempts exhausted / balance
+    /// unread / no fresh fee / CLI ceiling / fee+floor unaffordable).
+    /// When it fires, spend_plan would refuse identically, so the
+    /// offer scan (shared fetches + 10x merge/sort/snapshot writes)
+    /// is skipped this cycle. Staging/dry-run always scan (simulate
+    /// must exercise the full path). Fee-dip wake cycles have a low
+    /// fresh fee by construction, so they never skip.
+    fn spend_precheck_blocked(&self, st: &AgentState, now: i64) -> bool {
+        if self.cfg.staging || self.cfg.dry_run || self.cfg.no_spend || !self.cfg.confirm_spend {
+            return false;
+        }
+        if st.fail_tracker().paused(now) {
+            return true;
+        }
+        if st.attempts(now).exhausted(&self.cfg.guards) {
+            return true;
+        }
+        let balance = match st.balance() {
+            Some(b) => b,
+            None => return true,
+        };
+        let fee = match self.fee_snapshot(now) {
+            Some(f) => f.fee,
+            None => return true,
+        };
+        if ceiling_refuse(&self.cfg.guards, self.fee_multiplier(now)) {
+            return true;
+        }
+        let refill = st.get("mintfleet_refill_unlocked") == "true";
+        let low = low_balance_eligible(st.cfg.low_balance_enabled, refill, balance);
+        let floor = escrow_floor(&self.cfg.guards, low);
+        let reserve = effective_reserve(&self.cfg.guards, Some(balance));
+        balance - fee - reserve < floor
+    }
+
     pub fn agent_cycle(&self, agent: &AgentConfig, now: i64) -> String {
         let st = AgentState::new(agent.clone());
         self.verify_identity(&st, now);
@@ -740,14 +788,54 @@ impl Engine {
         let low_scan = st.balance().map(|b| {
             low_balance_eligible(st.cfg.low_balance_enabled, refill, b)
         }).unwrap_or(false);
-        let (inputs, cheapest) = self.offer_scan(&st, low_scan, now);
+        let (inputs, cheapest) = if self.spend_precheck_blocked(&st, now) {
+            // Spend impossible this cycle: keep last cheapest snapshot
+            // for status/dashboard, spend_plan still logs the refusal.
+            let cheapest = st.get_json("cheapest.json").unwrap_or_else(|| {
+                json!({"cheapest_le_cap": [], "cheapest_overall": [],
+                       "force_candidates": [], "n_offers": 0, "n_flopmesh": 0,
+                       "n_mailbox": 0, "n_routable": 0, "generated_at": now})
+            });
+            (
+                SpendInputs {
+                    candidates: Vec::new(),
+                    catalog: Vec::new(),
+                    live_pick: None,
+                    mailbox: Vec::new(),
+                    flopmesh: Vec::new(),
+                },
+                cheapest,
+            )
+        } else {
+            self.offer_scan(&st, low_scan, now)
+        };
         let decision = self.spend_plan(&st, &inputs, now);
-        // reclaim_check: every cycle when channels tracked (master),
-        // live only under reclaim_allowed().
+        // reclaim_check: tracked channels only, live only under
+        // reclaim_allowed(). Throttled to 10 min/agent (hourly scan
+        // also runs): the Node bridge spawn every 120s cycle for
+        // every tracked agent was pure CPU while fees make reclaim
+        // unaffordable; at affordable multipliers (<=5.5x, the
+        // sniper reclaim-wake zone) it runs immediately.
         if !st.known_channels().is_empty() {
             if self.cfg.reclaim_allowed() {
-                let msg = self.run_reclaim(agent, true);
-                st.log("INFO", &msg, now);
+                let affordable_zone = self
+                    .fee_multiplier(now)
+                    .map(|m| m <= 5.5)
+                    .unwrap_or(false);
+                let due = {
+                    let mut last = self.last_reclaim.lock().unwrap();
+                    let prev = last.get(&agent.num).copied().unwrap_or(0);
+                    if affordable_zone || now - prev >= 600 {
+                        last.insert(agent.num, now);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if due {
+                    let msg = self.run_reclaim(agent, true);
+                    st.log("INFO", &msg, now);
+                }
             } else if self.cfg.dry_run {
                 st.log("INFO", "reclaim: DRY-RUN — would run reclaim-timeout.mjs (no tx)", now);
             }
@@ -776,10 +864,17 @@ impl Engine {
             st.get("last_spend_decision"),
             st.cfg.address,
         );
-        let _ = crate::util::atomic_write_str(
+        let _ = crate::util::atomic_write_str_fast_if_changed(
             &st.cfg.log_dir().join(format!("status-{}.md", date_utc(now))),
             &daily,
         );
+        // Only agent-01's dashboard dir is ever served (8080/27117);
+        // spawning python3 dashboard.py for all 10 agents every cycle
+        // was 9 wasted startups per cycle. Daily status above is
+        // still written for every agent.
+        if st.cfg.num != 1 {
+            return;
+        }
         let script = st.cfg.base_dir.join("dashboard.py");
         if !script.exists() {
             st.log("WARN", "dashboard: generation failed (dashboard.py missing?)", now);
@@ -916,7 +1011,11 @@ impl Engine {
     /// Flopscan miner gate with master cooldowns: hard skip cools
     /// 120m, soft skip (refunds/saturation/capacity) cools 10m.
     fn gate_ok_cool(&self, st: &AgentState, miner: &str, now: i64, label: &str) -> bool {
-        let miner_json = self.get_json(
+        // 30s shared cache: same miner is gated by several agents/
+        // paths in one cycle; freshness matches the mailbox snapshot.
+        let miner_json = self.cached_json(
+            &format!("flopscan-miner:{}", miner),
+            30,
             &format!("https://testnet.flopscan.io/api/miners/{}", miner),
             15,
         );
@@ -1310,6 +1409,7 @@ impl Engine {
             "https://mailbox.testnet.flop.network".into(),
             "--json".into(),
         ];
+        let _permit = self.bridge_permits.acquire();
         let res = session::run_with_timeout(&cli, &args, &BTreeMap::new(), None, Duration::from_secs(90));
         let start = res.stdout.find(['{', '['])?;
         let v: Value = serde_json::from_str(&res.stdout[start..]).ok()?;
@@ -1418,6 +1518,7 @@ impl Engine {
         }
         let mut argv: Vec<String> = vec![script.display().to_string()];
         argv.extend(args.iter().map(|s| s.to_string()));
+        let _permit = self.bridge_permits.acquire();
         let res = session::run_with_timeout(
             "node",
             &argv,
@@ -1473,6 +1574,20 @@ impl Engine {
             Some(l) => l,
             None => return vec!["hourly scan/reclaim already running — skipping".into()],
         };
+        if live {
+            let stamp_path = agent01.join("state/last_hourly_scan");
+            let last: i64 = crate::util::read_trim(&stamp_path).parse().unwrap_or(0);
+            let now = crate::util::now_epoch();
+            let mult = self.fee_multiplier(now);
+            if !crate::ops::hourly_scan_due(mult, last, now) {
+                return vec![format!(
+                    "hourly scan/reclaim skipped: fee mult {:?} >45x, last full scan {}s ago (6h gate, reclaim unaffordable)",
+                    mult.map(|m| (m * 10.0).round() / 10.0),
+                    now - last
+                )];
+            }
+            let _ = crate::util::atomic_write_str(&stamp_path, &now.to_string());
+        }
         let mut out = Vec::new();
         for agent in &self.cfg.agents {
             if !live {
@@ -1512,11 +1627,19 @@ impl Engine {
     /// One faucet shot for an agent via the Node claim bridge. Decisions
     /// (nonce/egress/pace/bookkeeping) are the pure machine in faucet.rs;
     /// signing+POST+receipt poll stay in claim-async-faucet.mjs.
-    pub fn faucet_shot(&self, agent: &AgentConfig, now: i64) -> String {
+    /// Returns (log line, seconds to sleep before next shot). The
+    /// wait honours post_shot backoff (retry-after / spend-missing /
+    /// grant pause, pace floor 30s + jitter): the caller previously
+    /// slept a fixed 30s, spawning the Node claim bridge far more
+    /// often than the faucet's own pacing asked for.
+    pub fn faucet_shot(&self, agent: &AgentConfig, now: i64) -> (String, i64) {
         let st = AgentState::new(agent.clone());
         if self.cfg.staging || self.cfg.dry_run || self.cfg.no_spend {
-            return "faucet: staging/dry-run — no claim shot".into();
+            return ("faucet: staging/dry-run — no claim shot".into(), 30);
         }
+        // Permit before decide(): nonce/egress decisions must be made
+        // with a bridge slot held, never queued stale behind others.
+        let permit = self.bridge_permits.acquire();
         let claim = st
             .get_json("faucet_claim.json")
             .and_then(|v| faucet::ClaimState::from_json(&v));
@@ -1541,7 +1664,7 @@ impl Engine {
         );
         let (mode, nonce, egress_key) = match action {
             faucet::FaucetAction::Wait { secs, why } => {
-                return format!("faucet: wait {}s ({})", secs, why);
+                return (format!("faucet: wait {}s ({})", secs, why), secs);
             }
             faucet::FaucetAction::PollReceipt { egress } => ("status", String::new(), egress),
             faucet::FaucetAction::Submit { nonce, egress, reuse } => {
@@ -1567,7 +1690,7 @@ impl Engine {
                 .find(|p| faucet::proxy_key(p) == egress_key)
                 .cloned();
             if proxy_line.is_none() {
-                return format!("faucet: sticky proxy {} not in list — waiting", egress_key);
+                return (format!("faucet: sticky proxy {} not in list — waiting", egress_key), 30);
             }
             via = format!("proxy {}", egress_key);
             st.put("faucet_egress_key", &egress_key);
@@ -1605,6 +1728,7 @@ impl Engine {
             Some(&agent.base_dir),
             Duration::from_secs(180),
         );
+        drop(permit); // grant-verify sleep/curl must not hold a bridge slot
         let parsed: Option<Value> = res
             .stdout
             .lines()
@@ -1613,9 +1737,12 @@ impl Engine {
         let v = match parsed {
             Some(v) if v.get("status").is_some() || v.get("ok").is_some() => v,
             _ => {
-                return format!(
-                    "faucet: [async] {} shot [{}] rc={} no_json — egress kept, pace 30s",
-                    mode, via, res.rc
+                return (
+                    format!(
+                        "faucet: [async] {} shot [{}] rc={} no_json — egress kept, pace 30s",
+                        mode, via, res.rc
+                    ),
+                    30,
                 );
             }
         };
@@ -1661,7 +1788,7 @@ impl Engine {
             if !faucet::grant_verified(pre_balance, free, outcome.amount_flop) {
                 st.del("faucet_egress_key");
                 let _ = std::fs::remove_file(agent.state_dir().join("faucet_claim.json"));
-                return format!("faucet: GRANT UNVERIFIED via [{}] — not parking", via);
+                return (format!("faucet: GRANT UNVERIFIED via [{}] — not parking", via), 30);
             }
             st.put("last_grant", &now.to_string());
             let _ = std::fs::remove_file(agent.state_dir().join("faucet_claim.json"));
@@ -1692,15 +1819,18 @@ impl Engine {
                 mode, outcome.http_status, outcome.reason_code, via
             ),
         );
-        format!(
-            "faucet: [async] {} shot [{}] ok={} status={} reason={} reusable={} wait={}s",
-            mode,
-            via,
-            outcome.kind == faucet::ClaimKind::Granted,
-            outcome.http_status,
-            outcome.reason_code,
-            outcome.reusable,
-            post.wait_secs
+        (
+            format!(
+                "faucet: [async] {} shot [{}] ok={} status={} reason={} reusable={} wait={}s",
+                mode,
+                via,
+                outcome.kind == faucet::ClaimKind::Granted,
+                outcome.http_status,
+                outcome.reason_code,
+                outcome.reusable,
+                post.wait_secs
+            ),
+            post.wait_secs,
         )
     }
     pub fn proxy_cooldowns(&self) -> BTreeMap<String, i64> {
