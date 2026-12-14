@@ -101,7 +101,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    // Unique tmp per call: concurrent daemon threads writing the same
+    // state path must not share (and rename away) one tmp file.
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), rand_u64()));
     {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -111,6 +113,47 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 pub fn atomic_write_str(path: &Path, s: &str) -> std::io::Result<()> {
     atomic_write(path, s.as_bytes())
+}
+/// Atomic write only when content differs. State/snapshot files are
+/// rewritten every cycle fleet-wide; unchanged content (balances,
+/// shared offer snapshots, decisions) should not cost a create+fsync+
+/// rename under proot. Returns true when a write happened. Callers
+/// whose file mtime is a heartbeat must keep using atomic_write_str.
+pub fn atomic_write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == bytes {
+            return Ok(false);
+        }
+    }
+    atomic_write(path, bytes)?;
+    Ok(true)
+}
+pub fn atomic_write_str_if_changed(path: &Path, s: &str) -> std::io::Result<bool> {
+    atomic_write_if_changed(path, s.as_bytes())
+}
+/// Atomic rename without fsync, for telemetry/status/snapshot files.
+/// Rename atomicity is retained (readers never see a torn file); only
+/// OS-crash durability is relaxed. Money/nonce/attempt state must keep
+/// using the fsync'd atomic_write path.
+pub fn atomic_write_fast(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), rand_u64()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+pub fn atomic_write_fast_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == bytes {
+            return Ok(false);
+        }
+    }
+    atomic_write_fast(path, bytes)?;
+    Ok(true)
+}
+pub fn atomic_write_str_fast_if_changed(path: &Path, s: &str) -> std::io::Result<bool> {
+    atomic_write_fast_if_changed(path, s.as_bytes())
 }
 pub fn read_trim(path: &Path) -> String {
     fs::read_to_string(path)
@@ -127,44 +170,88 @@ pub fn file_age_secs(path: &Path, now: i64) -> i64 {
     }
 }
 
-/// Advisory lock via O_EXCL create; stale locks (>stale_secs) are broken.
-/// Mirrors the shell master's `flock -w 10` usage closely enough for a
-/// single-host fleet (all writers are this binary or the shell master
-/// during migration; see README parity notes).
+/// Real flock(2) advisory locks — the same mechanism the shell master
+/// uses (`flock -w 10 <file> ...`, daemon `flock -n 9`). This matters
+/// for migration: an O_EXCL existence lock does NOT interlock with a
+/// shell process holding flock(2) on the same path, so registry /
+/// cooled / outcomes / known_channels writers could race across the
+/// shell<->Rust boundary. flock is released by the kernel when the
+/// holding fd closes (process death included), so there is no stale
+/// lock to break and the lock file itself is never unlinked (unlinking
+/// would let a waiter lock a different inode than the holder).
+/// Rust std opens files O_CLOEXEC, so wrapper/claim/reclaim children
+/// never inherit (and thus never hold) a daemon lock — the shell
+/// master's `9>&-` trap, handled by construction.
+#[cfg(unix)]
+mod flock_ffi {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    pub const LOCK_EX: i32 = 2;
+    pub const LOCK_NB: i32 = 4;
+    pub fn try_lock(f: &std::fs::File) -> bool {
+        unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
+    }
+}
+fn open_lock_file(path: &Path) -> Option<fs::File> {
+    if let Some(p) = path.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()
+}
+
+/// Short-held mutual-exclusion lock (`flock -w <wait>` equivalent).
+/// `stale_secs` is retained for call-site compatibility and ignored:
+/// flock has no stale state.
+#[allow(dead_code)] // path kept for diagnostics
 pub struct FileLock {
-    path: PathBuf,
+    _file: fs::File,
+    pub path: PathBuf,
 }
 impl FileLock {
-    pub fn acquire(path: &Path, wait: Duration, stale_secs: i64) -> Option<FileLock> {
-        if let Some(p) = path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
+    pub fn acquire(path: &Path, wait: Duration, _stale_secs: i64) -> Option<FileLock> {
+        let file = open_lock_file(path)?;
         let deadline = std::time::Instant::now() + wait;
         loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(mut f) => {
-                    let _ = write!(f, "{}", std::process::id());
-                    return Some(FileLock {
-                        path: path.to_path_buf(),
-                    });
-                }
-                Err(_) => {
-                    if file_age_secs(path, now_epoch()) > stale_secs {
-                        let _ = fs::remove_file(path);
-                        continue;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return None;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+            if flock_ffi::try_lock(&file) {
+                return Some(FileLock {
+                    _file: file,
+                    path: path.to_path_buf(),
+                });
             }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+
+/// Lifetime single-instance daemon lock (`flock -n` equivalent): a
+/// second holder fails immediately instead of overlapping. Hold for
+/// the daemon's whole life; dropping releases it.
+#[allow(dead_code)] // path kept for diagnostics
+pub struct DaemonLock {
+    _file: fs::File,
+    pub path: PathBuf,
+}
+impl DaemonLock {
+    pub fn try_acquire(path: &Path) -> Option<DaemonLock> {
+        let file = open_lock_file(path)?;
+        if flock_ffi::try_lock(&file) {
+            Some(DaemonLock {
+                _file: file,
+                path: path.to_path_buf(),
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -387,5 +474,36 @@ mod tests {
         for t in [0i64, 86_400, 1_700_000_000, 1_800_000_000, -1] {
             assert_eq!(parse_iso(&iso_utc(t)), Some(t), "roundtrip {}", t);
         }
+    }
+    #[test]
+    fn write_if_changed_skips_unchanged() {
+        let dir = std::env::temp_dir().join(format!("flop-wic-test-{}", rand_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("state.txt");
+        assert!(atomic_write_str_if_changed(&p, "a").unwrap());
+        assert!(!atomic_write_str_if_changed(&p, "a").unwrap(), "unchanged skipped");
+        assert!(atomic_write_str_fast_if_changed(&p, "b").unwrap());
+        assert!(!atomic_write_str_fast_if_changed(&p, "b").unwrap());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "b");
+    }
+    #[test]
+    fn flock_daemon_and_file_lock_exclusive() {
+        let dir = std::env::temp_dir().join(format!("flop-lock-test-{}", rand_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("loop.lock");
+        let held = DaemonLock::try_acquire(&p).expect("first daemon lock");
+        assert!(DaemonLock::try_acquire(&p).is_none(), "second daemon refused");
+        assert!(
+            FileLock::acquire(&p, Duration::from_millis(150), 0).is_none(),
+            "flock -w times out while daemon holds it (shell interlock)"
+        );
+        drop(held);
+        assert!(DaemonLock::try_acquire(&p).is_some(), "released on drop");
+        // lock file persists (never unlinked) like the shell master's
+        assert!(p.exists());
+        let a = FileLock::acquire(&p, Duration::from_secs(1), 0).unwrap();
+        assert!(FileLock::acquire(&p, Duration::from_millis(150), 0).is_none());
+        drop(a);
+        assert!(FileLock::acquire(&p, Duration::from_secs(1), 0).is_some());
     }
 }
