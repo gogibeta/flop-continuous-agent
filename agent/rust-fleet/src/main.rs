@@ -13,6 +13,7 @@ mod guards;
 mod http;
 mod keystore;
 mod ops;
+mod reclaim_native;
 mod registry;
 mod session;
 mod state;
@@ -34,7 +35,7 @@ fn usage() -> &'static str {
        dashboard           dashboard HTTP server (Basic Auth)\n\
        fee-sniper          fee-dip early-wake poller (--once for one poll)\n\
        watchdog            supervision scan (--execute to revive; staging=report-only)\n\
-       reclaim --agent N   reclaim scan (--dry-run default; --live submits via Node bridge)\n\
+       reclaim --agent N   reclaim scan (--dry-run default; --live per state/reclaim_native_mode node|shadow|native)\n\
        reclaim --hourly    hourly scan+reclaim all agents once (watchdog parity)\n\
        self-test           config/guard check, no network, no spend\n\
        simulate            staging simulation: 10 agents vs fixtures, latency/CPU/RSS\n\
@@ -200,6 +201,15 @@ fn self_test(cfg: &FleetConfig) -> i32 {
             if a.address.is_empty() { "(unset)" } else { &a.address[..a.address.len().min(12)] },
             a.keystore.exists(),
             a.low_balance_enabled
+        );
+        let rflag = std::fs::read_to_string(a.state_dir().join("reclaim_native_mode")).ok();
+        println!(
+            "    reclaim_mode={} (flag file state/reclaim_native_mode, env FLOP_RECLAIM_MODE, default node)",
+            reclaim_native::resolve_mode(
+                rflag.as_deref(),
+                a.env.get("FLOP_RECLAIM_MODE").map(|s| s.as_str())
+            )
+            .label()
         );
         let flag = std::fs::read_to_string(a.state_dir().join("faucet_native_mode")).ok();
         println!(
