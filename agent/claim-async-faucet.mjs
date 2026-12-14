@@ -26,6 +26,7 @@
 // /opt/flop-agent default made every fleet agent share agent-01's claim
 // file (MISTAKES #50); per-agent resolution is a hard invariant.
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -332,8 +333,14 @@ function validStatusUrl(v) {
   }
 }
 
+// Shadow-mode hash compare (Phase 2): when FLOP_EMIT_SIG_HASH=1 the
+// public outcome also carries sha256(sig bytes) + sha256(msg bytes) so
+// the Rust daemon can prove its native signature is byte-identical.
+// The signature itself is never printed; hashes only, env-gated.
+let shadowHashes = {};
 function publicOutcome(r, claimStatus) {
   return {
+    ...shadowHashes,
     ok: r.kind === "granted",
     status: r.kind === "granted" ? 200 : (r.httpStatus || 0),
     reason: r.kind === "granted" ? "grant" : (r.reason || "unknown"),
@@ -500,7 +507,14 @@ try {
     process.exit(1);
   }
   const msg = `flop-faucet-agent/v1|${GENESIS_HASH}|${addr}|${nonce}`;
-  const sig = "0x" + Buffer.from(pair.sign(msg)).toString("hex");
+  const sigBytes = Buffer.from(pair.sign(msg));
+  const sig = "0x" + sigBytes.toString("hex");
+  if (process.env.FLOP_EMIT_SIG_HASH === "1") {
+    shadowHashes = {
+      sig_hash: createHash("sha256").update(sigBytes).digest("hex"),
+      msg_hash: createHash("sha256").update(msg, "utf8").digest("hex"),
+    };
+  }
   const res = curlJson("POST", CLAIM_URL, { address: addr, nonce, signature: sig, async: true });
   const r = parseOutcome(res, false, "");
   const d = res.data || {};
