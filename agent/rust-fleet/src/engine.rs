@@ -632,7 +632,10 @@ impl Engine {
         let catalog = match &cat_pick {
             Some(v) => {
                 st.put_json("catalog-pick.json", v);
-                let choices = catalog_choices(v, cap);
+                let choices: Vec<_> = catalog_choices(v, cap)
+                    .into_iter()
+                    .filter(|c| !self.cfg.is_fleet_address(&c.account))
+                    .collect();
                 if choices.is_empty() {
                     st.del("catalog-choice.json");
                     st.del("catalog-choices.json");
@@ -677,14 +680,17 @@ impl Engine {
             }
         };
         // merge + sort + truncate
-        let all = merge_candidates(
+        let all: Vec<_> = merge_candidates(
             &mailbox,
             &flopmesh,
             fm_miners.as_ref(),
             cat_miners.as_ref(),
             cap,
             low_scan,
-        );
+        )
+        .into_iter()
+        .filter(|c| !self.cfg.is_fleet_address(&c.miner))
+        .collect();
         let n_routable = all.len();
         let mut funded_sorted = all.clone();
         sort_funded(&mut funded_sorted, now);
@@ -1188,6 +1194,10 @@ impl Engine {
                 return None;
             }
         };
+        if self.cfg.is_fleet_address(&pick.miner) {
+            st.log("INFO", "spend: live-pick miner is a fleet address (miner!=agent rule) — offer path", ctx.now);
+            return None;
+        }
         let escrow = ctx.escrow_for(g, pick.min_escrow, pick.min_escrow);
         if !ctx.affordable(g, escrow) {
             st.log(
