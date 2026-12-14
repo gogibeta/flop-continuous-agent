@@ -133,7 +133,10 @@ LIVE_PICK_MAX_IN_PROGRESS="${LIVE_PICK_MAX_IN_PROGRESS:-5}"
 LIVE_PICK_MAX_WAITING="${LIVE_PICK_MAX_WAITING:-10}"
 FLEET_REGISTRY="${FLEET_REGISTRY:-$(dirname "$BASE_DIR")/flop-fleet-miner-inuse.json}"
 FLEET_MAX_CONCURRENT="${FLEET_MAX_CONCURRENT:-5}"
-FLEET_CLAIM_TTL_SECS="${FLEET_CLAIM_TTL_SECS:-2700}"
+# TTL 1900s (was 2700): wrapper timeout is 1800s, so a claim only
+# needs to outlive one session + margin; 2700 blocked a miner for
+# ~15min after a hung session had already been killed.
+FLEET_CLAIM_TTL_SECS="${FLEET_CLAIM_TTL_SECS:-1900}"
 # Identity CLI checks (version + keys inspect) cost ~2 min/agent/cycle
 # under host overload; cache a successful verification for 6h. The
 # cheap keystore-presence check still runs every cycle.
@@ -551,7 +554,19 @@ offer_scan() {
       printf '%s' "$catalog_miners" > "$STATE_DIR/.catalog-miners.tmp.$$" && mv "$STATE_DIR/.catalog-miners.tmp.$$" "$STATE_DIR/catalog-miners.json"
     fi
   fi
-  pick="$(curl -fsS --max-time 20 -H "User-Agent: Mozilla/5.0" "https://live.138-201-203-184.sslip.io/pick?model=qwen/qwen3-4b&flop=1" 2>/dev/null || echo "")"
+  # Live-pick model list rotates (qwen3-4b dropped live 13 Dec 2026);
+  # try 14b -> 8b -> 4b until one returns a usable pick, same order
+  # as fee-sniper.sh. Querying only the dead 4b silently staled
+  # live-pick.json and killed the force path + freshest fee source.
+  pick=""
+  local pick_model_try
+  for pick_model_try in qwen/qwen3-14b qwen/qwen3-8b qwen/qwen3-4b; do
+    pick="$(curl -fsS --max-time 20 -H "User-Agent: Mozilla/5.0" "https://live.138-201-203-184.sslip.io/pick?model=$pick_model_try&flop=1" 2>/dev/null || echo "")"
+    if printf '%s' "$pick" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("miner") and d.get("endpoint") and d.get("model")' 2>/dev/null; then
+      break
+    fi
+    pick=""
+  done
   # Only replace snapshots with valid JSON; a flap keeps last-good data,
   # and every spend still revalidates live terms before opening.
   printf '%s' "$fm" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d,(dict,list))' 2>/dev/null \
@@ -571,14 +586,25 @@ print(json.dumps({"data":rows,"pagination":pagination}))' > "$STATE_DIR/.mailbox
   if printf '%s' "$pick" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("miner") and d.get("endpoint") and d.get("model")' 2>/dev/null; then
     printf '%s' "$pick" > "$STATE_DIR/.live-pick.tmp.$$" && mv "$STATE_DIR/.live-pick.tmp.$$" "$STATE_DIR/live-pick.json"
   fi
+  # Low-balance scan flag (same eligibility shape as spend_plan):
+  # candidate supply must be sorted/truncated for a ~0.85 wallet
+  # BEFORE the top-30 cut, or affordable offers never reach it.
+  local low_scan=0 low_bal low_refill
+  low_bal="$(state_get balance)"; low_refill="$(state_get mintfleet_refill_unlocked)"
+  if { [ "$LOW_BALANCE_ENABLED" = "1" ] || [ -f "$STATE_DIR/low_balance_enabled" ]; } && \
+     [ "$low_refill" != "true" ] && \
+     python3 -c 'import sys; b=float(sys.argv[1]); print(1 if 0.49<=b<3 else 0)' "$low_bal" 2>/dev/null | grep -q '^1$'; then
+    low_scan=1
+  fi
   python3 - "$STATE_DIR/flopmesh-offers.json" "$STATE_DIR/mailbox-offers.json" \
     "$SPEND_MAX_ESCROW_FLOP" "$STATE_DIR/cheapest.json" \
-    "$STATE_DIR/flopmesh-miners.json" "$STATE_DIR/catalog-miners.json" <<'PY' 2>/dev/null || \
+    "$STATE_DIR/flopmesh-miners.json" "$STATE_DIR/catalog-miners.json" "$low_scan" <<'PY' 2>/dev/null || \
     echo '{"cheapest_le_cap":[],"force_candidates":[],"error":"offer merge failed"}' > "$STATE_DIR/cheapest.json"
 import json, os, sys, time
 fm_path, mb_path, cap, dst = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
 fm_miners_path = sys.argv[5] if len(sys.argv) > 5 else ""
 catalog_miners_path = sys.argv[6] if len(sys.argv) > 6 else ""
+low_scan = len(sys.argv) > 7 and sys.argv[7] == "1"
 now = time.time()
 
 def rows(path):
@@ -687,11 +713,22 @@ def enrich(cand):
             "modelHash": inner.get("modelHash") or "",
         }
         usable = item["mailboxMinEscrow"] <= cap and item["mailboxMaxDuration"] >= 600
-        key = (0 if usable else 1,
-               0 if item["mailboxMaxDuration"] >= 1200 else 1,
-               item["mailboxMinEscrow"],
-               -(item["settleRate"] or 0),
-               -(item["recentPaidAt"] or 0))
+        if low_scan:
+            # Affordable first: a miner with 0.5/600s + 0.98/1200s
+            # offers must present the 0.5 one to a ~0.85 wallet, not
+            # the unaffordable long-duration one.
+            key = (0 if usable else 1,
+                   0 if item["mailboxMinEscrow"] <= 0.5 else 1,
+                   item["mailboxMinEscrow"],
+                   0 if item["mailboxMaxDuration"] >= 1200 else 1,
+                   -(item["settleRate"] or 0),
+                   -(item["recentPaidAt"] or 0))
+        else:
+            key = (0 if usable else 1,
+                   0 if item["mailboxMaxDuration"] >= 1200 else 1,
+                   item["mailboxMinEscrow"],
+                   -(item["settleRate"] or 0),
+                   -(item["recentPaidAt"] or 0))
         if best is None or key < best_key:
             best = item
             best_key = key
@@ -773,7 +810,26 @@ def sort_key(x):
         -x["maxDuration"],
     )
 rout.sort(key=sort_key)
-cheap = rout[:30]
+if low_scan:
+    # Re-sort for low-balance BEFORE truncation (funded order above
+    # is unchanged for funded agents): mailbox-present, affordable
+    # minEscrow first, then duration/model/quality preferences.
+    def low_sort_key(x):
+        recent_fresh = 0 if x.get("recentPaidAt") and now - x["recentPaidAt"] <= 1800 else 1
+        return (
+            0 if x.get("mailboxPresent") else 1,
+            0 if x["minEscrow"] <= 0.5 else 1,
+            x["chosenEscrowLow"],
+            x["minEscrow"],
+            0 if x["maxDuration"] >= 1200 else 1,
+            0 if "14b" in x["model_slug"].lower() else 1,
+            recent_fresh,
+            -(x.get("settleRate") or 0),
+            -x["maxDuration"],
+        )
+    cheap = sorted(rout, key=low_sort_key)[:30]
+else:
+    cheap = rout[:30]
 force = [o for o in rout if o["minEscrow"] <= 0.8]
 force.sort(key=lambda x: (0 if "14b" in x["model_slug"].lower() else 1, x["minEscrow"], -x["maxDuration"]))
 out = {
@@ -1033,8 +1089,12 @@ if age(pick_path) <= pick_max_age:
         raise
     except Exception:
         pass
-# 2) MintFleet normalized multiplier. Live fee at ~32x was ~0.38, i.e.
-# ~0.0119 FLOP per multiplier unit; 0.0125 gives slight headroom.
+# 2) MintFleet normalized multiplier. True open fee is
+# 0.0118 FLOP per multiplier unit; planning adds explicit +2%
+# headroom (0.0118*1.02). The old 0.0125 coefficient inflated the
+# fee ~5.9%, which skewed prefer-0.6 / affordability math for
+# low-balance wallets. fresh_fee_recheck's fallback calls this same
+# function, so planning and recheck stay consistent.
 if age(mf_path) <= mf_max_age:
     try:
         d = json.load(open(mf_path))
@@ -1042,7 +1102,7 @@ if age(mf_path) <= mf_max_age:
         if mult > 1e12:
             mult = mult / 1e18
         if 0 < mult <= 1000:
-            fee = 0.05 if mult < 2 else max(0.05, 0.0125 * mult)
+            fee = 0.05 if mult < 2 else max(0.05, 0.0118 * mult * 1.02)
             save(f"mintfleet age={int(age(mf_path))}s mult={mult:.4f}", mult)
             if fee <= fee_max:
                 print(f"{fee:.6f}")
@@ -1389,14 +1449,14 @@ PY
 # Live signed-offer gate against the mailbox, immediately before spend.
 # Prints "<live_min_escrow> <max_duration>" for the best verified offer
 # within cap and duration>=600; prints nothing on any failure.
-live_offer_check() { # $1=miner $2=modelHash $3=max-flop-cap
+live_offer_check() { # $1=miner $2=modelHash $3=max-flop-cap [$4=low_eligible]
   local out live
   [ -n "$1" ] && [ -n "$2" ] || return 0
   out="$(timeout 90 "$CLI" --network testnet --rpc "${FLOP_RPC_URL:-wss://flop-testnet-rpc.publicnode.com}" \
     session offers --miner "$1" --model-hash "$2" --precision 2 \
     --max-flop "$3" --indexer https://mailbox.testnet.flop.network --json 2>/dev/null || true)"
   [ -z "$out" ] && return 0
-  live="$(printf '%s' "$out" | python3 -c 'import json,sys
+  live="$(printf '%s' "$out" | LOW_OFFER="${4:-0}" python3 -c 'import json,os,sys
 s=sys.stdin.read()
 try:
  start=min(i for i in (s.find("{"), s.find("[")) if i>=0)
@@ -1415,7 +1475,11 @@ for o in offers:
   continue
  if esc<=0 or dur<600:
   continue
- key=(0 if dur>=1200 else 1, esc, -dur)
+ if os.environ.get("LOW_OFFER")=="1":
+  # Affordable escrow beats long duration for a ~0.85 wallet.
+  key=(0 if esc<=0.5 else 1, esc, 0 if dur>=1200 else 1, -dur)
+ else:
+  key=(0 if dur>=1200 else 1, esc, -dur)
  if best is None or key<best[0]:
   best=(key,esc,dur)
 if best is None:
@@ -1764,7 +1828,7 @@ PYEOF
         cool_miner "$cat_account" 10; continue
       fi
       local cat_live cat_live_min cat_live_dur
-      cat_live="$(live_offer_check "$cat_account" "$cat_hash" "$SPEND_MAX_ESCROW_FLOP")"
+      cat_live="$(live_offer_check "$cat_account" "$cat_hash" "$SPEND_MAX_ESCROW_FLOP" "$low_eligible")"
       if [ -z "$cat_live" ]; then
         log INFO "spend: catalog miner $cat_account no live mailbox offer — cooling 10m"
         cool_miner "$cat_account" 10; continue
@@ -1780,9 +1844,14 @@ PYEOF
         log INFO "spend: catalog miner $cat_account fleet-busy/full — next choice"
         continue
       fi
-      run_spend_session "catalog-14b" "$cat_account" "qwen/qwen3-14b" \
-        "$cat_origin" "$cat_esc" "$(session_duration "$cat_live_dur")" "offer" "$FLOP_RPC_URL"
-      return 0
+      # Only a counted attempt (rc 0) ends spend_plan. A recheck
+      # abort (rc 1, no attempt counted) falls through to the next
+      # candidate/path instead of wasting the whole cycle.
+      if run_spend_session "catalog-14b" "$cat_account" "qwen/qwen3-14b" \
+        "$cat_origin" "$cat_esc" "$(session_duration "$cat_live_dur")" "offer" "$FLOP_RPC_URL"; then
+        return 0
+      fi
+      log INFO "spend: catalog recheck abort (no attempt counted) — next candidate/path"
     done <<EOF
 $cat_rows
 EOF
@@ -1834,9 +1903,11 @@ EOF
       log WARN "spend: live-pick miner $pick_miner not ready — cooling 45m"
       cool_miner "$pick_miner" 45
     elif fleet_claim_miner "$pick_miner"; then
-      run_spend_session "live-pick-force" "$pick_miner" "$pick_model" \
-        "$pick_endpoint" "$pick_chosen" 1200 "force" "${pick_rpc:-$FLOP_RPC_URL}"
-      return 0
+      if run_spend_session "live-pick-force" "$pick_miner" "$pick_model" \
+        "$pick_endpoint" "$pick_chosen" 1200 "force" "${pick_rpc:-$FLOP_RPC_URL}"; then
+        return 0
+      fi
+      log INFO "spend: live-pick recheck abort (no attempt counted) — falling through to offer path"
     else
       log INFO "spend: live-pick miner $pick_miner fleet-busy/full — offer path"
     fi
@@ -1907,8 +1978,9 @@ if low:
                       and settled>=500 and recent is not None
                       and now-recent<=1800) else 1
         return (0 if r[7]==1 else 1,
-                0 if dur>=1200 else 1,
                 0 if min_esc<=0.5 else 1,
+                min_esc,
+                0 if dur>=1200 else 1,
                 quality,
                 model_rank(r[1]),
                 -(rate or 0),
@@ -1962,7 +2034,7 @@ PY
       cool_miner "$o_miner" 10; continue
     fi
     local o_live o_live_min o_live_dur
-    o_live="$(live_offer_check "$o_miner" "$o_hash" "$SPEND_MAX_ESCROW_FLOP")"
+    o_live="$(live_offer_check "$o_miner" "$o_hash" "$SPEND_MAX_ESCROW_FLOP" "$low_eligible")"
     if [ -z "$o_live" ]; then
       log INFO "spend: offer miner $o_miner no live mailbox offer — cooling 10m"
       cool_miner "$o_miner" 10; continue
@@ -1978,9 +2050,11 @@ PY
       log INFO "spend: offer miner $o_miner fleet-busy/full — next candidate"
       continue
     fi
-    run_spend_session "signed-offer" "$o_miner" "$o_model" "$o_endpoint" \
-      "$o_esc" "$(session_duration "$o_live_dur")" "offer" "$FLOP_RPC_URL"
-    return 0
+    if run_spend_session "signed-offer" "$o_miner" "$o_model" "$o_endpoint" \
+      "$o_esc" "$(session_duration "$o_live_dur")" "offer" "$FLOP_RPC_URL"; then
+      return 0
+    fi
+    log INFO "spend: offer recheck abort (no attempt counted) — next candidate"
   done <<EOF
 $offer_cands
 EOF
@@ -2145,15 +2219,26 @@ PY
 }
 
 # Fee-dip early wake (13 Dec 2026): fee-sniper.sh touches
-# state/fee_dip_trigger when the fee dips (or mult <=5 for reclaim).
+# state/fee_dip_trigger when the fee dips (or reclaim mult fits).
 # The daemon sleep polls for it every 5s and breaks early; a trigger
 # that arrived mid-cycle is consumed at the next cycle start (that
 # cycle's spend_plan/reclaim already sees the fresh fee). Wake only —
 # every spend/reclaim guard inside the cycle is unchanged.
 consume_fee_dip_trigger() {
   if [ -f "$STATE_DIR/fee_dip_trigger" ]; then
-    log INFO "fee-dip trigger consumed: $(cat "$STATE_DIR/fee_dip_trigger" 2>/dev/null)"
+    local trig trig_ts trig_age
+    trig="$(cat "$STATE_DIR/fee_dip_trigger" 2>/dev/null)"
+    trig_ts="$(printf '%s' "$trig" | sed -n 's/.*ts=\([0-9][0-9]*\).*/\1/p')"
+    case "$trig_ts" in (*[!0-9]*|'') trig_ts="$(stat -c %Y "$STATE_DIR/fee_dip_trigger" 2>/dev/null || echo 0)";; esac
+    trig_age=$(( $(now_epoch) - trig_ts ))
     rm -f "$STATE_DIR/fee_dip_trigger"
+    if [ "$trig_age" -gt 600 ]; then
+      # Stale wake: the dip it pointed at is gone; do not treat it
+      # as a fresh trigger (normal cycle still runs either way).
+      log INFO "fee-dip trigger expired age=${trig_age}s >600s TTL, ignored: $trig"
+      return 1
+    fi
+    log INFO "fee-dip trigger consumed: $trig"
     return 0
   fi
   return 1
