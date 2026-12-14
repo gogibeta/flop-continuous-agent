@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -27,13 +27,57 @@ pub trait Transport: Send + Sync {
     fn post_json(&self, url: &str, body: &Value, timeout_secs: u64) -> Option<HttpResponse>;
 }
 
-#[derive(Debug, Default)]
+/// Counting semaphore smoothing child-process bursts on the 1.3 vCPU
+/// sandbox: 10 agents cycling together otherwise spawn ~30 curl (or
+/// Node bridges, engine-side) at once and throttle. Permits only
+/// queue work; request/response semantics are unchanged.
+pub struct Semaphore {
+    state: Mutex<usize>,
+    cond: Condvar,
+    max: usize,
+}
+pub struct SemaphorePermit<'a> {
+    sem: &'a Semaphore,
+}
+impl Semaphore {
+    pub fn new(max: usize) -> Self {
+        Semaphore { state: Mutex::new(0), cond: Condvar::new(), max: max.max(1) }
+    }
+    pub fn acquire(&self) -> SemaphorePermit<'_> {
+        let mut n = self.state.lock().unwrap();
+        while *n >= self.max {
+            n = self.cond.wait(n).unwrap();
+        }
+        *n += 1;
+        SemaphorePermit { sem: self }
+    }
+}
+impl Drop for SemaphorePermit<'_> {
+    fn drop(&mut self) {
+        let mut n = self.sem.state.lock().unwrap();
+        *n = n.saturating_sub(1);
+        self.sem.cond.notify_one();
+    }
+}
+
 pub struct CurlTransport {
     /// Proxy for claim-only egress: "user:pass@host:port". Passed via env.
     pub proxy: Option<String>,
+    permits: Semaphore,
+}
+impl Default for CurlTransport {
+    fn default() -> Self {
+        CurlTransport { proxy: None, permits: Semaphore::new(8) }
+    }
+}
+impl std::fmt::Debug for CurlTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CurlTransport").field("proxy", &self.proxy.is_some()).finish()
+    }
 }
 impl CurlTransport {
     fn run(&self, args: &[String], timeout_secs: u64) -> Option<HttpResponse> {
+        let _permit = self.permits.acquire();
         let mut cmd = Command::new("curl");
         cmd.args(args)
             .stdin(Stdio::null())
@@ -44,6 +88,16 @@ impl CurlTransport {
             cmd.env("HTTP_PROXY", format!("http://{}", p));
         }
         let mut child = cmd.spawn().ok()?;
+        // Drain stdout concurrently: a mailbox page exceeds the 64KB
+        // pipe buffer, and polling try_wait without reading would
+        // block curl until the deadline kill.
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
         let deadline = Instant::now() + Duration::from_secs(timeout_secs + 5);
         loop {
             match child.try_wait() {
@@ -53,13 +107,13 @@ impl CurlTransport {
                         let _ = child.kill();
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(_) => return None,
             }
         }
-        let out = child.wait_with_output().ok()?;
-        let raw = String::from_utf8_lossy(&out.stdout).to_string();
+        let _ = child.wait();
+        let raw = String::from_utf8_lossy(&reader.join().ok()?).to_string();
         Some(parse_curl_output(&raw))
     }
 }
@@ -117,6 +171,7 @@ impl Transport for CurlTransport {
         )
     }
     fn post_json(&self, url: &str, body: &Value, timeout_secs: u64) -> Option<HttpResponse> {
+        let _permit = self.permits.acquire();
         // Body via stdin (--data-binary @-) so signatures never hit argv.
         let mut cmd = Command::new("curl");
         cmd.args([
@@ -256,6 +311,12 @@ impl SharedCache {
             .get(key)
             .map(|(t, _)| t.elapsed().as_secs() as i64)
     }
+    /// Drop a cached snapshot so the next read refetches. Required after
+    /// a session/claim: proven-outcome and grant verification must read
+    /// post-action MintFleet values, never the pre-action cache.
+    pub fn invalidate(&self, key: &str) {
+        self.inner.lock().unwrap().remove(key);
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +330,25 @@ mod tests {
         assert_eq!(r.status, 429);
         assert_eq!(r.retry_after, 900);
         assert_eq!(r.json().unwrap()["reason"], "ip_cooldown");
+    }
+    #[test]
+    fn semaphore_caps_concurrency() {
+        let sem = Arc::new(Semaphore::new(2));
+        let cur = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hs = Vec::new();
+        for _ in 0..8 {
+            let (sem, cur, peak) = (sem.clone(), cur.clone(), peak.clone());
+            hs.push(std::thread::spawn(move || {
+                let _p = sem.acquire();
+                let n = cur.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                peak.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                cur.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        for h in hs { h.join().unwrap(); }
+        assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= 2);
     }
     #[test]
     fn cache_single_flight() {
