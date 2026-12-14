@@ -7,9 +7,11 @@ mod config;
 mod dashboard;
 mod engine;
 mod faucet;
+mod faucet_native;
 mod fee;
 mod guards;
 mod http;
+mod keystore;
 mod ops;
 mod registry;
 mod session;
@@ -198,6 +200,15 @@ fn self_test(cfg: &FleetConfig) -> i32 {
             if a.address.is_empty() { "(unset)" } else { &a.address[..a.address.len().min(12)] },
             a.keystore.exists(),
             a.low_balance_enabled
+        );
+        let flag = std::fs::read_to_string(a.state_dir().join("faucet_native_mode")).ok();
+        println!(
+            "    faucet_mode={} (flag file state/faucet_native_mode, env FLOP_FAUCET_MODE, default node)",
+            faucet::resolve_mode(
+                flag.as_deref(),
+                a.env.get("FLOP_FAUCET_MODE").map(|s| s.as_str())
+            )
+            .label()
         );
     }
     // guard math spot checks (same values as unit tests)
