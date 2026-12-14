@@ -256,10 +256,28 @@ while true; do
   PROXY=""
   PROXY_KEY=""
   STICKY="$(state_get faucet_egress_key)"
-  if [ "$CLAIM_IN_FLIGHT" = "1" ] && [ -n "$STICKY" ] && [ "$STICKY" != "direct" ]; then
-    if ! proxy_is_cooled "$STICKY"; then
+  # Sticky egress is absolute for an in-flight/reusable claim: if the
+  # sticky proxy is cooled or missing from the list (or sticky direct
+  # is ip-locked), WAIT for it instead of falling through to a
+  # different egress, which would break same-nonce+same-egress.
+  if [ "$CLAIM_IN_FLIGHT" = "1" ] && [ -n "$STICKY" ]; then
+    if [ "$STICKY" != "direct" ]; then
+      if proxy_is_cooled "$STICKY"; then
+        log "faucet-loop: sticky proxy $STICKY cooled — waiting for same egress (no fallthrough)"
+        sleep_heartbeat 60
+        continue
+      fi
       PROXY="$(proxy_by_key "$STICKY" || true)"
-      [ -n "$PROXY" ] && PROXY_KEY="$STICKY"
+      if [ -z "$PROXY" ]; then
+        log "faucet-loop: sticky proxy $STICKY not in proxy list — waiting (no fallthrough to direct)"
+        sleep_heartbeat 60
+        continue
+      fi
+      PROXY_KEY="$STICKY"
+    elif [ "$DIRECT_LOCKED" = "1" ]; then
+      log "faucet-loop: sticky direct egress ip-locked — waiting for same egress (no proxy switch)"
+      sleep_heartbeat 60
+      continue
     fi
   fi
   if [ -z "$PROXY" ] && [ "$DIRECT_LOCKED" = "1" ]; then
@@ -386,14 +404,15 @@ else: print(0)' "$PRE_BALANCE" "$MF_FREE" "$J_AMOUNT" 2>/dev/null || echo 1)"
   RETRY_NUM="${J_RETRY:-30}"
   case "$RETRY_NUM" in (*[!0-9]*|'') RETRY_NUM=30;; esac
 
-  # Transport/no-JSON: the claim script preserved the nonce. Cool only a
-  # proxy that actually failed to carry the request; never retry in 2s.
+  # Status-0 is a LOCAL error from the claim script (claim_lock_busy,
+  # no_pending_claim, keystore/address mismatch — the request never
+  # reached the faucet through the proxy), and no-JSON means the
+  # outcome is unknown with the nonce preserved. Neither may cool
+  # the proxy fleet-wide or drop the sticky egress: keep same
+  # nonce+egress and retry at pace. (Previously every status-0
+  # cooled a healthy proxy 900s for the whole fleet.)
   if [ "$HAS_JSON" != "1" ] || [ -z "$J_STATUS" ] || [ "$J_STATUS" = "0" ]; then
-    if [ -n "$PROXY" ]; then
-      proxy_cooldown_set "$PROXY_KEY" "$(( NOW + 900 ))" "$NOW" "timeout_or_error"
-      state_del faucet_egress_key
-      log "faucet-loop: proxy $PROXY_KEY timeout/no-json (rc=$RC) — cooled 900s fleet-wide"
-    fi
+    log "faucet-loop: status=${J_STATUS:-none} reason=${J_EFFECTIVE_REASON:-no_json} via [$VIA] rc=$RC — local/unknown error, proxy NOT cooled, egress kept"
     pace_sleep 30
     continue
   fi
@@ -425,13 +444,22 @@ else: print(0)' "$PRE_BALANCE" "$MF_FREE" "$J_AMOUNT" 2>/dev/null || echo 1)"
     continue
   fi
 
-  if [ "$J_EFFECTIVE_REASON" = "agent_spend_missing" ] || [ "$J_STATUS" = "403" ]; then
+  # Only agent_spend_missing gets the spend-gate backoff. Any other
+  # 403 is a different refusal and must not set needs-spend or park
+  # claiming for 300s+.
+  if [ "$J_EFFECTIVE_REASON" = "agent_spend_missing" ]; then
     WAIT="$RETRY_NUM"
     [ "$WAIT" -lt 300 ] && WAIT=300
     state_put faucet_blocked_until "$(( NOW + WAIT ))"
     state_put faucet_needs_spend "$NOW"
     log "faucet-loop: 403 agent_spend_missing — backing off ${WAIT}s until a settled spend clears the gate"
     pace_sleep 30
+    continue
+  fi
+
+  if [ "$J_STATUS" = "403" ]; then
+    log "faucet-loop: 403 reason=$J_EFFECTIVE_REASON via [$VIA] — not spend-missing, no needs-spend backoff"
+    pace_sleep "$RETRY_NUM"
     continue
   fi
 
