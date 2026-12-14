@@ -328,3 +328,12 @@ Any proof failure: flag back to `node`, keep previous binary
 after faucet native: session open (CLI), reclaim submit/scan
 (Substrate extrinsic — separate phase), live-offer check,
 dashboard.py generation.
+
+Rollout result (14 Dec 2026, MISTAKES #63): shadow 108/108 hash
+matches all agents, canary agent-04 native 66min/83 shots 0 fallback,
+friends native 30min/294 shots, funded 01/06 last, fleet all-native
+349 shots/30min 0 node shots 0 fallback, CPU window 0.30 vCPU
+fleet-native vs 0.60 canary (1 native) / 0.70 shadow double-unlock.
+Binary sha256 21bae69a...; prev node binary kept on box. Unproven
+until fee falls: native grant finalize on a real grant, proxy-egress
+native shot (all direct so far).
