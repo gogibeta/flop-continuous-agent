@@ -636,68 +636,89 @@ fn main() {
                         % 30;
                     std::thread::sleep(Duration::from_secs(stagger));
                     loop {
-                        let msg = e.faucet_shot(&agent, util::now_epoch());
+                        let (msg, wait) = e.faucet_shot(&agent, util::now_epoch());
                         println!("{} {}", agent.label(), msg);
-                        std::thread::sleep(Duration::from_secs(30));
+                        // Honour faucet backoff (was fixed 30s: Node
+                        // claim bridge spawned far above server pacing).
+                        // Long backoff sleeps wake early if refill flips
+                        // unlocked (a settle just landed -> grant due).
+                        let refill_at_start = std::fs::read_to_string(
+                            agent.state_dir().join("mintfleet_refill_unlocked"),
+                        )
+                        .map(|v| v.trim() == "true")
+                        .unwrap_or(false);
+                        let total = faucet::sleep_secs(wait);
+                        let mut slept = 0u64;
+                        while slept < total {
+                            let chunk = (total - slept).min(5);
+                            std::thread::sleep(Duration::from_secs(chunk));
+                            slept += chunk;
+                            if total > 60 && !refill_at_start {
+                                let now_unlocked = std::fs::read_to_string(
+                                    agent.state_dir().join("mintfleet_refill_unlocked"),
+                                )
+                                .map(|v| v.trim() == "true")
+                                .unwrap_or(false);
+                                if now_unlocked {
+                                    println!(
+                                        "{} faucet: refill unlocked — waking from backoff",
+                                        agent.label()
+                                    );
+                                    break;
+                                }
+                            }
+                        }
                     }
                 });
             }
-            // agent cycles
-            let mut cycle = 0u64;
-            loop {
-                cycle += 1;
-                let now = util::now_epoch();
-                let first_cycle = cycle == 1;
-                let results: Vec<String> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = engine
-                        .cfg
-                        .agents
-                        .iter()
-                        .map(|agent| {
-                            let e = &engine;
-                            scope.spawn(move || {
-                                if first_cycle {
-                                    // daemon startup stagger cksum(AGENT)%120
-                                    // (master): de-synchronise fleet cycles
-                                    let stagger = agent
-                                        .address
-                                        .bytes()
-                                        .fold(0u64, |a, b| a.wrapping_add(b as u64))
-                                        % 120;
-                                    std::thread::sleep(Duration::from_secs(stagger));
-                                }
-                                e.agent_cycle(agent, util::now_epoch())
-                            })
-                        })
-                        .collect();
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
-                });
-                let _ = now;
-                println!("run cycle {}: {:?}", cycle, results);
-                if let Some(max) = args.cycles {
-                    if cycle >= max {
-                        break;
-                    }
-                }
-                // interruptible sleep: fee-dip trigger wakes early (5s poll)
-                let interval = interval + util::rand_below(16) as u64;
-                let mut waited = 0;
-                while waited < interval {
-                    if engine
-                        .cfg
-                        .agents
-                        .iter()
-                        .any(|a| a.state_dir().join("fee_dip_trigger").exists())
-                    {
-                        for a in &engine.cfg.agents {
-                            let _ = std::fs::remove_file(a.state_dir().join("fee_dip_trigger"));
+            // Agent cycles: one thread per agent. Previously all 10
+            // cycled concurrently then joined, so curl/merge/dashboard
+            // bursts hit the 1.3 vCPU cap together and one long
+            // session stalled every other agent. Per-agent threads
+            // keep the same start-to-start cadence (interval+jitter
+            // after own cycle), stay de-synchronised via the startup
+            // stagger, and a fee-dip trigger wakes only its agent.
+            let max_cycles = args.cycles;
+            let mut handles = Vec::new();
+            for agent in engine.cfg.agents.clone() {
+                let e = engine.clone();
+                handles.push(std::thread::spawn(move || {
+                    let stagger = agent
+                        .address
+                        .bytes()
+                        .fold(0u64, |a, b| a.wrapping_add(b as u64))
+                        % 120;
+                    std::thread::sleep(Duration::from_secs(stagger));
+                    let mut cycle = 0u64;
+                    loop {
+                        cycle += 1;
+                        let result = e.agent_cycle(&agent, util::now_epoch());
+                        println!("run cycle {} {}: {}", cycle, agent.label(), result);
+                        if let Some(max) = max_cycles {
+                            if cycle >= max {
+                                break;
+                            }
                         }
-                        println!("run: fee-dip trigger consumed — starting cycle now");
-                        break;
+                        let wait = interval + util::rand_below(16) as u64;
+                        let mut waited = 0;
+                        while waited < wait {
+                            let trigger = agent.state_dir().join("fee_dip_trigger");
+                            if trigger.exists() {
+                                let _ = std::fs::remove_file(&trigger);
+                                println!(
+                                    "run: fee-dip trigger consumed for {} — starting cycle now",
+                                    agent.label()
+                                );
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_secs(5));
+                            waited += 5;
+                        }
                     }
-                    std::thread::sleep(Duration::from_secs(5));
-                    waited += 5;
-                }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
             }
             0
         }
