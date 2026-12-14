@@ -276,3 +276,55 @@ Substrate extrinsic + faucet POST) would delete the Node claim/reclaim
 bridges entirely — phased project, needs throwaway-keystore proof
 before touching the money path. Native pooled HTTP (ureq/rustls)
 replacing curl spawns is second.
+
+## Phase 2 — native faucet signing (14 Dec 2026, user-approved)
+
+Native Rust keystore unlock + ed25519 sign + faucet POST/receipt poll
+(`src/keystore.rs`, `src/faucet_native.rs`), byte-compatible with
+claim-async-faucet.mjs (@polkadot/keyring 14.0.3, verified live in
+wowo claim-deps; Phase 1 throwaway parity in
+`../rust-native-signing-phase1/`). Crates pinned: ed25519-dalek
+=2.2.0, scrypt =0.11.0, xsalsa20poly1305 =0.9.1, blake2 =0.10.6,
+bs58 =0.5.1 (musl static OK).
+
+Design choices:
+- **Per-claim unlock, globally serialized** (not keys held for daemon
+  lifetime): scrypt N=2^17 is ~1.2s + ~128MiB transient; the global
+  lock bounds transient RAM to one unlock fleet-wide and keeps each
+  secret resident for seconds, not forever. Still far cheaper than a
+  Node bridge spawn (~300MB + its own unlock). Poll shots never unlock.
+- Password file JS-trim semantics replicated exactly; seed/dk/
+  plaintext/password buffers scrubbed; SigningKey zeroizes on drop.
+  Secrets never logged; signature travels in curl stdin body, receipt
+  in a curl `--config` stdin header (bridge puts both in argv).
+- Derived SS58-42 address must match `.identity` or the native path
+  refuses and falls back to the Node bridge for that shot (loud
+  `FAUCET_NATIVE_FALLBACK` log); any pre-POST keystore/password
+  failure falls back the same way. After the POST is sent there is
+  never a fallback (claim may be accepted; nonce/receipt preserved).
+- State machine identical to the bridge: claim lock file shared with
+  Node (O_EXCL, 180s stale), `submitted_unknown` row (mode 600)
+  persisted before unlock/POST, queue-busy/daily/agent caps/429 keep
+  nonce+egress, terminal mints fresh, only `ip_*` 429 rotates egress,
+  spend-missing >=300s backoff, pace floor 30s, grant verified by
+  balance delta in the engine (unchanged).
+
+Feature flag per agent: `state/faucet_native_mode` file containing
+`node` | `shadow` | `native` (read every shot; rollout/rollback are
+flag flips, no restart), env `FLOP_FAUCET_MODE` as fleet default,
+absent/invalid = `node`. Shadow: native unlock+sign computed, Node
+still sends, sha256(sig)+sha256(msg) compared (bridge emits hashes
+only when `FLOP_EMIT_SIG_HASH=1`; signature itself never logged).
+A shadow mismatch logs `FAUCET_SHADOW_MISMATCH` and disables shadow
+for that agent in-memory (Node keeps sending) until restart.
+
+Rollout order (each step: 5 tmux, dashboard 401 local+public,
+attempts/balances/vouchers unchanged): deploy binary default-node ->
+shadow all agents (>=20 shots, all agents compared) -> canary one
+locked friend native >=1h -> remaining friends -> funded 01/06 last.
+Any proof failure: flag back to `node`, keep previous binary
+(`/opt/flop-rust/flop-fleetd.prev-*`), shell rollback unchanged
+(`bash /opt/flop-rust/rollback-to-shell.sh`). Node bridges remaining
+after faucet native: session open (CLI), reclaim submit/scan
+(Substrate extrinsic — separate phase), live-offer check,
+dashboard.py generation.
