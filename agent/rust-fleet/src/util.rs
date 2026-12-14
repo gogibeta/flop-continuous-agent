@@ -56,6 +56,30 @@ pub fn iso_utc(epoch: i64) -> String {
         secs % 60
     )
 }
+/// ISO-8601 UTC with milliseconds, JS Date.toISOString() shape
+/// (claim-file nextAt/updatedAt parity with the Node bridge).
+pub fn iso_ms(epoch_ms: i64) -> String {
+    let secs = epoch_ms.div_euclid(1000);
+    let ms = epoch_ms.rem_euclid(1000);
+    let base = iso_utc(secs);
+    format!("{}.{:03}Z", &base[..base.len() - 1], ms)
+}
+/// Parse an HTTP-date (IMF-fixdate, e.g. "Wed, 21 Oct 2015 07:28:00 GMT")
+/// to epoch secs. Retry-After may be a date, not just seconds (the Node
+/// bridge handles both; native must too).
+pub fn parse_http_date(s: &str) -> Option<i64> {
+    let months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    let parts: Vec<&str> = s.trim().split_whitespace().collect();
+    // [Wed,] 21 Oct 2015 07:28:00 GMT
+    let p: &[&str] = if parts.len() == 6 { &parts[1..] } else if parts.len() == 5 { &parts[..] } else { return None };
+    let d: u32 = p[0].parse().ok()?;
+    let mo = months.iter().position(|m| *m == p[1])? as u32 + 1;
+    let y: i64 = p[2].parse().ok()?;
+    let hms: Vec<&str> = p[3].split(':').collect();
+    if hms.len() != 3 { return None; }
+    let (h, mi, se): (i64, i64, i64) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
+    Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se)
+}
 pub fn date_utc(epoch: i64) -> String {
     let (y, m, d) = civil_from_days(epoch.div_euclid(86_400));
     format!("{:04}-{:02}-{:02}", y, m, d)
@@ -110,6 +134,29 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.sync_all().ok();
     }
     fs::rename(&tmp, path)
+}
+/// Atomic write with mode 0600 (claim file holds the receipt bearer
+/// token; bridge saveClaim writes 0600). Tmp file is created 0600 so
+/// the secret is never briefly world-readable before rename.
+pub fn atomic_write_mode600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), rand_u64()));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all().ok();
+    }
+    fs::rename(&tmp, path)?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 pub fn atomic_write_str(path: &Path, s: &str) -> std::io::Result<()> {
     atomic_write(path, s.as_bytes())
@@ -474,6 +521,17 @@ mod tests {
         for t in [0i64, 86_400, 1_700_000_000, 1_800_000_000, -1] {
             assert_eq!(parse_iso(&iso_utc(t)), Some(t), "roundtrip {}", t);
         }
+    }
+    #[test]
+    fn iso_ms_and_http_date() {
+        assert_eq!(iso_ms(1_765_000_000_123), "2025-12-06T05:46:40.123Z");
+        assert_eq!(iso_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(parse_iso(&iso_ms(1_765_000_000_123)), Some(1_765_000_000));
+        assert_eq!(
+            parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(1_445_412_480)
+        );
+        assert_eq!(parse_http_date("garbage"), None);
     }
     #[test]
     fn write_if_changed_skips_unchanged() {
