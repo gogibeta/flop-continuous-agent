@@ -1,0 +1,64 @@
+# Setup + operations
+
+## Install (turnkey)
+
+Prerequisites: Linux x86_64, tmux, node 22 + npm, python3, curl.
+Rust is installed by setup via rustup if cargo is missing.
+
+```bash
+git clone https://github.com/gogibeta/flop-continuous-agent.git
+cd flop-continuous-agent
+cp .env.example .env
+# edit .env (see below), then:
+bash setup.sh
+```
+
+## .env — the only place you add keys
+
+| Field | Meaning |
+|---|---|
+| `DASHBOARD_PASSWORD` | Required. Only a salted SHA-256 hash is stored. |
+| `AGENT_COUNT` | Default 10 (daemon discovers flop-agent + flop-agent-02..10). |
+| `FLEET_ROOT` | Default `/opt`. |
+| `AGENT_NN_KEYSTORE_FILE` + `AGENT_NN_PASSWORD` | Import an existing wallet per agent, or leave empty to generate a fresh ed25519 wallet (random password, mode 600). |
+| `PROXIES` / `PROXIES_FILE` | Optional, faucet-claim only, `user:pass@host:port` per line, no scheme. |
+| `FLOP_RPC_URL` | Default PublicNode testnet RPC. |
+| Guards | `MAX_SPENDS_PER_DAY=24`, `SPEND_MAX_ESCROW_FLOP=2.5`, `MIN_FREE_RESERVE_FLOP=1.2`, `FEE_MAX_FLOP=1.0` — proven live values, hard-bounded in code. |
+
+`.env` is gitignored. Never commit it.
+
+## What setup does
+
+1. Builds `flop-fleetd` (musl static) to `$FLEET_ROOT/flop-rust/`.
+2. Installs official `@flop-labs/cli@0.12.1` + polkadot claim-deps
+   into agent-01, symlinked to the other agents.
+3. Creates each agent dir: `keys/` (700; keystore/password/identity
+   600), `state/`, `logs/`, `sessions/`, `dashboard/`, bridge
+   scripts, `frontend/dashboard.py`, per-agent `run-loop.sh` env,
+   mode flags (faucet native, reclaim shadow, low-balance on).
+4. Writes proxies (600) + dashboard password hash (600).
+5. Starts tmux: `flop-rust`, `flop-dash` (8080), `flop-dash-pub`
+   (27117), `flop-watchdog`. Verifies dashboard returns 401.
+
+Idempotent: existing keystores/state are never overwritten.
+Dry test without touching a live system:
+`SETUP_DRY_RUN=1 FLEET_ROOT=/tmp/flop-test bash setup.sh`
+
+## Operations
+
+- Dashboard: http://127.0.0.1:8080/ (user `flop`). Put your domain
+  or reverse proxy in front of port 27117 for public access.
+- Restart: `bash /opt/flop-rust/start-rust.sh` (idempotent).
+  Watchdog revives dead services every minute.
+- Logs: `flop-agent/logs/flop-rust-<date>.log`,
+  per-agent `logs/flop-loop-<date>.jsonl`.
+- Faucet: claims are automatic. Fresh wallet = 1 FLOP starter;
+  first settled session (miner receives >=0.425, escrow >=0.5)
+  unlocks refill `max(10, 2x settled)`, cap 1000/day, 24h cooldown.
+  Queue-busy/429 responses are normal; nonce rules are handled.
+- Fees: spends refuse at >=49x multiplier / fee >1.0 without
+  burning attempts. Low-balance wallets wake at fee <=0.24.
+- Backup: copy each agent's `keys/` somewhere safe. Generated
+  passwords are never shown; lose the box, lose the wallets.
+- Multi-wallet warning: >1 wallet only for distinct real people.
+  Common-control wallets are scored as one participant.

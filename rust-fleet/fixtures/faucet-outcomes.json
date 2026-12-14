@@ -1,6 +1,0 @@
-[{"status":503,"body":{"reason":"faucet_busy","queue":"busy","retryAfterSeconds":45}},
- {"status":429,"body":{"reason":"ip_cooldown","retryAfterSeconds":900}},
- {"status":429,"body":{"reason":"agent_daily_cap","retryAfterSeconds":900}},
- {"status":403,"body":{"reason":"agent_spend_missing"}},
- {"status":202,"body":{"status":"queued","receipt":"rcpt-fixture-1234"}},
- {"status":200,"body":{"success":true,"amount":10}}]

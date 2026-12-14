@@ -36,7 +36,7 @@ const STATE_FILE = `${BASE}/state/faucet_claim.json`;
 const LOCK_FILE = `${BASE}/state/faucet_claim.lock`;
 const CLAIM_URL = "https://faucet.flop.network/v1/testnet/agent-claims";
 const STATUS_URL = `${CLAIM_URL}/status`;
-const GENESIS_HASH = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
+const GENESIS_HASH = "0x0000000000000000000000000000000000000000000000000000000000000000";
 const modPath = `${BASE}/claim-deps/node_modules`;
 
 function getArg(flag, def = "") {
