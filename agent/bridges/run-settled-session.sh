@@ -42,7 +42,7 @@ if [ -z "${KEYSTORE:-}" ]; then
   KEYSTORE="${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}"
 fi
 PASSWORD_FILE="${PASSWORD_FILE:-$FLOP_DIR/keys/.password}"
-AGENT="${AGENT:-5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ}"
+AGENT="${AGENT:-PLACE_YOUR_AGENT_SS58_HERE}"
 VIA="${VIA:-offer}"
 # Session-open mode (15 Dec 2026): cli = official @flop-labs/cli
 # (SDK 50x default ceiling, daemon gates >=49x); sdk = funded-only
@@ -116,10 +116,15 @@ case "$VIA" in
   offer|force) ;;
   *) fail "VIA must be offer or force, got: $VIA" ;;
 esac
-python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" <<'PY'   || fail "invalid escrow/fee/duration (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, duration 600-1200)"
+# Escrow cap: per-agent (daemon passes ESCROW_CAP_FLOP). Above the
+# fleet default 2.5 is honoured ONLY in sdk mode (funded agent-01/06,
+# user-approved 16 Dec 2026, cap 5); cli mode hard-caps at 2.5 so a
+# friend can never spend 5 by config copy-paste.
+python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" <<'PY'   || fail "invalid escrow/fee/duration (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, duration 600-1200, mode $SESSION_OPEN_MODE)"
 import sys
 esc, fee, fee_max, cap, duration = map(float, sys.argv[1:6])
-ok = (0.5 <= esc <= cap <= 2.5 and 0 < fee <= fee_max <= 1.0
+hard_cap = 5.0 if sys.argv[6] == "sdk" else 2.5
+ok = (0.5 <= esc <= cap <= hard_cap and 0 < fee <= fee_max <= 1.0
       and 600 <= duration <= 1200)
 sys.exit(0 if ok else 1)
 PY
