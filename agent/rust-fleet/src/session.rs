@@ -21,6 +21,7 @@ pub struct SessionRequest {
     pub rpc: String, // live-pick may supply its own RPC for force
     pub prompt: String,
     pub sdk_path: bool, // funded SDK-direct open (85x) vs official CLI (49x gate)
+    pub sizing_reason: String, // adaptive escrow audit trail (guards::adaptive_escrow)
 }
 
 /// Session-open mode per agent (15 Dec 2026): state/session_open_mode
