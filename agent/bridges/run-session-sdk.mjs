@@ -1,0 +1,206 @@
+#!/usr/bin/env node
+// run-session-sdk.mjs — SDK-direct session open for FUNDED agents only
+// (15 Dec 2026, xiaoye6888/kvzuobai upgrade, user max 85x).
+//
+// Why: @flop-labs/cli 0.12.1 calls SDK runDirectSession WITHOUT
+// maxFeeMultiplierRaw, so the SDK default 50x ceiling refuses every
+// open above 50x and there is no CLI flag to raise it. This bridge
+// calls the same official @flop-labs/sdk 0.17.1 runDirectSession
+// with the identical session object the CLI builds (miner, model,
+// prompt, maxFlop, maxTokens, maxDurationSeconds, via, endpoint,
+// indexerUrl, genesis-pinned FlopClient from the same keystore),
+// plus exactly one extra option: maxFeeMultiplierRaw = 85x.
+// Escrow cap 2.5, fee_max 1.0, ratio, reserve and attempt guards are
+// enforced by the Rust daemon + wrapper before this runs; the bridge
+// re-validates the hard caps and refuses anything above them.
+//
+// Fail-closed multiplier precheck: the SDK's own guard passes when
+// the chain multiplier read is undefined. Before calling
+// runDirectSession this bridge reads
+// transactionPayment.nextFeeMultiplier itself; missing/unreadable or
+// > 85x exits 75 (proven pre-open, no tx submitted) so the daemon
+// refunds the counted attempt. The SDK assert inside
+// runDirectSession remains as the second line if the multiplier
+// moves during offer discovery.
+//
+// Env (set by run-settled-session.sh, same names as the CLI path):
+//   MINER MODEL ENDPOINT MAX_FLOP PROMPT VIA RPC MAX_DURATION
+//   MAX_TOKENS FEE_ESTIMATE FEE_MAX_FLOP ESCROW_CAP_FLOP
+//   KEYSTORE AGENT FLOP_SESSION_PW (password, env only, never logged)
+//   SDK_MAX_MULT (optional, default 85, hard-capped at 85)
+//   FLOP_INDEXER_URL (default https://mailbox.testnet.flop.network)
+//   FLOP_CLI_NODE_MODULES (override for staging; default
+//     <script dir>/cli/node_modules, where @flop-labs/cli 0.12.1 and
+//     its @flop-labs/sdk 0.17.1 dependency already live)
+// Dry run: --dry-run (or DRY_RUN=1) prints the constructed session
+// options as JSON and exits 0 — no network, no password read, no
+// keystore read, nothing spent. Used by staging/tests.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const BASE = path.dirname(fileURLToPath(import.meta.url));
+const env = process.env;
+const DRY = process.argv.includes('--dry-run') || env.DRY_RUN === '1';
+const HARD_MAX_MULT = 85n;
+const SCALE = 10n ** 18n;
+
+function fail(msg, code = 1) {
+  console.log(JSON.stringify({ code: 'SESSION_FAILED', message: msg, channel: null, recovery: 'no channel reported' }));
+  console.error(msg);
+  process.exit(code);
+}
+
+// ---- validate hard guards (mirror wrapper; never widen) ----
+const miner = env.MINER || '';
+const model = env.MODEL || '';
+const endpoint = env.ENDPOINT || '';
+const prompt = env.PROMPT || '';
+const via = env.VIA || 'offer';
+const rpc = env.RPC || 'wss://flop-testnet-rpc.publicnode.com';
+const maxDurationSeconds = Number(env.MAX_DURATION || '1200');
+const maxTokens = Number(env.MAX_TOKENS || '1536');
+const feeEstimate = Number(env.FEE_ESTIMATE || '0.05');
+const feeMax = Number(env.FEE_MAX_FLOP || env.FEE_MAX || '1.0');
+const escrowCap = Number(env.ESCROW_CAP_FLOP || '2.5');
+let sdkMaxMult = HARD_MAX_MULT;
+if (env.SDK_MAX_MULT) {
+  const n = Number(env.SDK_MAX_MULT);
+  if (!Number.isFinite(n) || n <= 0 || n > 85) fail(`SDK_MAX_MULT must be in (0,85], got ${env.SDK_MAX_MULT}`);
+  sdkMaxMult = BigInt(Math.floor(n));
+}
+if (!miner || !model || !endpoint || !prompt) fail('MINER, MODEL, ENDPOINT and PROMPT are required');
+if (!endpoint.startsWith('https://')) fail(`ENDPOINT must be an https origin, got: ${endpoint}`);
+if (via !== 'offer' && via !== 'force') fail(`VIA must be offer or force, got: ${via}`);
+if (maxTokens !== 1536) fail(`MAX_TOKENS must stay 1536 (hard guard), got ${maxTokens}`);
+if (!(maxDurationSeconds >= 600 && maxDurationSeconds <= 1200)) fail(`MAX_DURATION must be 600-1200, got ${maxDurationSeconds}`);
+if (!(feeEstimate > 0 && feeEstimate <= feeMax && feeMax <= 1.0)) fail(`fee estimate ${feeEstimate} outside (0, ${feeMax}] with fee_max <= 1.0`);
+
+// Exact decimal FLOP -> raw bigint (no float rounding on escrow).
+function parseFlopRaw(s, name) {
+  const m = /^(\d+)(?:\.(\d{1,18}))?$/.exec(String(s).trim());
+  if (!m) fail(`${name} must be a decimal FLOP amount, got ${JSON.stringify(s)}`);
+  return BigInt(m[1]) * SCALE + BigInt((m[2] || '').padEnd(18, '0'));
+}
+const maxFlopRaw = parseFlopRaw(env.MAX_FLOP || '', 'MAX_FLOP');
+const escrowFlop = Number(env.MAX_FLOP);
+if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 2.5)) {
+  fail(`escrow ${env.MAX_FLOP} outside 0.5-${escrowCap} (cap <= 2.5 hard guard)`);
+}
+if (feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
+
+const indexerUrl = env.FLOP_INDEXER_URL || 'https://mailbox.testnet.flop.network';
+const optionsPreview = {
+  miner, model, endpoint, via, rpc, indexerUrl,
+  maxFlop: env.MAX_FLOP, maxFlopRaw: maxFlopRaw.toString(),
+  maxTokens, maxDurationSeconds,
+  maxFeeMultiplierRaw: (sdkMaxMult * SCALE).toString(),
+  maxFeeMultiplier: `${sdkMaxMult}x`,
+  promptChars: prompt.length,
+};
+if (DRY) {
+  console.log(JSON.stringify({ dry_run: true, session_options: optionsPreview }, null, 2));
+  process.exit(0);
+}
+
+// ---- live path: identical construction to CLI 0.12.1 session run ----
+const keystorePath = env.KEYSTORE || '';
+if (!keystorePath || !fs.existsSync(keystorePath)) fail(`keystore not found at ${keystorePath}`);
+const password = env.FLOP_SESSION_PW;
+if (!password) fail('keystore password environment variable is unset: FLOP_SESSION_PW');
+
+const nm = env.FLOP_CLI_NODE_MODULES || path.join(BASE, 'cli', 'node_modules');
+let sdk, Keyring, cryptoWaitReady;
+try {
+  sdk = await import(path.join(nm, '@flop-labs', 'sdk', 'dist', 'index.js'));
+  ({ Keyring } = await import(path.join(nm, '@polkadot', 'keyring', 'index.js')));
+  ({ cryptoWaitReady } = await import(path.join(nm, '@polkadot', 'util-crypto', 'index.js')));
+} catch (e) {
+  fail(`SDK import failed from ${nm}: ${e.message}`);
+}
+if (typeof sdk.runDirectSession !== 'function') fail('SDK runDirectSession not exported (need @flop-labs/sdk 0.17.1)');
+try { process.env[sdk.RPC_TIMEOUT_ENV] = '60000'; } catch { /* CLI --rpc-timeout parity, best effort */ }
+
+await cryptoWaitReady();
+let pair;
+try {
+  const json = JSON.parse(fs.readFileSync(keystorePath, 'utf8'));
+  const keyring = new Keyring({ type: json.encoding?.content?.[1] ?? 'sr25519', ss58Format: 42 });
+  pair = keyring.addFromJson(json);
+  pair.decodePkcs8(password);
+} catch {
+  fail('invalid Polkadot keystore or incorrect password');
+}
+if (env.AGENT && pair.address !== env.AGENT) {
+  fail(`keystore address ${pair.address} does not match AGENT ${env.AGENT} — refusing`);
+}
+
+let client;
+try {
+  const profile = sdk.getFlopNetworkProfile('testnet');
+  client = await sdk.FlopClient.createWithKeypair(rpc, pair, {
+    expectedGenesisHash: profile.expectedGenesisHash,
+  });
+
+  // Fail-closed chain multiplier precheck (exit 75 = proven pre-open).
+  let multRaw;
+  try {
+    const q = client.api?.query?.transactionPayment?.nextFeeMultiplier;
+    if (typeof q !== 'function') throw new Error('nextFeeMultiplier query unavailable');
+    multRaw = BigInt(String(await q()));
+  } catch (e) {
+    fail(`fee multiplier unreadable (${e.message}) — refusing pre-open, exceeds ceiling check cannot pass`, 75);
+  }
+  if (multRaw > sdkMaxMult * SCALE) {
+    const shown = Number(multRaw) / 1e18;
+    fail(`direct session open refused: chain fee multiplier ${shown.toFixed(2)}x exceeds ceiling ${sdkMaxMult}x`, 75);
+  }
+  console.error(`sdk bridge: chain fee multiplier ${(Number(multRaw) / 1e18).toFixed(2)}x within ${sdkMaxMult}x ceiling; opening via=${via} escrow=${env.MAX_FLOP}`);
+
+  const result = await sdk.runDirectSession({
+    api: client.api,
+    signer: client.signer,
+    miner,
+    model,
+    prompt,
+    maxFlop: maxFlopRaw,
+    maxTokens,
+    maxDurationSeconds,
+    via,
+    endpoint,
+    headers: {},
+    indexerUrl,
+    maxFeeMultiplierRaw: sdkMaxMult * SCALE, // user max 85x; 0n (disable) is never used
+  });
+  // Same JSON shape the CLI --json prints (wrapper/daemon parity).
+  console.log(JSON.stringify({
+    reply: result.reply,
+    miner: result.miner,
+    channel: `0x${Buffer.from(result.channelId).toString('hex')}`,
+    settle_tx: result.settleTx,
+    cooperative: 'cooperative' in result.settlement && result.settlement.cooperative,
+    verified_turns: result.receipts.length,
+    finish_reason: result.receipts[0]?.finishReason,
+    completion_tokens: result.receipts[0]?.completionTokens?.toString(),
+    open_mode: 'sdk',
+    max_fee_multiplier: `${sdkMaxMult}x`,
+  }));
+} catch (error) {
+  const channelId = error && typeof error === 'object' && 'channelId' in error && error.channelId instanceof Uint8Array
+    ? `0x${Buffer.from(error.channelId).toString('hex')}` : null;
+  let diagnostics;
+  try { diagnostics = sdk.getDirectSessionDiagnostics?.(error); } catch { /* optional */ }
+  const message = error instanceof Error ? error.message : String(error);
+  console.log(JSON.stringify({
+    code: 'SESSION_FAILED',
+    message,
+    ...(diagnostics ? { diagnostics } : {}),
+    channel: channelId,
+    recovery: channelId ? 'inspect finalized channel and terminal events before retrying' : 'no channel reported',
+  }));
+  console.error(message);
+  // SDK ceiling assert during discovery: proven pre-open, refundable.
+  process.exit(!channelId && /exceeds ceiling/i.test(message) ? 75 : 1);
+} finally {
+  try { await client?.disconnect(); } catch { /* shutdown best effort */ }
+}

@@ -181,9 +181,9 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     );
     let g = &cfg.guards;
     println!(
-        "  guards: attempts/day={} escrow_cap={} reserve={} (bootstrap {} <{}) fee_max={} ratio<={} ceiling_refuse>={}x floor={}/{} max_tokens={} wrapper_timeout={}s fleet_concurrent={}",
+        "  guards: attempts/day={} escrow_cap={} reserve={} (bootstrap {} <{}) fee_max={} ratio<={} ceiling_refuse>={}x sdk_ceiling_refuse>{}x floor={}/{} max_tokens={} wrapper_timeout={}s fleet_concurrent={}",
         g.max_attempts_per_day, g.escrow_cap, g.reserve, g.bootstrap_reserve,
-        g.bootstrap_balance_below, g.fee_max, g.fee_ratio_max, g.ceiling_mult_refuse,
+        g.bootstrap_balance_below, g.fee_max, g.fee_ratio_max, g.ceiling_mult_refuse, g.sdk_ceiling_mult_refuse,
         g.funded_floor, g.low_balance_floor, g.max_tokens, g.wrapper_timeout_secs,
         g.fleet_max_concurrent
     );
@@ -212,6 +212,11 @@ fn self_test(cfg: &FleetConfig) -> i32 {
             .label()
         );
         let flag = std::fs::read_to_string(a.state_dir().join("faucet_native_mode")).ok();
+        let sflag = std::fs::read_to_string(a.state_dir().join("session_open_mode")).ok();
+        println!(
+            "    session_open_mode={} (flag file state/session_open_mode, env FLOP_SESSION_MODE, default cli; sdk = funded-only 85x bridge)",
+            if session::resolve_session_sdk(sflag.as_deref(), a.env.get("FLOP_SESSION_MODE").map(|s| s.as_str())) { "sdk" } else { "cli" }
+        );
         println!(
             "    faucet_mode={} (flag file state/faucet_native_mode, env FLOP_FAUCET_MODE, default node)",
             faucet::resolve_mode(
@@ -224,6 +229,9 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     // guard math spot checks (same values as unit tests)
     assert_eq!(guards::effective_reserve(g, Some(0.85)), 0.05);
     assert!(guards::ceiling_refuse(g, Some(49.0)));
+    assert!(guards::ceiling_refuse(g, None), "fail-closed");
+    assert!(!guards::ceiling_refuse_path(g, Some(85.0), true));
+    assert!(guards::ceiling_refuse_path(g, Some(85.01), true));
     println!("  guard math spot checks: ok");
     println!("self-test {}", if ok { "PASS" } else { "FAIL" });
     if ok {

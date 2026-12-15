@@ -222,9 +222,12 @@ pub fn sustained_2of3(hist: &[Option<f64>], pred: impl Fn(f64) -> bool) -> bool 
         .count()
         >= 2
 }
-/// Reclaim wake threshold: clamp(0.85*balance/0.015016, 3.5, 5.5).
+/// Reclaim wake threshold: min(0.85*balance/0.015016, 5.5). No lower
+/// clamp (15 Dec fix): the old 3.5 floor woke agents whose timeout
+/// fee at 3.5x already exceeded the 0.85*balance reclaim budget —
+/// a wasted wake that could only refuse.
 pub fn reclaim_threshold(balance: f64) -> f64 {
-    (0.85 * balance / 0.015016).clamp(3.5, 5.5)
+    (0.85 * balance / 0.015016).min(5.5)
 }
 
 #[cfg(test)]
@@ -285,6 +288,6 @@ mod tests {
         assert!(!sustained_2of3(&[Some(0.2), None, Some(0.3)], |f| f <= DIP_FEE));
         assert!((reclaim_threshold(0.08) - 4.5285).abs() < 0.001);
         assert_eq!(reclaim_threshold(10.0), 5.5);
-        assert_eq!(reclaim_threshold(0.01), 3.5);
+        assert!((reclaim_threshold(0.01) - 0.566).abs() < 0.001); // no floor clamp
     }
 }

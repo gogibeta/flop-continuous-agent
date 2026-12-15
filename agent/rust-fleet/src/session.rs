@@ -20,11 +20,28 @@ pub struct SessionRequest {
     pub via: String, // offer | force (wrapper-validated)
     pub rpc: String, // live-pick may supply its own RPC for force
     pub prompt: String,
+    pub sdk_path: bool, // funded SDK-direct open (85x) vs official CLI (49x gate)
+}
+
+/// Session-open mode per agent (15 Dec 2026): state/session_open_mode
+/// flag file wins over env FLOP_SESSION_MODE, default cli — same
+/// flag-flip rollback pattern as faucet_native_mode. Only the exact
+/// value "sdk" enables the SDK-direct bridge; anything else is CLI.
+pub fn resolve_session_sdk(flag: Option<&str>, env: Option<&str>) -> bool {
+    let v = flag.map(|s| s.trim()).filter(|s| !s.is_empty())
+        .or_else(|| env.map(|s| s.trim()).filter(|s| !s.is_empty()));
+    v == Some("sdk")
+}
+/// SDK path eligibility: funded only. Balance >= bootstrap threshold
+/// (3.0) and not low-balance-eligible; below-2/bootstrap agents always
+/// stay on the CLI path with the 49x gate, whatever the flag says.
+pub fn sdk_path_eligible(sdk_mode: bool, balance: f64, low: bool, bootstrap_below: f64) -> bool {
+    sdk_mode && !low && balance >= bootstrap_below
 }
 
 pub fn classify_error(stderr: &str, channel: &str) -> &'static str {
     let err = stderr.to_lowercase();
-    if err.contains("exceeds ceiling") || err.contains("fee ceiling") || err.contains("50x") {
+    if err.contains("exceeds ceiling") || err.contains("fee ceiling") || err.contains("fee multiplier") || err.contains("50x") {
         "fee_ceiling"
     } else if err.contains("offer discovery http 503") || err.contains("session offer discovery") {
         "discovery_503"
@@ -321,6 +338,23 @@ pub fn reclaim_decision(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn session_mode_flag_and_eligibility() {
+        assert!(resolve_session_sdk(Some("sdk\n"), None));
+        assert!(!resolve_session_sdk(Some("cli"), Some("sdk")), "flag wins: rollback");
+        assert!(resolve_session_sdk(None, Some("sdk")));
+        assert!(!resolve_session_sdk(None, None), "default cli");
+        assert!(!resolve_session_sdk(Some("SDK"), None), "exact value only");
+        assert!(sdk_path_eligible(true, 74.58, false, 3.0));
+        assert!(sdk_path_eligible(true, 3.0, false, 3.0));
+        assert!(!sdk_path_eligible(true, 2.99, false, 3.0), "below-2/bootstrap never SDK");
+        assert!(!sdk_path_eligible(true, 0.85, true, 3.0), "low-balance never SDK");
+        assert!(!sdk_path_eligible(false, 74.58, false, 3.0));
+        assert_eq!(
+            classify_error("direct session open refused: chain fee multiplier 99.9x exceeds ceiling 85x", ""),
+            "fee_ceiling"
+        );
+    }
     #[test]
     fn error_classes() {
         assert_eq!(classify_error("open exceeds ceiling 50x", ""), "fee_ceiling");

@@ -51,7 +51,7 @@ export RUSTUP_HOME=$HOME/workspace/tools/rust/rustup
 export CARGO_HOME=$HOME/workspace/tools/rust/cargo
 export PATH=$CARGO_HOME/bin:$PATH
 cd ~/workspace/flop-testnet/rust-fleet
-cargo test --release                                   # 49 unit + 5 integration
+cargo test --release                                   # 83 unit + 5 integration
 cargo build --release                                  # glibc dynamic, 1.0 MB
 cargo build --release --target x86_64-unknown-linux-musl  # static-pie, 1.2 MB
 ```
@@ -400,3 +400,51 @@ channel scan (find-channel-by-tx), live-offer check, dashboard.py.
 Rollback: write node to state/reclaim_native_mode (instant, per
 agent), prev binary /opt/flop-rust/flop-fleetd.prev-phase3-node,
 shell rollback unchanged.
+
+## Funded SDK-direct session open, 85x (15 Dec 2026)
+
+`@flop-labs/cli` 0.12.1 calls SDK `runDirectSession` without
+`maxFeeMultiplierRaw`, so the SDK default 50x ceiling refuses opens
+above 50x with no CLI override. Funded agents (balance >=3, never
+low-balance/below-2) can instead use `run-session-sdk.mjs`, which
+builds the identical session object the CLI builds (miner, model,
+prompt, maxFlop, maxTokens 1536, maxDurationSeconds, via
+offer/force, endpoint, mailbox indexer, genesis-pinned
+`FlopClient.createWithKeypair` from the same keystore/password-env)
+plus `maxFeeMultiplierRaw = 85x` (user max; hard-capped in daemon
+validate + bridge; `0n` disable never used). Same wrapper
+(`run-settled-session.sh`, `SESSION_OPEN_MODE=sdk`), same
+session.json/last_session.json/known_channels recording, same
+Preopen classification.
+
+- Enable/rollback per agent, instant flag flip (read every cycle):
+  `echo sdk > <agent>/state/session_open_mode` /
+  `echo cli > <agent>/state/session_open_mode`
+  (env `FLOP_SESSION_MODE` fallback, flag wins, default cli).
+  Live: agent-01 + agent-06 = sdk; friends untouched (cli).
+- Ceiling gates: CLI path refuse >=49x; SDK path refuse >85x;
+  missing/stale multiplier refuses FAIL-CLOSED on every path
+  (previously fail-open, burning counted attempts on CLI ceiling
+  refusals). Bridge also re-reads chain
+  `transactionPayment.nextFeeMultiplier` fail-closed immediately
+  before open (SDK guard alone passes on undefined); exit 75 =
+  proven pre-open, no tx.
+- Attempt races fixed: funded recheck missing fee/mult now aborts
+  before counting (was proceed); low-balance branch got the ceiling
+  recheck it lacked; proven pre-open fee-ceiling refusal (no
+  channel) refunds the counted attempt. 24/day still binds real
+  attempts; count-before-wrapper preserved for crash safety.
+- Timeout-reserve (kvzuobai): funded reserve =
+  `max(1.2, 0.015016 * mult)` so post-escrow+fee free balance can
+  always pay a timeout reclaim at the current multiplier; identical
+  to plain 1.2 at <=79.9x, ~1.276 at 85x. Below-2 untouched.
+- Fee gate unchanged: fee_max 1.0, ratio 50%, escrow cap 2.5 (escrow
+  5 NOT adopted). At 83-85x the planning estimate
+  (0.0118*mult*1.02) exceeds 1.0, so opens require a fresh live fee
+  quote <=1.0; no coefficient fudging.
+- Below-2: no SDK/high-mult; reclaim wake threshold lower clamp
+  (3.5x floor) removed — it woke agents whose timeout fee already
+  exceeded their reclaim budget.
+- Tests: 83 unit + 5 integration pass; bridge `--dry-run` prints
+  constructed options (maxFeeMultiplierRaw=85000000000000000000)
+  and refuses escrow>2.5 / fee>1.0 / mult>85 / ratio violations.

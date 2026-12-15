@@ -42,8 +42,16 @@ if [ -z "${KEYSTORE:-}" ]; then
   KEYSTORE="${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}"
 fi
 PASSWORD_FILE="${PASSWORD_FILE:-$FLOP_DIR/keys/.password}"
-AGENT="${AGENT:-YOUR_WALLET_ADDRESS}"
+AGENT="${AGENT:-5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ}"
 VIA="${VIA:-offer}"
+# Session-open mode (15 Dec 2026): cli = official @flop-labs/cli
+# (SDK 50x default ceiling, daemon gates >=49x); sdk = funded-only
+# SDK-direct bridge run-session-sdk.mjs with maxFeeMultiplierRaw=85x
+# (user max, daemon gates >85x, bridge re-reads chain multiplier
+# fail-closed pre-open, exit 75 = proven pre-open/no tx). The daemon
+# sets this per agent from state/session_open_mode; default cli.
+SESSION_OPEN_MODE="${SESSION_OPEN_MODE:-cli}"
+SDK_BRIDGE="${SDK_BRIDGE:-$FLOP_DIR/run-session-sdk.mjs}"
 RPC="${RPC:-}"
 MAX_DURATION="${MAX_DURATION:-1200}"
 # Open-tx fee estimate: the loop passes the live fee quote. Default is
@@ -79,7 +87,7 @@ MAX_TOKENS="1536"
 DRY_RUN="${DRY_RUN:-0}"
 # Chain RPC for the CLI's channel open/settle reads. The network's own
 # wss://testnet.flop.network 429s ("Too many connections") from wowo's
-# shared Altare egress IP PLACE_YOUR_EGRESS_IP_HERE — verified 10 Dec 2026, and the
+# shared Altare egress IP 23.109.214.191 — verified 10 Dec 2026, and the
 # SDK retries a 429 forever, so the call hangs instead of failing.
 # PublicNode's public testnet RPC works from wowo (WS open 0.11s,
 # 27 peers). Callers (flop-loop.sh) pass RPC= explicitly; this default
@@ -93,7 +101,11 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 [ -n "${ENDPOINT:-}" ] || fail "ENDPOINT is required (https origin from the offer)"
 [ -n "${MAX_FLOP:-}" ] || fail "MAX_FLOP is required (escrow in FLOP; escrow = spend)"
 [ -n "${PROMPT:-}" ]   || fail "PROMPT is required (a real job, not a fake loop)"
-[ -x "$CLI" ]          || fail "CLI not found at $CLI"
+case "$SESSION_OPEN_MODE" in
+  cli) [ -x "$CLI" ] || fail "CLI not found at $CLI" ;;
+  sdk) [ -f "$SDK_BRIDGE" ] || fail "SDK bridge not found at $SDK_BRIDGE" ;;
+  *) fail "SESSION_OPEN_MODE must be cli or sdk, got: $SESSION_OPEN_MODE" ;;
+esac
 [ -f "$KEYSTORE" ]     || fail "keystore not found at $KEYSTORE"
 
 case "$ENDPOINT" in
@@ -118,6 +130,21 @@ PY
 # /api/session-offers params, and the loop validates picks on it too —
 # so the pick and the CLI's lookup finally read the same index.
 # Verified live 11 Dec: mailbox returns the same row shape as flopmesh.
+if [ "$SESSION_OPEN_MODE" = "sdk" ]; then
+  # Bridge reads the same env contract (MINER/MODEL/ENDPOINT/MAX_FLOP/
+  # PROMPT/VIA/RPC/MAX_DURATION/MAX_TOKENS/FEE_*/KEYSTORE/AGENT/
+  # FLOP_SESSION_PW) and prints the CLI-identical JSON shape.
+  CMD=(
+    env "FLOP_INDEXER_URL=https://mailbox.testnet.flop.network"
+        "FLOP_DIR=$FLOP_DIR" "KEYSTORE=$KEYSTORE" "AGENT=$AGENT"
+        "MINER=$MINER" "MODEL=$MODEL" "ENDPOINT=$ENDPOINT"
+        "MAX_FLOP=$MAX_FLOP" "VIA=$VIA" "RPC=$RPC"
+        "MAX_DURATION=$MAX_DURATION" "MAX_TOKENS=$MAX_TOKENS"
+        "FEE_ESTIMATE=$FEE_ESTIMATE" "FEE_MAX_FLOP=$FEE_MAX"
+        "ESCROW_CAP_FLOP=$ESCROW_CAP_FLOP" "SDK_MAX_MULT=${SDK_MAX_MULT:-85}"
+    node "$SDK_BRIDGE"
+  )
+else
 CMD=(
   env "FLOP_INDEXER_URL=https://mailbox.testnet.flop.network"
   "$CLI" --network testnet
@@ -130,6 +157,7 @@ CMD+=(
   --via "$VIA" --max-flop "$MAX_FLOP"
   --rpc-timeout 60000
 )
+fi
 # --max-duration is passed for EVERY via mode (Linh 9 Dec 2026,
 # AttestationStale): a channel opened with a tiny lifetime times out
 # before the miner can publish its evidence on-chain (~2-3 min for
@@ -137,8 +165,10 @@ CMD+=(
 # and the channel times out with no answer and no voucher. 600s is the
 # floor; 1200s is the wrapper default. For --via offer the CLI also
 # uses it to filter to offers whose maxDuration allows the channel.
-CMD+=( --max-duration "$MAX_DURATION" )
-CMD+=( --max-tokens "$MAX_TOKENS" --prompt "$PROMPT" --json )
+if [ "$SESSION_OPEN_MODE" != "sdk" ]; then
+  CMD+=( --max-duration "$MAX_DURATION" )
+  CMD+=( --max-tokens "$MAX_TOKENS" --prompt "$PROMPT" --json )
+fi
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "DRY RUN — nothing will be spent. Exact command:"
@@ -213,6 +243,8 @@ echo "Output dir: $OUT_DIR"
 # --- Run, capturing stdout to a file even if the CLI hangs post-settle ---
 export FLOP_SESSION_PW
 FLOP_SESSION_PW="$(cat "$PASSWORD_FILE")"
+# Bridge takes the prompt via env only (never argv/command.txt).
+[ "$SESSION_OPEN_MODE" = "sdk" ] && export PROMPT
 set +e
 timeout "$TIMEOUT_SECS" "${CMD[@]}" 2> "$OUT_DIR/session.stderr.log" | tee "$OUT_DIR/session.json"
 RUN_EXIT="${PIPESTATUS[0]}"

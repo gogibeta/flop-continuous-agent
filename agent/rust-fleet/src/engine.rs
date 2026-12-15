@@ -54,6 +54,7 @@ pub struct SpendCtx {
     pub ratio_floor: f64,
     pub target: f64,
     pub low: bool,
+    pub sdk_path: bool,
     pub attempts: u32,
     pub now: i64,
 }
@@ -769,6 +770,16 @@ impl Engine {
     /// is skipped this cycle. Staging/dry-run always scan (simulate
     /// must exercise the full path). Fee-dip wake cycles have a low
     /// fresh fee by construction, so they never skip.
+    /// Per-agent session-open mode: state/session_open_mode flag wins
+    /// over env FLOP_SESSION_MODE, default cli. Read every cycle so
+    /// rollout/rollback are flag flips (faucet_native_mode pattern).
+    pub fn session_sdk_mode(&self, agent: &AgentConfig) -> bool {
+        let flag = std::fs::read_to_string(agent.state_dir().join("session_open_mode")).ok();
+        session::resolve_session_sdk(
+            flag.as_deref(),
+            agent.env.get("FLOP_SESSION_MODE").map(|s| s.as_str()),
+        )
+    }
     fn spend_precheck_blocked(&self, st: &AgentState, now: i64) -> bool {
         if self.cfg.staging || self.cfg.dry_run || self.cfg.no_spend || !self.cfg.confirm_spend {
             return false;
@@ -787,11 +798,17 @@ impl Engine {
             Some(f) => f.fee,
             None => return true,
         };
-        if ceiling_refuse(&self.cfg.guards, self.fee_multiplier(now)) {
-            return true;
-        }
         let refill = st.get("mintfleet_refill_unlocked") == "true";
         let low = low_balance_eligible(st.cfg.low_balance_enabled, refill, balance);
+        let sdk_path = session::sdk_path_eligible(
+            self.session_sdk_mode(&st.cfg),
+            balance,
+            low,
+            self.cfg.guards.bootstrap_balance_below,
+        );
+        if ceiling_refuse_path(&self.cfg.guards, self.fee_multiplier(now), sdk_path) {
+            return true;
+        }
         let floor = escrow_floor(&self.cfg.guards, low);
         let reserve = effective_reserve(&self.cfg.guards, Some(balance));
         balance - fee - reserve < floor
@@ -973,9 +990,22 @@ impl Engine {
             None => return refuse(st, "no fresh live fee estimate"),
         };
         let fee = fee_snap.fee;
-        let reserve = effective_reserve(g, Some(balance));
         let refill = st.get("mintfleet_refill_unlocked") == "true";
         let low = low_balance_eligible(st.cfg.low_balance_enabled, refill, balance);
+        let mult = self.fee_multiplier(now);
+        let sdk_path = session::sdk_path_eligible(
+            self.session_sdk_mode(&st.cfg),
+            balance,
+            low,
+            g.bootstrap_balance_below,
+        );
+        // Funded reserve also covers a timeout reclaim at the current
+        // multiplier (kvzuobai); identical to plain reserve <=79.9x.
+        let reserve = if low {
+            effective_reserve(g, Some(balance))
+        } else {
+            funded_reserve(g, balance, mult)
+        };
         let floor = escrow_floor(g, low);
         let ratio = ratio_floor(g, floor, fee);
         let target = spend_target(g, balance, fee, reserve, ratio, low);
@@ -984,14 +1014,25 @@ impl Engine {
         st.log(
             "INFO",
             &format!(
-                "spend: balance={} reserve={} live_fee~{} source={} escrow_floor={} ratio_floor={:.6} low_balance={} attempts_today={}/{} escrow_cap={} spend_target={:.6}",
+                "spend: balance={} reserve={:.6} live_fee~{} source={} escrow_floor={} ratio_floor={:.6} low_balance={} attempts_today={}/{} escrow_cap={} spend_target={:.6} mult={} open_mode={}",
                 balance, reserve, esc6(fee), fee_snap.source, floor, ratio, low as u8,
-                attempts.count, g.max_attempts_per_day, g.escrow_cap, target
+                attempts.count, g.max_attempts_per_day, g.escrow_cap, target,
+                mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()),
+                if sdk_path { "sdk85" } else { "cli49" }
             ),
             now,
         );
-        if ceiling_refuse(g, self.fee_multiplier(now)) {
-            return refuse(st, "fee multiplier >= CLI ceiling");
+        if ceiling_refuse_path(g, mult, sdk_path) {
+            return refuse(
+                st,
+                if mult.is_none() {
+                    "fee multiplier unknown/stale (fail-closed, no attempt burned)"
+                } else if sdk_path {
+                    "fee multiplier > 85x SDK ceiling (user max)"
+                } else {
+                    "fee multiplier >= CLI ceiling"
+                },
+            );
         }
         let ctx = SpendCtx {
             balance,
@@ -1001,6 +1042,7 @@ impl Engine {
             ratio_floor: ratio,
             target,
             low,
+            sdk_path,
             attempts: attempts.count,
             now,
         };
@@ -1162,6 +1204,7 @@ impl Engine {
                 via: "offer".into(),
                 rpc: self.cfg.rpc_url.clone(),
                 prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
+                sdk_path: ctx.sdk_path,
             };
             if let Some(d) = self.try_session(st, ctx, req) {
                 return Some(d);
@@ -1247,6 +1290,7 @@ impl Engine {
             via: "force".into(),
             rpc: if pick.rpc.is_empty() { self.cfg.rpc_url.clone() } else { pick.rpc.clone() },
             prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
+                sdk_path: ctx.sdk_path,
         };
         let d = self.try_session(st, ctx, req);
         if d.is_none() {
@@ -1353,6 +1397,7 @@ impl Engine {
                 via: "offer".into(),
                 rpc: self.cfg.rpc_url.clone(),
                 prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
+                sdk_path: ctx.sdk_path,
             };
             if let Some(d) = self.try_session(st, ctx, req) {
                 return Some(d);
@@ -1369,13 +1414,22 @@ impl Engine {
     fn try_session(&self, st: &AgentState, ctx: &SpendCtx, mut req: SessionRequest) -> Option<String> {
         let g = &self.cfg.guards;
         let recheck = self.fee_recheck_snapshot(now_epoch());
+        // Fail-closed recheck (15 Dec race fixes): a missing fresh fee
+        // or missing/stale multiplier aborts BEFORE the attempt is
+        // counted, on every path. Low-balance also gets the ceiling
+        // recheck it previously lacked; funded no longer proceeds when
+        // the recheck source is down.
+        let mult_now = self.fee_multiplier(now_epoch());
         let abort = if ctx.low {
             low_recheck_abort(g, recheck.as_ref().map(|r| r.fee), req.escrow, ctx.balance, ctx.reserve)
+                || ceiling_refuse_path(g, mult_now, false)
         } else {
             match &recheck {
-                None => false, // funded proceeds when sniper down (master)
+                None => true,
                 Some(r) => {
-                    r.fee > g.fee_max || ceiling_refuse(g, self.fee_multiplier(now_epoch()))
+                    fee_too_high(g, req.escrow, Some(r.fee))
+                        || ceiling_refuse_path(g, mult_now, ctx.sdk_path)
+                        || ctx.balance - req.escrow - r.fee < funded_reserve(g, ctx.balance, mult_now)
                 }
             }
         };
@@ -1462,8 +1516,9 @@ impl Engine {
         st.log(
             "INFO",
             &format!(
-                "spend: CONFIRMED {} escrow={:.6} fee~{:.6} miner={} model={} duration={} via={}",
-                req.label, req.escrow, req.fee_estimate, req.miner, req.model, req.duration, req.via
+                "spend: CONFIRMED {} escrow={:.6} fee~{:.6} miner={} model={} duration={} via={} open_mode={}",
+                req.label, req.escrow, req.fee_estimate, req.miner, req.model, req.duration, req.via,
+                if req.sdk_path { "sdk85" } else { "cli49" }
             ),
             now,
         );
@@ -1476,6 +1531,11 @@ impl Engine {
             .unwrap_or_else(|| st.cfg.base_dir.join("run-settled-session.sh").display().to_string());
         let mut env: BTreeMap<String, String> = BTreeMap::new();
         env.insert("CONFIRM_SPEND".into(), "yes".into());
+        env.insert(
+            "SESSION_OPEN_MODE".into(),
+            if req.sdk_path { "sdk".into() } else { "cli".into() },
+        );
+        env.insert("SDK_MAX_MULT".into(), g.sdk_ceiling_mult_refuse.to_string());
         env.insert("VIA".into(), req.via.clone());
         env.insert("FLOP_DIR".into(), st.cfg.base_dir.display().to_string());
         env.insert("AGENT".into(), st.cfg.address.clone());
@@ -1551,6 +1611,20 @@ impl Engine {
                 let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
                 if ec == "no_live_offer" || ec == "nonce_used" {
                     st.cool_miner(&req.miner, g.preopen_cool_mins, now2);
+                }
+                // Proven pre-open fee-ceiling refusal (no channel, no
+                // tx): the multiplier moved between recheck and open.
+                // Refund the counted attempt — 24/day binds real
+                // attempts, not ceiling races.
+                if ec == "fee_ceiling"
+                    && last.get("channel").and_then(|v| v.as_str()).unwrap_or("").is_empty()
+                    && st.refund_attempt(now)
+                {
+                    st.log(
+                        "INFO",
+                        "spend: fee-ceiling pre-open refusal proven (no channel) — attempt refunded",
+                        now2,
+                    );
                 }
             }
             Outcome::Unknown => {}
@@ -2275,15 +2349,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, attempts: 0, now: 0 };
+            ratio_floor: 0.88, target: 2.5, low: false, sdk_path: false, attempts: 0, now: 0 };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, attempts: 0, now: 0 };
+            ratio_floor: 0.5, target: 0.5, low: true, sdk_path: false, attempts: 0, now: 0 };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, attempts: 0, now: 0 };
+            ratio_floor: 0.54, target: 0.54, low: true, sdk_path: false, attempts: 0, now: 0 };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides

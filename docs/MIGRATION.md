@@ -141,7 +141,10 @@ restore the step-1 backup archive. Re-migrate anytime with
 
 ## Notes
 
-- Session open still uses the official Node CLI (bridge); faucet
+- Session open uses the official Node CLI by default; funded
+  agents can opt into the SDK-direct bridge (`run-session-sdk.mjs`,
+  `maxFeeMultiplierRaw=85x`) via `state/session_open_mode` = `sdk`
+  (write `cli` for instant rollback). Faucet
   signing and reclaim construction are native Rust. Reclaim live
   submit stays `shadow` until a fee dip proves it — flip
   `state/reclaim_native_mode` to `native` per agent when ready,
