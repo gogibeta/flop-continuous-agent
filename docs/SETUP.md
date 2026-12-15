@@ -23,7 +23,7 @@ bash setup.sh
 | `AGENT_NN_KEYSTORE_FILE` + `AGENT_NN_PASSWORD` | Import an existing wallet per agent, or leave empty to generate a fresh ed25519 wallet (random password, mode 600). |
 | `PROXIES` / `PROXIES_FILE` | Optional, faucet-claim only, `user:pass@host:port` per line, no scheme. |
 | `FLOP_RPC_URL` | Default PublicNode testnet RPC. |
-| Guards | `MAX_SPENDS_PER_DAY=24`, `SPEND_MAX_ESCROW_FLOP=2.5`, `MIN_FREE_RESERVE_FLOP=1.2`, `FEE_MAX_FLOP=1.0` — proven live values, hard-bounded in code. |
+| Guards | `MAX_SPENDS_PER_DAY=24`, `SPEND_MAX_ESCROW_FLOP=2.5` default, `AGENT_NN_ESCROW_CAP_FLOP` per-agent override (<=5, effective only on funded SDK path), `MIN_FREE_RESERVE_FLOP=1.2`, `FEE_MAX_FLOP=1.0` — hard-bounded in code. Escrow sizing is adaptive: identified compute value (catalog paid-rate x token Gn) +2.5%, bounded by cap/affordability/live-min buffer; a regime detector from own settled voucher deltas collapses sizing to measured value if vouchers stop equalling escrow. Chosen escrow + reason logged per session (`sizing=adaptive[...]`). |
 
 `.env` is gitignored. Never commit it.
 
