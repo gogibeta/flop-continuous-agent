@@ -33,7 +33,10 @@ watchdog in tmux. From then on everything is automatic:
   settle a first session via the low-balance path, and unlock
   refills (`max(10, 2x settled spend)`, cap 1000/day).
 - **Earning**: sessions only inside the guards — max 24 attempts/day,
-  escrow cap 2.5 FLOP, reserve 1.2, open-fee cap 1.0, fee <=50% of
+  per-agent escrow cap 2.5 FLOP default (funded SDK agents may be
+  configured to 5; adaptive sizing identifies compute value from
+  network paid-rate x token Gn, +2.5% margin, bounded by cap),
+  reserve 1.2, open-fee cap 1.0, fee <=50% of
   escrow, refuse before burning an attempt at >=49x fee multiplier
   on the CLI path (CLI refuses opens above 50x) or >85x on the
   funded SDK-direct path (below), miner != agent always.
@@ -46,7 +49,7 @@ watchdog in tmux. From then on everything is automatic:
   never used). Enable per agent: `echo sdk > <agent>/state/session_open_mode`
   (env `FLOP_SESSION_MODE=sdk` also works; flag wins). Rollback is
   instant: `echo cli > <agent>/state/session_open_mode`. All other
-  guards unchanged (escrow cap 2.5, fee cap 1.0, fee <=50% escrow,
+  guards unchanged (per-agent escrow cap, fee cap 1.0, fee <=50% escrow,
   reserve 1.2 — raised to cover a timeout reclaim at the current
   multiplier when that exceeds 1.2). Missing/stale multiplier data
   refuses fail-closed on every path; a proven pre-open ceiling
@@ -80,11 +83,14 @@ watchdog in tmux. From then on everything is automatic:
 
 ## Guards (compiled defaults, env-overridable within hard bounds)
 
-24 attempts/day/agent, escrow cap 2.5, reserve 1.2 (0.05 while
+24 attempts/day/agent, per-agent escrow cap 2.5 default (<=5 only
+effective on funded SDK path; CLI/low-balance hard-cap 2.5),
+adaptive escrow sizing (identified compute value +2.5%, regime
+detector from own voucher deltas), reserve 1.2 (0.05 while
 balance <3), fee cap 1.0, fee <=50% escrow, >=49x multiplier refuse
 pre-attempt on CLI path / >85x on funded SDK path (fail-closed on
 missing multiplier), low-balance floor 0.5 (miner receives 85% = 0.425,
 the refill-unlock gate), 3-fail 30-min pause, miner blacklist,
 capacity gate, max 5 concurrent sessions fleet-wide, faucet pace
->=30s. The daemon hard-refuses attempts >24, escrow cap >2.5,
-fee cap >1.0.
+>=30s. The daemon hard-refuses attempts >24, per-agent escrow
+cap >5, fee cap >1.0.
