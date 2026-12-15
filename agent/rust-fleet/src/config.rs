@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Guards {
     pub max_attempts_per_day: u32, // 24
-    pub escrow_cap: f64,           // 2.5
+    pub escrow_cap: f64,           // fleet default 2.5; per-agent override <=5.0 (funded SDK only effective >2.5)
     pub reserve: f64,              // 1.2 (effective 0.05 while balance < 3)
     pub bootstrap_reserve: f64,    // 0.05
     pub bootstrap_balance_below: f64, // 3.0
@@ -145,8 +145,8 @@ impl Guards {
                 self.max_attempts_per_day
             ));
         }
-        if !(0.5..=2.5).contains(&self.escrow_cap) {
-            errs.push(format!("escrow_cap {} outside 0.5..=2.5", self.escrow_cap));
+        if !(0.5..=5.0).contains(&self.escrow_cap) {
+            errs.push(format!("escrow_cap {} outside 0.5..=5.0", self.escrow_cap));
         }
         if self.sdk_ceiling_mult_refuse <= 0.0 || self.sdk_ceiling_mult_refuse > 85.0 {
             errs.push(format!(
@@ -176,6 +176,12 @@ pub struct AgentConfig {
     pub keystore: PathBuf,
     pub password_file: PathBuf,
     pub low_balance_enabled: bool,
+    /// Per-agent escrow cap from this agent's own run-loop.sh
+    /// SPEND_MAX_ESCROW_FLOP (never the daemon process env, so one
+    /// funded agent's 5.0 cannot leak fleet-wide). Default 2.5;
+    /// values outside 0.5..=5.0 fall back to 2.5. Effective cap
+    /// above 2.5 only on the funded SDK path (guards::effective_escrow_cap).
+    pub escrow_cap: f64,
     pub env: BTreeMap<String, String>,
 }
 impl AgentConfig {
@@ -222,6 +228,14 @@ impl FleetConfig {
     /// if a fleet address ever appears in catalog/mailbox/live-pick data.
     pub fn is_fleet_address(&self, addr: &str) -> bool {
         !addr.is_empty() && self.agents.iter().any(|a| a.address == addr)
+    }
+    /// Guards for one agent: fleet guards with that agent's own
+    /// escrow cap. Every spend path must use this (not cfg.guards
+    /// directly) so agent-01/06 at 5.0 never raise friends' 2.5.
+    pub fn guards_for(&self, agent: &AgentConfig) -> Guards {
+        let mut g = self.guards.clone();
+        g.escrow_cap = agent.escrow_cap;
+        g
     }
     pub fn registry_path(&self) -> PathBuf {
         self.root.join("flop-fleet-miner-inuse.json")
@@ -303,9 +317,18 @@ pub fn parse_env_exports(text: &str) -> BTreeMap<String, String> {
 pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, String>) -> AgentConfig {
     let base_dir = FleetConfig::agent_dir(root, num);
     let mut env = BTreeMap::new();
+    let mut run_loop_env = BTreeMap::new();
     if let Ok(text) = std::fs::read_to_string(base_dir.join("run-loop.sh")) {
-        env.extend(parse_env_exports(&text));
+        run_loop_env = parse_env_exports(&text);
+        env.extend(run_loop_env.clone());
     }
+    // Per-agent cap: run-loop.sh only. Process env is merged into
+    // env below for other keys, but must never set every agent's cap.
+    let escrow_cap = run_loop_env
+        .get("SPEND_MAX_ESCROW_FLOP")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| (0.5..=5.0).contains(v))
+        .unwrap_or(2.5);
     // Process env wins over run-loop exports, as in shell.
     for (k, v) in process_env {
         env.insert(k.clone(), v.clone());
@@ -366,6 +389,7 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
         keystore,
         password_file,
         low_balance_enabled,
+        escrow_cap,
         env,
     }
 }
@@ -425,6 +449,24 @@ mod tests {
         assert!(!c.spend_allowed());
     }
     #[test]
+    fn per_agent_escrow_cap_from_run_loop_only() {
+        let root = std::env::temp_dir().join(format!("flop-cap-test-{}", std::process::id()));
+        for (num, cap) in [(1u32, "5.0"), (2, "2.5"), (6, "5"), (7, "9")] {
+            let dir = FleetConfig::agent_dir(&root, num);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("run-loop.sh"), format!("export SPEND_MAX_ESCROW_FLOP={}\n", cap)).unwrap();
+        }
+        // Process env trying to set 5 fleet-wide must be ignored for caps.
+        let mut proc = BTreeMap::new();
+        proc.insert("SPEND_MAX_ESCROW_FLOP".to_string(), "5.0".to_string());
+        assert_eq!(discover_agent(&root, 1, &proc).escrow_cap, 5.0);
+        assert_eq!(discover_agent(&root, 2, &proc).escrow_cap, 2.5);
+        assert_eq!(discover_agent(&root, 6, &proc).escrow_cap, 5.0);
+        assert_eq!(discover_agent(&root, 7, &proc).escrow_cap, 2.5, "out-of-range falls back");
+        assert_eq!(discover_agent(&root, 3, &proc).escrow_cap, 2.5, "missing run-loop defaults");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
     fn fleet_address_excluded_as_miner() {
         let mk = |num: u32, address: &str| AgentConfig {
             num,
@@ -434,6 +476,7 @@ mod tests {
             keystore: PathBuf::new(),
             password_file: PathBuf::new(),
             low_balance_enabled: false,
+            escrow_cap: 2.5,
             env: BTreeMap::new(),
         };
         let c = FleetConfig {
