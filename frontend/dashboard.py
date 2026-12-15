@@ -255,7 +255,7 @@ Explorer: <a href="{esc(st.get('explorer', ''))}">{esc(st.get('explorer', ''))}<
 
 <div class="card"><h2>Spend / vouchers</h2>
 <p>Last spend decision: <b>{esc(spend)}</b></p>
-<p class="muted">Full-auto, max 24 voucher sessions per day. Catalog 14B pick first, then live-pick 4b force if escrow ≤ 2.5 FLOP, else cheapest flopmesh offer ≤ 2.5 FLOP (preferring escrow ≥ 0.6, the refill-safe floor). Balance must cover escrow + fee + 1.2 FLOP reserve.</p></div>
+<p class="muted">Full-auto, max 24 voucher sessions per day. Catalog 14B pick first, then live-pick 4b force within the per-agent escrow cap (2.5 FLOP default; funded SDK agents may be configured to 5, adaptive sizing), else cheapest flopmesh offer within cap (preferring escrow ≥ 0.6, the refill-safe floor). Balance must cover escrow + fee + 1.2 FLOP reserve.</p></div>
 </div>
 
 <div class="card"><h2>Cheapest offers at or under the cap</h2>
