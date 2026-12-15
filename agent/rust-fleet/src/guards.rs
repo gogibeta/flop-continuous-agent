@@ -58,6 +58,14 @@ pub fn funded_reserve(g: &Guards, balance: f64, mult: Option<f64>) -> f64 {
         None => base, // ceiling gate fail-closes on None before spend
     }
 }
+/// Effective escrow cap for a spend path: a configured cap above
+/// the fleet default 2.5 is honoured ONLY on the funded SDK-direct
+/// path (agent-01/06, user-approved 16 Dec 2026). CLI/low-balance
+/// paths stay capped at 2.5 even if run-loop.sh says 5, so a friend
+/// can never inherit the funded cap by config copy-paste.
+pub fn effective_escrow_cap(configured: f64, sdk_path: bool) -> f64 {
+    if sdk_path { configured.min(5.0) } else { configured.min(2.5) }
+}
 pub fn ratio_floor(g: &Guards, floor: f64, fee: f64) -> f64 {
     floor.max(fee / g.fee_ratio_max)
 }
@@ -143,6 +151,133 @@ pub fn spend_covered(
         Some(bal) => floor <= escrow && escrow <= g.escrow_cap && bal >= escrow + fee + reserve,
     }
 }
+
+/// Adaptive escrow sizing (16 Dec 2026, user direction: smart
+/// automatic from the network, +2-3% extra, not blind fixed cap).
+///
+/// Research basis (docs/MISTAKES #67): two voucher regimes.
+/// A (observed now): voucher = escrow (10 settles x 2.5 = +25.00),
+/// so escrow should reach the identified compute value. B
+/// (announced): voucher = min(escrow, Gn x fixed price); escrow
+/// above compute value buys nothing. No network field publishes
+/// the voucher price; the best live proxy is catalog
+/// settledMinerPaid/settledGn per miner (16 Dec median 1.74e-4
+/// FLOP/Gn, p25 1.23e-4, p75 2.59e-4 across 14B miners), clamped
+/// to that interquartile range so one miner's history cannot
+/// distort sizing. Session Gn is token-based: ~2 GFLOP/token per
+/// 1B params (14B ~= 28-30 Gn/token) x (prompt + max_tokens).
+/// Identified value for our 14B session ~= 87.8k Gn x 1.74e-4
+/// ~= 15.3 FLOP, so sizing saturates at the 5.0 funded ceiling;
+/// smaller models size below it (4B ~= 4.5, 1.7B ~= 1.9). The
+/// +2.5% margin applies to identified value AND as an acceptance
+/// buffer over the miner's live minEscrow (offer staleness),
+/// never above the per-agent cap. A regime detector fed by our
+/// own settled voucher deltas overrides identified value with
+/// the measured voucher value if ratio delta/escrow < 0.9
+/// (regime B detected), so sizing collapses to measured value
+/// +2.5% instead of overpaying.
+pub const NETWORK_PAID_PER_GN_MEDIAN: f64 = 1.74e-4;
+pub const NETWORK_PAID_PER_GN_P25: f64 = 1.23e-4;
+pub const NETWORK_PAID_PER_GN_P75: f64 = 2.59e-4;
+pub const SIZING_MARGIN: f64 = 1.025;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EscrowSizing {
+    pub escrow: f64,
+    pub identified_value: f64,
+    pub gn: f64,
+    pub paid_per_gn: f64,
+    pub reason: String,
+}
+
+/// Model size in billions from slug ("qwen/qwen3-14b" -> 14,
+/// "qwen3-1.7b" -> 1.7). None when unparseable.
+pub fn model_params_b(slug: &str) -> Option<f64> {
+    let s = slug.to_lowercase();
+    let bytes = s.as_bytes();
+    let mut best: Option<f64> = None;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'b' && i > 0 && (bytes[i - 1].is_ascii_digit()) {
+            // walk back over digits and one dot
+            let mut j = i;
+            let mut dot = false;
+            while j > 0 {
+                let c = bytes[j - 1];
+                if c.is_ascii_digit() {
+                    j -= 1;
+                } else if c == b'.' && !dot && j >= 2 && bytes[j - 2].is_ascii_digit() {
+                    dot = true;
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+            if let Ok(v) = s[j..i].parse::<f64>() {
+                if v > 0.0 && v <= 500.0 {
+                    best = Some(v);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Funded adaptive escrow. Caller guarantees not low-balance.
+/// Bounds: [max(floor, ratio_floor, live_min), min(cap,
+/// balance-fee-reserve)]; when affordability cannot cover the
+/// ratio floor, returns the ratio floor so the candidate skips
+/// honestly under spend_covered (spend_target parity).
+#[allow(clippy::too_many_arguments)]
+pub fn adaptive_escrow(
+    g: &Guards,
+    balance: f64,
+    fee: f64,
+    reserve: f64,
+    ratio_floor: f64,
+    live_min: f64,
+    model_slug: &str,
+    prompt_tokens: f64,
+    paid_per_gn: Option<f64>,
+    regime_ratio: Option<f64>,
+    measured_value: Option<f64>,
+) -> EscrowSizing {
+    let params = model_params_b(model_slug).unwrap_or(14.0);
+    let tokens = prompt_tokens.max(0.0) + g.max_tokens as f64;
+    let gn = 2.0 * params * tokens;
+    let rate = paid_per_gn
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(NETWORK_PAID_PER_GN_MEDIAN)
+        .clamp(NETWORK_PAID_PER_GN_P25, NETWORK_PAID_PER_GN_P75);
+    let network_value = gn * rate;
+    let (identified, regime) = match (regime_ratio, measured_value) {
+        (Some(r), Some(v)) if r < 0.9 && v > 0.0 => (v, "measured-regime-B"),
+        (Some(r), _) if r >= 0.9 => (network_value, "voucher=escrow"),
+        _ => (network_value, "network-value"),
+    };
+    let affordable = balance - fee - reserve;
+    let ceiling = g.escrow_cap.min(affordable);
+    let desired = (identified * SIZING_MARGIN)
+        .max(live_min * SIZING_MARGIN)
+        .max(ratio_floor)
+        .max(g.funded_floor);
+    let escrow = if ceiling >= ratio_floor {
+        desired.min(ceiling).max(live_min.min(ceiling))
+    } else {
+        ratio_floor
+    };
+    EscrowSizing {
+        escrow,
+        identified_value: identified,
+        gn,
+        paid_per_gn: rate,
+        reason: format!(
+            "adaptive[{} model={} params={}B tokens={:.0} gn={:.0} rate={:.3e} identified={:.3} +2.5% live_min={:.3} cap={} ceiling={:.3} -> escrow={:.6}]",
+            regime, model_slug, params, tokens, gn, rate, identified, live_min,
+            g.escrow_cap, ceiling, escrow
+        ),
+    }
+}
+
 pub fn session_duration(g: &Guards, offer_duration: Option<f64>) -> u32 {
     let d = offer_duration.map(|v| v as i64).unwrap_or(1200);
     d.clamp(g.duration_min as i64, g.duration_max as i64) as u32
@@ -494,6 +629,42 @@ mod tests {
         assert!(!spend_covered(&g(), Some(0.85), 0.6, 0.21, 0.05, 0.5));
         assert!(!spend_covered(&g(), None, 0.6, 0.09, 0.05, 0.5));
         assert!(!spend_covered(&g(), Some(99.0), 2.51, 0.09, 1.2, 0.6));
+        // Per-agent cap 5: effective only on funded SDK path.
+        assert_eq!(effective_escrow_cap(5.0, true), 5.0);
+        assert_eq!(effective_escrow_cap(5.0, false), 2.5);
+        assert_eq!(effective_escrow_cap(2.5, true), 2.5);
+        let mut g5 = g(); g5.escrow_cap = effective_escrow_cap(5.0, true);
+        assert_eq!(spend_target(&g5, 74.58, 0.56, 1.2, 1.12, false), 5.0);
+        assert!(spend_covered(&g5, Some(74.58), 5.0, 0.56, 1.2, 0.6));
+        assert!(!spend_covered(&g5, Some(74.58), 5.01, 0.56, 1.2, 0.6));
+        // Adaptive sizing: 14B identified ~15.3 saturates at cap 5;
+        // 4B sizes below cap; 1.7B lower; live_min buffer; regime B
+        // measured value collapses sizing; affordability binds.
+        assert_eq!(model_params_b("qwen/qwen3-14b"), Some(14.0));
+        assert_eq!(model_params_b("qwen/qwen3-1.7b"), Some(1.7));
+        assert_eq!(model_params_b("unknown"), None);
+        let s = adaptive_escrow(&g5, 74.58, 0.56, 1.28, 1.12, 0.85, "qwen/qwen3-14b", 1600.0, None, None, None);
+        assert_eq!(s.escrow, 5.0);
+        assert!(s.identified_value > 14.0 && s.identified_value < 17.0, "{}", s.reason);
+        let s4 = adaptive_escrow(&g5, 74.58, 0.56, 1.28, 1.12, 0.85, "qwen/qwen3-4b", 1600.0, None, None, None);
+        assert!(s4.escrow > 4.3 && s4.escrow < 4.7, "{}", s4.reason);
+        let s17 = adaptive_escrow(&g5, 74.58, 0.56, 1.28, 1.12, 0.5, "qwen/qwen3-1.7b", 1600.0, None, None, None);
+        assert!(s17.escrow > 1.7 && s17.escrow < 2.1, "{}", s17.reason);
+        // CLI cap 2.5 bounds adaptive too (friends funded path)
+        let sc = adaptive_escrow(&g(), 74.58, 0.56, 1.2, 1.12, 0.85, "qwen/qwen3-14b", 1600.0, None, None, None);
+        assert_eq!(sc.escrow, 2.5);
+        // live_min near cap: buffer cannot exceed cap, escrow = cap
+        let sl = adaptive_escrow(&g5, 74.58, 0.56, 1.28, 1.12, 4.95, "qwen/qwen3-1.7b", 1600.0, None, None, None);
+        assert_eq!(sl.escrow, 5.0);
+        // regime B measured value 0.9 -> escrow ~0.9225 (above live_min buffer)
+        let sb = adaptive_escrow(&g5, 74.58, 0.1, 1.2, 0.6, 0.5, "qwen/qwen3-14b", 1600.0, None, Some(0.36), Some(0.9));
+        assert!((sb.escrow - 0.9225).abs() < 1e-9, "{}", sb.reason);
+        // affordability: balance 3.79 fee 0.44 reserve 1.2 -> ceiling 2.15
+        let sa = adaptive_escrow(&g5, 3.79, 0.44, 1.2, 0.88, 0.85, "qwen/qwen3-14b", 1600.0, None, None, None);
+        assert!((sa.escrow - 2.15).abs() < 1e-9, "{}", sa.reason);
+        // per-miner rate clamped to IQR
+        let sr = adaptive_escrow(&g5, 74.58, 0.56, 1.28, 1.12, 0.85, "qwen/qwen3-14b", 1600.0, Some(9.9), None, None);
+        assert_eq!(sr.paid_per_gn, NETWORK_PAID_PER_GN_P75);
     }
     #[test]
     fn attempts_rollover_and_pause() {
