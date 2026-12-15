@@ -1893,6 +1893,7 @@ mod tests {
             keystore: base.join("keys/agent.json"),
             password_file: base.join("keys/.password"),
             low_balance_enabled: false,
+            escrow_cap: 2.5,
             env: BTreeMap::new(),
         }
     }
