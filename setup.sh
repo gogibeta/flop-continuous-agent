@@ -124,6 +124,10 @@ for N in $(seq 1 "$AGENT_COUNT"); do
   mkdir -p "$D/keys" "$D/state" "$D/logs" "$D/sessions" "$D/dashboard"
   chmod 700 "$D/keys"
   KS="$D/keys/agent-$NN.json"; PW_FILE="$D/keys/.password"
+  eval "CAP_IN=\${AGENT_${NN}_ESCROW_CAP_FLOP:-}"
+  AGENT_CAP="${CAP_IN:-${SPEND_MAX_ESCROW_FLOP:-2.5}}"
+  python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0.5 <= v <= 5.0 else 1)" "$AGENT_CAP" \
+    || die "AGENT_${NN}_ESCROW_CAP_FLOP must be 0.5-5.0, got $AGENT_CAP"
   eval "KS_IN=\${AGENT_${NN}_KEYSTORE_FILE:-}"
   eval "PW_IN=\${AGENT_${NN}_PASSWORD:-}"
 
@@ -195,7 +199,7 @@ export PASSWORD_FILE=$PW_FILE
 export CLI=$A1/cli/node_modules/.bin/flop
 export CONFIRM_SPEND=${CONFIRM_SPEND:-yes}
 export MAX_SPENDS_PER_DAY=${MAX_SPENDS_PER_DAY:-24}
-export SPEND_MAX_ESCROW_FLOP=${SPEND_MAX_ESCROW_FLOP:-2.5}
+export SPEND_MAX_ESCROW_FLOP=$AGENT_CAP
 export MIN_FREE_RESERVE_FLOP=${MIN_FREE_RESERVE_FLOP:-1.2}
 export FEE_MAX_FLOP=${FEE_MAX_FLOP:-1.0}
 export FLOP_RPC_URL=$FLOP_RPC_URL
@@ -271,7 +275,7 @@ cat <<EOF
 Done. The fleet is running automatically:
   - faucet claims (native Rust signing, proxy rotation if configured)
   - fee-dip sniper + voucher sessions inside the guards
-    (max ${MAX_SPENDS_PER_DAY:-24}/day, escrow cap ${SPEND_MAX_ESCROW_FLOP:-2.5}, reserve ${MIN_FREE_RESERVE_FLOP:-1.2})
+    (max ${MAX_SPENDS_PER_DAY:-24}/day, escrow cap ${SPEND_MAX_ESCROW_FLOP:-2.5} default / per-agent override, reserve ${MIN_FREE_RESERVE_FLOP:-1.2})
   - reclaim, watchdog revival, dashboard
 Dashboard: http://127.0.0.1:$DASHBOARD_PORT/  (user: flop)
 Public port $DASHBOARD_PUBLIC_PORT — put your domain/reverse-proxy in front.
