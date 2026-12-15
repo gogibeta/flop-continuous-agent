@@ -29,6 +29,9 @@ pub struct Candidate {
     pub recent_paid_at: Option<f64>,
     pub capacity_free_slots: Option<f64>,
     pub capacity_fits: Option<bool>,
+    /// Catalog settledMinerPaid/settledGn for this miner (FLOP/Gn),
+    /// adaptive escrow sizing input; None = network median.
+    pub paid_per_gn: Option<f64>,
     pub blacklisted: bool,
     pub active: Option<bool>,
 }
@@ -81,12 +84,22 @@ pub fn merge_candidates(
     let mut miner_endpoint: BTreeMap<String, String> = BTreeMap::new();
     let mut miner_slug: BTreeMap<String, String> = BTreeMap::new();
     let mut hash_slug: BTreeMap<String, String> = BTreeMap::new();
+    let mut miner_paid_per_gn: BTreeMap<String, f64> = BTreeMap::new();
     // Catalog endpoints first (broadest discovery).
     if let Some(cm) = catalog_miners {
         for c in rows_of(cm) {
             let miner = s(c.get("account"));
             if miner.is_empty() {
                 continue;
+            }
+            if let Some(rel) = c.get("reliability") {
+                let paid = rel.get("settledMinerPaid").and_then(flop_amount);
+                let gn = rel.get("settledGn").and_then(json_f64);
+                if let (Some(paid), Some(gn)) = (paid, gn) {
+                    if paid > 0.0 && gn > 0.0 {
+                        miner_paid_per_gn.insert(miner.clone(), paid / gn);
+                    }
+                }
             }
             let model = s(c.get("model"));
             let hash = s(c.get("modelHash"));
@@ -231,6 +244,7 @@ pub fn merge_candidates(
                 .or_else(|| o.get("capacityFits").and_then(|v| v.as_bool())),
             blacklisted: false,
             active: None,
+            paid_per_gn: miner_paid_per_gn.get(&miner).copied(),
         };
         if cand.min_escrow <= 0.0 || cand.min_escrow > cap || cand.max_duration < 600 {
             // Master drops on snapshot terms before enrich; mailbox terms
