@@ -20,7 +20,7 @@ nonces. Written for a human or an AI agent following step by step.
 | Processes | 25 tmux (10 loops + 10 faucet + sniper + watchdog + 2 dash + tailscale) | 5 tmux (`flop-rust`, `flop-dash`, `flop-dash-pub`, `flop-watchdog`, tailscaled) |
 | Faucet signing | Node script per shot | native Rust (Node fallback kept) |
 | CPU / RAM (10 agents) | ~1.23 vCPU, ~1.7 GB | ~0.3-0.5 vCPU, ~200 MB |
-| Guards | 24/day, escrow cap 2.5, reserve 1.2, fee cap 1.0 | **identical, hard-bounded in code** |
+| Guards | 24/day, per-agent escrow cap 2.5 default (<=5 funded SDK only), reserve 1.2, fee cap 1.0 | **identical, hard-bounded in code** |
 
 ## Step 0 — Prerequisites
 
@@ -150,6 +150,6 @@ restore the step-1 backup archive. Re-migrate anytime with
   `state/reclaim_native_mode` to `native` per agent when ready,
   or write `node` to any mode flag for instant per-agent rollback.
 - Guards are identical and hard-bounded: attempts >24, escrow
-  cap >2.5 or fee cap >1.0 are refused by the daemon.
+  per-agent cap >5 or fee cap >1.0 are refused by the daemon.
 - Multi-wallet: >1 wallet only for distinct real people;
   common-control wallets are scored as one participant.
