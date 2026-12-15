@@ -56,8 +56,17 @@ Dry test without touching a live system:
   first settled session (miner receives >=0.425, escrow >=0.5)
   unlocks refill `max(10, 2x settled)`, cap 1000/day, 24h cooldown.
   Queue-busy/429 responses are normal; nonce rules are handled.
-- Fees: spends refuse at >=49x multiplier / fee >1.0 without
-  burning attempts. Low-balance wallets wake at fee <=0.24.
+- Fees: spends refuse at >=49x multiplier (CLI path) / >85x
+  (funded SDK-direct path) / fee >1.0 without burning attempts;
+  missing multiplier data refuses fail-closed. Low-balance wallets
+  wake at fee <=0.24 and always stay on the CLI path.
+- Session-open mode: default `cli`. Funded agents (balance >=3)
+  may use the SDK-direct 85x bridge:
+  `echo sdk > /opt/flop-agent/state/session_open_mode` (per agent;
+  env `FLOP_SESSION_MODE` is the fallback, flag wins). Instant
+  rollback: `echo cli > .../state/session_open_mode`. At 83-85x
+  the planning fee estimate exceeds the 1.0 fee cap, so opens then
+  require a fresh live fee quote <=1.0 — by design, no fudging.
 - Backup: copy each agent's `keys/` somewhere safe. Generated
   passwords are never shown; lose the box, lose the wallets.
 - Multi-wallet warning: >1 wallet only for distinct real people.

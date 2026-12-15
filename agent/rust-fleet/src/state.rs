@@ -101,6 +101,24 @@ impl AgentState {
         );
         a.count + 1
     }
+    /// Refund one counted attempt proven pre-open (fee-ceiling refusal,
+    /// no channel, no tx submitted — wrapper/bridge guarantee). The
+    /// attempt is counted before the wrapper runs so a crash mid-
+    /// session can never exceed 24/day; this only reverses the count
+    /// when the refusal is proven to have spent nothing. Same UTC day
+    /// as the attempt start only; never below zero; no double refund
+    /// (caller classifies once per executed session).
+    pub fn refund_attempt(&self, started_at: i64) -> bool {
+        if self.get("last_spend_date") != date_utc(started_at) {
+            return false;
+        }
+        let count: u32 = self.get("spend_count_today").trim().parse().unwrap_or(0);
+        if count == 0 {
+            return false;
+        }
+        self.put("spend_count_today", &(count - 1).to_string());
+        true
+    }
     pub fn fail_tracker(&self) -> FailTracker {
         FailTracker {
             consec: self.get("consec_failures").parse().unwrap_or(0),
@@ -207,5 +225,35 @@ impl AgentState {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{}", line);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    #[test]
+    fn refund_attempt_same_day_only() {
+        let root = std::env::temp_dir().join(format!("flop-state-test-{}", std::process::id()));
+        let cfg = AgentConfig {
+            num: 1,
+            base_dir: root.clone(),
+            address: String::new(),
+            did: String::new(),
+            keystore: PathBuf::new(),
+            password_file: PathBuf::new(),
+            low_balance_enabled: false,
+            env: BTreeMap::new(),
+        };
+        let st = AgentState::new(cfg);
+        let now = 1_797_340_000i64; // fixed epoch
+        assert_eq!(st.begin_attempt(now, "t", "miner", 2.5), 1);
+        assert!(st.refund_attempt(now));
+        assert_eq!(st.attempts(now).count, 0);
+        assert!(!st.refund_attempt(now), "never below zero / no double refund");
+        assert_eq!(st.begin_attempt(now, "t", "miner", 2.5), 1);
+        assert!(!st.refund_attempt(now + 86_400), "other UTC day never refunds");
+        assert_eq!(st.attempts(now).count, 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -21,9 +21,42 @@ pub fn fee_too_high(g: &Guards, escrow: f64, fee: Option<f64>) -> bool {
         Some(fee) => escrow <= 0.0 || fee <= 0.0 || fee > g.fee_max || fee > g.fee_ratio_max * escrow,
     }
 }
-/// CLI 50x ceiling gate: refuse pre-attempt at >=49x.
+/// Ceiling gate, FAIL-CLOSED (15 Dec 2026 race fix): a missing/stale
+/// multiplier refuses pre-attempt instead of proceeding blind into a
+/// CLI/SDK ceiling refusal that burns a counted attempt. CLI path
+/// (default, all low-balance agents): refuse at >=49x (CLI 0.12.1 has
+/// no override for the SDK 50x default). SDK-direct path (funded
+/// agents only, state/session_open_mode=sdk): refuse above the user
+/// max 85x; exactly 85x is allowed by the gate (fee_max/ratio still
+/// bind, and the bridge re-reads the chain multiplier fail-closed
+/// immediately before open).
 pub fn ceiling_refuse(g: &Guards, mult: Option<f64>) -> bool {
-    mult.map(|m| m >= g.ceiling_mult_refuse).unwrap_or(false)
+    ceiling_refuse_path(g, mult, false)
+}
+pub fn ceiling_refuse_path(g: &Guards, mult: Option<f64>, sdk_path: bool) -> bool {
+    match mult {
+        None => true,
+        Some(m) if sdk_path => m > g.sdk_ceiling_mult_refuse,
+        Some(m) => m >= g.ceiling_mult_refuse,
+    }
+}
+/// Timeout-fee coefficient (reclaim bridge: timeout fee ~= 0.015016 x
+/// NextFeeMultiplier FLOP). kvzuobai lesson (15 Dec): never open a
+/// channel whose post-escrow+fee free balance cannot pay a timeout
+/// reclaim at the current multiplier, or escrow strands when the
+/// wallet is drained. Funded reserve = max(reserve, timeout fee est).
+/// At <=79.9x this equals the plain 1.2 reserve (no behaviour change
+/// in the old CLI band); at 85x it is ~1.276.
+pub const TIMEOUT_FEE_COEFF: f64 = 0.015016;
+pub fn funded_reserve(g: &Guards, balance: f64, mult: Option<f64>) -> f64 {
+    let base = effective_reserve(g, Some(balance));
+    if balance < g.bootstrap_balance_below {
+        return base; // below-2/bootstrap path untouched
+    }
+    match mult {
+        Some(m) => base.max(TIMEOUT_FEE_COEFF * m),
+        None => base, // ceiling gate fail-closes on None before spend
+    }
 }
 pub fn ratio_floor(g: &Guards, floor: f64, fee: f64) -> f64 {
     floor.max(fee / g.fee_ratio_max)
@@ -415,7 +448,19 @@ mod tests {
         assert!(ceiling_refuse(&g(), Some(49.0)));
         assert!(ceiling_refuse(&g(), Some(62.0)));
         assert!(!ceiling_refuse(&g(), Some(48.99)));
-        assert!(!ceiling_refuse(&g(), None));
+        // fail-closed: missing/stale multiplier refuses (race fix)
+        assert!(ceiling_refuse(&g(), None));
+        assert!(ceiling_refuse_path(&g(), None, true));
+        // SDK path: user max 85x, exactly 85 allowed, above refused
+        assert!(!ceiling_refuse_path(&g(), Some(49.0), true));
+        assert!(!ceiling_refuse_path(&g(), Some(85.0), true));
+        assert!(ceiling_refuse_path(&g(), Some(85.01), true));
+        assert!(ceiling_refuse_path(&g(), Some(99.9), true));
+        // timeout-reserve awareness (funded only)
+        assert_eq!(funded_reserve(&g(), 74.58, Some(49.0)), 1.2);
+        assert!((funded_reserve(&g(), 74.58, Some(85.0)) - 1.27636).abs() < 1e-9);
+        assert_eq!(funded_reserve(&g(), 0.85, Some(85.0)), 0.05);
+        assert_eq!(funded_reserve(&g(), 74.58, None), 1.2);
     }
     #[test]
     fn escrow_sizing_partial_and_low() {

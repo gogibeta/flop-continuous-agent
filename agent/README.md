@@ -3,7 +3,10 @@
 - `rust-fleet/` — the Rust daemon source (`flop-fleetd`). This is the
   system. Build: `cargo build --release --target x86_64-unknown-linux-musl`.
 - `bridges/` — Node scripts the daemon still shells out to:
-  `run-settled-session.sh` (session open via official `@flop-labs/cli`),
+  `run-settled-session.sh` (session-open wrapper: official
+  `@flop-labs/cli` by default), `run-session-sdk.mjs` (funded-only
+  SDK-direct open, `maxFeeMultiplierRaw=85x`, enabled per agent via
+  `state/session_open_mode` = `sdk`),
   `claim-async-faucet.mjs` (faucet fallback; native Rust is default),
   `reclaim-timeout.mjs` (reclaim fallback; native is shadow),
   `find-channel-by-tx.mjs` (hourly stranded-channel scan).

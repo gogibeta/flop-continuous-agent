@@ -16,6 +16,7 @@ pub struct Guards {
     pub fee_max: f64,              // 1.0
     pub fee_ratio_max: f64,        // fee <= 50% of escrow
     pub ceiling_mult_refuse: f64,  // >=49x refuse pre-attempt (CLI ceiling 50x)
+    pub sdk_ceiling_mult_refuse: f64, // >85x refuse (funded SDK-direct path, user max 85x 15 Dec)
     pub funded_floor: f64,         // 0.6
     pub low_balance_floor: f64,    // 0.5 (miner_paid 0.425 exactly)
     pub low_balance_prefer: f64,   // 0.6 whenever affordable
@@ -55,6 +56,7 @@ impl Default for Guards {
             fee_max: 1.0,
             fee_ratio_max: 0.5,
             ceiling_mult_refuse: 49.0,
+            sdk_ceiling_mult_refuse: 85.0,
             funded_floor: 0.6,
             low_balance_floor: 0.5,
             low_balance_prefer: 0.6,
@@ -145,6 +147,12 @@ impl Guards {
         }
         if !(0.5..=2.5).contains(&self.escrow_cap) {
             errs.push(format!("escrow_cap {} outside 0.5..=2.5", self.escrow_cap));
+        }
+        if self.sdk_ceiling_mult_refuse <= 0.0 || self.sdk_ceiling_mult_refuse > 85.0 {
+            errs.push(format!(
+                "sdk_ceiling_mult_refuse {} outside 0..=85 (user max 85x, never raise)",
+                self.sdk_ceiling_mult_refuse
+            ));
         }
         if self.reserve < 0.0 || self.fee_max <= 0.0 || self.fee_max > 1.0 {
             errs.push("reserve/fee_max outside approved bounds".into());
@@ -377,6 +385,7 @@ mod tests {
         assert_eq!(g.reserve, 1.2);
         assert_eq!(g.fee_max, 1.0);
         assert_eq!(g.ceiling_mult_refuse, 49.0);
+        assert_eq!(g.sdk_ceiling_mult_refuse, 85.0);
         assert!(g.validate().is_empty());
     }
     #[test]
