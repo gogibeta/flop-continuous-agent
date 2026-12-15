@@ -208,6 +208,7 @@ impl AgentState {
             "cheapest_offers": cheapest,
             "dry_run": if dry_run { "1" } else { "0" },
             "explorer": format!("https://testnet.flopscan.io/account/{}", self.cfg.address),
+            "escrow_cap_flop": self.cfg.escrow_cap,
             "engine": "rust-fleetd",
         });
         let path = self.cfg.dash_dir().join("status.json");
@@ -243,6 +244,7 @@ mod tests {
             keystore: PathBuf::new(),
             password_file: PathBuf::new(),
             low_balance_enabled: false,
+            escrow_cap: 2.5,
             env: BTreeMap::new(),
         };
         let st = AgentState::new(cfg);
