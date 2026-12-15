@@ -12,7 +12,7 @@ Rust sessions only — shell-mode watchdog would revive shell daemons
 against Rust flocks, never run it against the Rust fleet), plus
 tailscaled = 5 tmux. Binary + `start-rust.sh` / `migrate-to-rust.sh` /
 `rollback-to-shell.sh` in `/opt/flop-rust/` on the box. Guards unchanged
-(24/day, cap 2.5, reserve 1.2/0.05, fee 1.0, ratio 50%, 49x ceiling,
+(24/day, per-agent cap 2.5 default / 5 funded SDK, adaptive sizing, reserve 1.2/0.05, fee 1.0, ratio 50%, 49x ceiling,
 low 0.5/0.6 + #58). Settle proof pending: migration happened at fee
 ~92x, all cycles correctly refused with zero attempts burned; first
 settled session under Rust still to be observed when fee <49x.
@@ -98,7 +98,7 @@ shell and Rust can read each other's state during A/B.
 
 ## Architecture
 
-- `src/guards.rs` — pure guard math: 24 attempts/day, escrow cap 2.5,
+- `src/guards.rs` — pure guard math: 24 attempts/day, per-agent escrow cap, adaptive sizing,
   reserve 1.2 (effective 0.05 while balance <3), fee gate 1.0, fee ≤50%
   escrow, ≥49x ceiling refuse pre-attempt, funded target
   `min(cap, balance−fee−reserve)`, low floor 0.5/prefer 0.6/#58 variable
@@ -173,7 +173,7 @@ Status: **R** = implemented in Rust, **B** = bridged to existing Node/shell,
 
 | Shell feature | Status | Notes |
 |---|---|---|
-| Guards (24/day, cap 2.5, reserve, fee, ratio, 49x ceiling) | R | exact values, unit-tested |
+| Guards (24/day, per-agent cap 2.5 default / 5 funded SDK, adaptive sizing, reserve, fee, ratio, 49x ceiling) | R | exact values, unit-tested |
 | Funded partial-affordability target (#56) | R | min(cap, bal−fee−reserve) |
 | Low-balance floor/prefer + #58 variable escrow, no 0.25 cap | R | rebased 07:35 UTC master |
 | Attempt counting pre-wrapper, UTC rollover | R | same state files |
@@ -438,7 +438,7 @@ Preopen classification.
   `max(1.2, 0.015016 * mult)` so post-escrow+fee free balance can
   always pay a timeout reclaim at the current multiplier; identical
   to plain 1.2 at <=79.9x, ~1.276 at 85x. Below-2 untouched.
-- Fee gate unchanged: fee_max 1.0, ratio 50%, escrow cap 2.5 (escrow
+- Fee gate unchanged: fee_max 1.0, ratio 50%, per-agent escrow cap (escrow
   5 NOT adopted). At 83-85x the planning estimate
   (0.0118*mult*1.02) exceeds 1.0, so opens require a fresh live fee
   quote <=1.0; no coefficient fudging.
@@ -447,4 +447,4 @@ Preopen classification.
   exceeded their reclaim budget.
 - Tests: 83 unit + 5 integration pass; bridge `--dry-run` prints
   constructed options (maxFeeMultiplierRaw=85000000000000000000)
-  and refuses escrow>2.5 / fee>1.0 / mult>85 / ratio violations.
+  and refuses escrow>cap (5 funded SDK / 2.5 cli) / fee>1.0 / mult>85 / ratio violations.
