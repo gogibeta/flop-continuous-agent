@@ -55,6 +55,10 @@ pub struct SpendCtx {
     pub target: f64,
     pub low: bool,
     pub sdk_path: bool,
+    pub escrow_cap: f64, // effective cap for this path (5 funded SDK, else <=2.5)
+    pub regime_ratio: Option<f64>, // median voucherDelta/escrow, own settles
+    pub measured_value: Option<f64>, // median voucher delta when regime B
+    pub prompt_tokens: f64,
     pub attempts: u32,
     pub now: i64,
 }
@@ -84,6 +88,33 @@ impl SpendCtx {
     }
     pub fn escrow_for(&self, g: &crate::config::Guards, snapshot_min: f64, live_min: f64) -> f64 {
         chosen_escrow(self.escrow_target(g, snapshot_min), live_min)
+    }
+    /// Adaptive funded sizing (16 Dec): identified compute value
+    /// from network paid-rate x token Gn, +2.5%, bounded by cap /
+    /// affordability / live_min buffer. Low-balance unchanged.
+    pub fn escrow_sizing(
+        &self,
+        g: &crate::config::Guards,
+        snapshot_min: f64,
+        live_min: f64,
+        model_slug: &str,
+        paid_per_gn: Option<f64>,
+    ) -> EscrowSizing {
+        if self.low {
+            let escrow = self.escrow_for(g, snapshot_min, live_min);
+            return EscrowSizing {
+                escrow,
+                identified_value: escrow,
+                gn: 0.0,
+                paid_per_gn: 0.0,
+                reason: format!("low-balance[escrow={:.6} live_min={:.3}]", escrow, live_min),
+            };
+        }
+        adaptive_escrow(
+            g, self.balance, self.fee, self.reserve, self.ratio_floor,
+            live_min, model_slug, self.prompt_tokens, paid_per_gn,
+            self.regime_ratio, self.measured_value,
+        )
     }
     pub fn affordable(&self, g: &crate::config::Guards, escrow: f64) -> bool {
         !fee_too_high(g, escrow, Some(self.fee))
@@ -562,7 +593,15 @@ impl Engine {
     /// exception — cleared on fetch failure, master behaviour), merge,
     /// sort, top-30 truncation, cheapest.json in master shape.
     pub fn offer_scan(&self, st: &AgentState, low_scan: bool, now: i64) -> (SpendInputs, Value) {
-        let cap = self.cfg.guards.escrow_cap;
+        // Per-agent effective cap: funded SDK agents scan to 5.0,
+        // everyone else (incl. low-balance) to <=2.5.
+        let sdk_scan = st.balance().map(|b| {
+            session::sdk_path_eligible(
+                self.session_sdk_mode(&st.cfg), b, low_scan,
+                self.cfg.guards.bootstrap_balance_below,
+            )
+        }).unwrap_or(false);
+        let cap = effective_escrow_cap(st.cfg.escrow_cap, sdk_scan);
         // flopmesh offers / miners
         let fm = self.cached_json("flopmesh-offers", 30, "https://flopmesh.com/api/session-offers", 30);
         let flopmesh: Vec<Value> = match &fm {
@@ -621,8 +660,9 @@ impl Engine {
         };
         // catalog 14B pick; fetch failure clears choices this cycle
         let cap_planck = format!("{}", (cap * 1e18) as u128);
+        let catalog_key = format!("catalog-pick:{}", cap);
         let cat_pick = self.cached_json(
-            "catalog-pick",
+            &catalog_key,
             30,
             &format!(
                 "https://flop-catalog.firstset.xyz/v1/pick?model=Qwen/Qwen3-14B&max_escrow={}",
@@ -780,6 +820,69 @@ impl Engine {
             agent.env.get("FLOP_SESSION_MODE").map(|s| s.as_str()),
         )
     }
+    /// Effective guards for one agent on one path: per-agent cap,
+    /// >2.5 honoured only when sdk_path (funded SDK-direct).
+    fn agent_guards(&self, agent: &AgentConfig, sdk_path: bool) -> crate::config::Guards {
+        let mut g = self.cfg.guards_for(agent);
+        g.escrow_cap = effective_escrow_cap(agent.escrow_cap, sdk_path);
+        g
+    }
+    /// Regime detector state: own settled voucher deltas.
+    /// Returns (median ratio delta/escrow, median delta when the
+    /// median ratio shows regime B). Samples in
+    /// state/escrow_sizing.json, last 10.
+    fn sizing_regime(&self, st: &AgentState) -> (Option<f64>, Option<f64>) {
+        let samples = st.get_json("escrow_sizing.json")
+            .and_then(|v| v.get("samples").and_then(|s| s.as_array().cloned()))
+            .unwrap_or_default();
+        let mut ratios: Vec<f64> = samples.iter()
+            .filter_map(|s| s.get("ratio").and_then(crate::util::json_f64)).collect();
+        if ratios.is_empty() {
+            return (None, None);
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_ratio = ratios[ratios.len() / 2];
+        let measured = if median_ratio < 0.9 {
+            let mut deltas: Vec<f64> = samples.iter()
+                .filter_map(|s| s.get("delta").and_then(crate::util::json_f64)).collect();
+            deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            deltas.get(deltas.len() / 2).copied()
+        } else {
+            None
+        };
+        (Some(median_ratio), measured)
+    }
+    fn record_sizing_sample(&self, st: &AgentState, escrow: f64, delta: f64, now: i64) {
+        if escrow <= 0.0 || delta <= 0.0 {
+            return;
+        }
+        let mut samples = st.get_json("escrow_sizing.json")
+            .and_then(|v| v.get("samples").and_then(|s| s.as_array().cloned()))
+            .unwrap_or_default();
+        samples.push(json!({"ts": now, "escrow": escrow, "delta": delta, "ratio": delta / escrow}));
+        if samples.len() > 10 {
+            samples.drain(..samples.len() - 10);
+        }
+        st.put_json("escrow_sizing.json", &json!({"samples": samples}));
+        st.log("INFO", &format!(
+            "sizing: settled escrow={:.6} voucher_delta={:.6} ratio={:.3} (regime detector)",
+            escrow, delta, delta / escrow
+        ), now);
+    }
+    /// Resolve a pending sizing probe once voucher_units moves.
+    fn resolve_sizing_pending(&self, st: &AgentState, now: i64) {
+        let Some(p) = st.get_json("escrow_sizing_pending.json") else { return };
+        let escrow = p.get("escrow").and_then(crate::util::json_f64).unwrap_or(0.0);
+        let before = p.get("vouchers_before").and_then(crate::util::json_f64).unwrap_or(0.0);
+        let ts = p.get("ts").and_then(crate::util::json_f64).unwrap_or(0.0) as i64;
+        let cur = st.get("voucher_units").parse::<f64>().unwrap_or(0.0);
+        if escrow > 0.0 && cur > before + 1e-6 {
+            self.record_sizing_sample(st, escrow, cur - before, now);
+            st.del("escrow_sizing_pending.json");
+        } else if now - ts > 21_600 {
+            st.del("escrow_sizing_pending.json");
+        }
+    }
     fn spend_precheck_blocked(&self, st: &AgentState, now: i64) -> bool {
         if self.cfg.staging || self.cfg.dry_run || self.cfg.no_spend || !self.cfg.confirm_spend {
             return false;
@@ -818,6 +921,7 @@ impl Engine {
         let st = AgentState::new(agent.clone());
         self.verify_identity(&st, now);
         self.refresh_balance(&st, now);
+        self.resolve_sizing_pending(&st, now);
         let refill = st.get("mintfleet_refill_unlocked") == "true";
         let low_scan = st.balance().map(|b| {
             low_balance_eligible(st.cfg.low_balance_enabled, refill, b)
@@ -958,7 +1062,8 @@ impl Engine {
     /// attempt ends the plan; a fresh-fee recheck abort counts nothing
     /// and falls through to the next candidate/path (MISTAKES #57).
     pub fn spend_plan(&self, st: &AgentState, inputs: &SpendInputs, now: i64) -> String {
-        let g = &self.cfg.guards;
+        let g_owned = self.agent_guards(&st.cfg, false);
+        let g = &g_owned;
         let refuse = |st: &AgentState, why: &str| -> String {
             st.put("last_spend_decision", &format!("refused: {}", why));
             format!("refused: {}", why)
@@ -999,6 +1104,9 @@ impl Engine {
             low,
             g.bootstrap_balance_below,
         );
+        // Effective cap for this path (5.0 funded SDK, else <=2.5).
+        let g_owned = self.agent_guards(&st.cfg, sdk_path);
+        let g = &g_owned;
         // Funded reserve also covers a timeout reclaim at the current
         // multiplier (kvzuobai); identical to plain reserve <=79.9x.
         let reserve = if low {
@@ -1043,6 +1151,10 @@ impl Engine {
             target,
             low,
             sdk_path,
+            escrow_cap: g.escrow_cap,
+            regime_ratio: self.sizing_regime(st).0,
+            measured_value: self.sizing_regime(st).1,
+            prompt_tokens: (PROMPT_POOL[(attempts.count as usize) % PROMPT_POOL.len()].len() as f64) / 4.0,
             attempts: attempts.count,
             now,
         };
@@ -1123,7 +1235,8 @@ impl Engine {
 
     /// 1) Catalog 14B choices, up to 3 gated candidates (master).
     fn catalog_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<String> {
-        let g = &self.cfg.guards;
+        let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
+        let g = &g_owned;
         let mut gated = 0;
         for choice in &inputs.catalog {
             if gated >= 3 {
@@ -1138,7 +1251,8 @@ impl Engine {
                 st.log("INFO", &format!("spend: catalog miner {} fleet-in-use — next choice", miner), ctx.now);
                 continue;
             }
-            let escrow = ctx.escrow_for(g, choice.min_escrow, choice.min_escrow);
+            let sizing = ctx.escrow_sizing(g, choice.min_escrow, choice.min_escrow, "qwen/qwen3-14b", None);
+            let escrow = sizing.escrow;
             if !ctx.affordable(g, escrow) {
                 st.log(
                     "INFO",
@@ -1172,7 +1286,7 @@ impl Engine {
                 st.cool_miner(miner, 10.0, ctx.now);
                 continue;
             }
-            let (live_min, live_dur) = match self.live_offer(st, miner, &hash, ctx.low, Some((choice.min_escrow, choice.max_duration))) {
+            let (live_min, live_dur) = match self.live_offer(st, miner, &hash, ctx.low, ctx.escrow_cap, Some((choice.min_escrow, choice.max_duration))) {
                 Some(x) => x,
                 None => {
                     st.log("INFO", &format!("spend: catalog miner {} no live mailbox offer — cooling 10m", miner), ctx.now);
@@ -1180,7 +1294,8 @@ impl Engine {
                     continue;
                 }
             };
-            let escrow = ctx.escrow_for(g, choice.min_escrow, live_min);
+            let sizing = ctx.escrow_sizing(g, choice.min_escrow, live_min, "qwen/qwen3-14b", None);
+            let escrow = sizing.escrow;
             if !ctx.affordable(g, escrow) {
                 st.log(
                     "INFO",
@@ -1205,6 +1320,7 @@ impl Engine {
                 rpc: self.cfg.rpc_url.clone(),
                 prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
                 sdk_path: ctx.sdk_path,
+                sizing_reason: sizing.reason.clone(),
             };
             if let Some(d) = self.try_session(st, ctx, req) {
                 return Some(d);
@@ -1218,7 +1334,8 @@ impl Engine {
     /// earning path (#52: agent-01 +0.8 vouchers from a live-pick
     /// force settle) — offer-only is NOT earning-equivalent.
     fn live_pick_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<String> {
-        let g = &self.cfg.guards;
+        let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
+        let g = &g_owned;
         let (pick_json, age) = match &inputs.live_pick {
             Some(x) => x,
             None => {
@@ -1241,7 +1358,8 @@ impl Engine {
             st.log("INFO", "spend: live-pick miner is a fleet address (miner!=agent rule) — offer path", ctx.now);
             return None;
         }
-        let escrow = ctx.escrow_for(g, pick.min_escrow, pick.min_escrow);
+        let sizing = ctx.escrow_sizing(g, pick.min_escrow, pick.min_escrow, &pick.model, None);
+        let escrow = sizing.escrow;
         if !ctx.affordable(g, escrow) {
             st.log(
                 "INFO",
@@ -1291,6 +1409,7 @@ impl Engine {
             rpc: if pick.rpc.is_empty() { self.cfg.rpc_url.clone() } else { pick.rpc.clone() },
             prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
                 sdk_path: ctx.sdk_path,
+                sizing_reason: sizing.reason.clone(),
         };
         let d = self.try_session(st, ctx, req);
         if d.is_none() {
@@ -1302,7 +1421,8 @@ impl Engine {
     /// 3) Merged signed offers: at most 8 gated candidates; balance/fee
     /// and non-mailbox skips do not consume the gated budget (master).
     fn offer_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<String> {
-        let g = &self.cfg.guards;
+        let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
+        let g = &g_owned;
         let mut sorted = inputs.candidates.clone();
         if ctx.low {
             sort_low_offer(&mut sorted, ctx.now);
@@ -1330,7 +1450,8 @@ impl Engine {
             if self.registry.in_use_by_other(&cand.miner, &st.cfg.address, ctx.now) {
                 continue;
             }
-            let escrow = ctx.escrow_for(g, cand.min_escrow, cand.min_escrow);
+            let sizing = ctx.escrow_sizing(g, cand.min_escrow, cand.min_escrow, &cand.model_slug, cand.paid_per_gn);
+            let escrow = sizing.escrow;
             if !ctx.affordable(g, escrow) {
                 skips += 1;
                 if skips <= 3 {
@@ -1362,7 +1483,7 @@ impl Engine {
                 st.cool_miner(&cand.miner, 10.0, ctx.now);
                 continue;
             }
-            let (live_min, live_dur) = match self.live_offer(st, &cand.miner, &hash, ctx.low, Some((cand.min_escrow, cand.max_duration))) {
+            let (live_min, live_dur) = match self.live_offer(st, &cand.miner, &hash, ctx.low, ctx.escrow_cap, Some((cand.min_escrow, cand.max_duration))) {
                 Some(x) => x,
                 None => {
                     st.log("INFO", &format!("spend: offer miner {} no live mailbox offer — cooling 10m", cand.miner), ctx.now);
@@ -1370,7 +1491,8 @@ impl Engine {
                     continue;
                 }
             };
-            let escrow = ctx.escrow_for(g, cand.min_escrow, live_min);
+            let sizing = ctx.escrow_sizing(g, cand.min_escrow, live_min, &cand.model_slug, cand.paid_per_gn);
+            let escrow = sizing.escrow;
             if !ctx.affordable(g, escrow) {
                 st.log(
                     "INFO",
@@ -1398,6 +1520,7 @@ impl Engine {
                 rpc: self.cfg.rpc_url.clone(),
                 prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
                 sdk_path: ctx.sdk_path,
+                sizing_reason: sizing.reason.clone(),
             };
             if let Some(d) = self.try_session(st, ctx, req) {
                 return Some(d);
@@ -1412,7 +1535,8 @@ impl Engine {
     /// released here on both abort and completion. Returns Some only
     /// when an attempt was counted.
     fn try_session(&self, st: &AgentState, ctx: &SpendCtx, mut req: SessionRequest) -> Option<String> {
-        let g = &self.cfg.guards;
+        let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
+        let g = &g_owned;
         let recheck = self.fee_recheck_snapshot(now_epoch());
         // Fail-closed recheck (15 Dec race fixes): a missing fresh fee
         // or missing/stale multiplier aborts BEFORE the attempt is
@@ -1474,6 +1598,7 @@ impl Engine {
         miner: &str,
         model_hash: &str,
         low: bool,
+        escrow_cap: f64,
         staging_terms: Option<(f64, i64)>,
     ) -> Option<(f64, i64)> {
         if model_hash.is_empty() {
@@ -1498,7 +1623,7 @@ impl Engine {
             "--precision".into(),
             "2".into(),
             "--max-flop".into(),
-            self.cfg.guards.escrow_cap.to_string(),
+            escrow_cap.to_string(),
             "--indexer".into(),
             "https://mailbox.testnet.flop.network".into(),
             "--json".into(),
@@ -1511,14 +1636,15 @@ impl Engine {
     }
 
     fn execute_session(&self, st: &AgentState, req: &SessionRequest, now: i64) -> Outcome {
-        let g = &self.cfg.guards;
+        let g_owned = self.agent_guards(&st.cfg, req.sdk_path);
+        let g = &g_owned;
         st.begin_attempt(now, &req.label, &req.miner, req.escrow);
         st.log(
             "INFO",
             &format!(
-                "spend: CONFIRMED {} escrow={:.6} fee~{:.6} miner={} model={} duration={} via={} open_mode={}",
+                "spend: CONFIRMED {} escrow={:.6} fee~{:.6} miner={} model={} duration={} via={} open_mode={} sizing={}",
                 req.label, req.escrow, req.fee_estimate, req.miner, req.model, req.duration, req.via,
-                if req.sdk_path { "sdk85" } else { "cli49" }
+                if req.sdk_path { "sdk85" } else { "cli49" }, req.sizing_reason
             ),
             now,
         );
@@ -1591,7 +1717,26 @@ impl Engine {
             .and_then(|v| v.as_bool());
         let snap = st.get_json("spend_snapshot.json").unwrap_or(json!({}));
         let last = st.get_json("last_session.json").unwrap_or(json!({}));
+        st.put("last_escrow_sizing", &req.sizing_reason);
         let outcome = session::classify_outcome(&snap, &last, res.rc, mf_v, mf_refill);
+        if outcome == Outcome::Settled {
+            let before = snap.get("voucher_units_before").and_then(crate::util::json_f64);
+            let delta = match (before, mf_v) {
+                (Some(b), Some(v)) if v > b + 1e-6 => Some(v - b),
+                _ => None,
+            };
+            match delta {
+                Some(d) => self.record_sizing_sample(st, req.escrow, d, now),
+                None => {
+                    // Voucher mint may lag; pending probe resolved on
+                    // a later cycle when voucher_units moves.
+                    let cur = st.get("voucher_units").parse::<f64>().unwrap_or(0.0);
+                    st.put_json("escrow_sizing_pending.json", &json!({
+                        "escrow": req.escrow, "vouchers_before": cur, "ts": now,
+                    }));
+                }
+            }
+        }
         let now2 = now_epoch();
         match outcome {
             Outcome::Settled => {
@@ -2349,15 +2494,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, sdk_path: false, attempts: 0, now: 0 };
+            ratio_floor: 0.88, target: 2.5, low: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, now: 0 };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, sdk_path: false, attempts: 0, now: 0 };
+            ratio_floor: 0.5, target: 0.5, low: true, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, now: 0 };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, sdk_path: false, attempts: 0, now: 0 };
+            ratio_floor: 0.54, target: 0.54, low: true, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, now: 0 };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides
