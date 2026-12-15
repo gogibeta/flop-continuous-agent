@@ -150,7 +150,11 @@ fn build_config(args: &Args) -> FleetConfig {
     for (k, v) in &env {
         guard_env.insert(k.clone(), v.clone());
     }
-    let guards = Guards::from_env_map(&guard_env);
+    let mut guards = Guards::from_env_map(&guard_env);
+    // Escrow cap is per-agent (each run-loop.sh); the fleet-global
+    // value stays the 2.5 default so agent-01's funded 5.0 can
+    // never become every agent's cap via guard_env.
+    guards.escrow_cap = 2.5;
     let confirm_spend = args.confirm_spend
         && env.get("CONFIRM_SPEND").map(|v| v == "yes").unwrap_or(false);
     FleetConfig {
@@ -181,7 +185,7 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     );
     let g = &cfg.guards;
     println!(
-        "  guards: attempts/day={} escrow_cap={} reserve={} (bootstrap {} <{}) fee_max={} ratio<={} ceiling_refuse>={}x sdk_ceiling_refuse>{}x floor={}/{} max_tokens={} wrapper_timeout={}s fleet_concurrent={}",
+        "  guards: attempts/day={} fleet_default_escrow_cap={} reserve={} (bootstrap {} <{}) fee_max={} ratio<={} ceiling_refuse>={}x sdk_ceiling_refuse>{}x floor={}/{} max_tokens={} wrapper_timeout={}s fleet_concurrent={}",
         g.max_attempts_per_day, g.escrow_cap, g.reserve, g.bootstrap_reserve,
         g.bootstrap_balance_below, g.fee_max, g.fee_ratio_max, g.ceiling_mult_refuse, g.sdk_ceiling_mult_refuse,
         g.funded_floor, g.low_balance_floor, g.max_tokens, g.wrapper_timeout_secs,
@@ -202,6 +206,16 @@ fn self_test(cfg: &FleetConfig) -> i32 {
             a.keystore.exists(),
             a.low_balance_enabled
         );
+        println!(
+            "    escrow_cap={} (run-loop SPEND_MAX_ESCROW_FLOP; effective cli={} sdk={})",
+            a.escrow_cap,
+            guards::effective_escrow_cap(a.escrow_cap, false),
+            guards::effective_escrow_cap(a.escrow_cap, true)
+        );
+        for e in cfg.guards_for(a).validate() {
+            println!("  GUARD ERROR {}: {}", a.label(), e);
+            ok = false;
+        }
         let rflag = std::fs::read_to_string(a.state_dir().join("reclaim_native_mode")).ok();
         println!(
             "    reclaim_mode={} (flag file state/reclaim_native_mode, env FLOP_RECLAIM_MODE, default node)",
