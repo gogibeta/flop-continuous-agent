@@ -70,6 +70,8 @@ pub struct SpendCtx {
     pub prompt_tokens: f64,
     pub attempts: u32,
     pub prompt_idx: usize,
+    pub multi: MultiTurn,
+    pub agent_num: u32,
     pub mult: Option<f64>,
     pub now: i64,
     pub parallel: usize,
@@ -123,11 +125,16 @@ impl SpendCtx {
                 reason: format!("{}[escrow={:.6} live_min={:.3}]", if self.starter { "starter-bootstrap" } else { "low-balance" }, escrow, live_min),
             };
         }
-        adaptive_escrow(
+        adaptive_escrow_turns(
             g, self.balance, self.fee, self.reserve, self.ratio_floor,
             live_min, model_slug, self.prompt_tokens, paid_per_gn,
-            self.regime_ratio, self.measured_value,
+            self.regime_ratio, self.measured_value, self.multi.turns,
         )
+    }
+    /// Prompts for this slot: initial (48-pool, day/seq/agent
+    /// selection) + rendered follow-ups when multi-turn.
+    pub fn prompts(&self) -> Vec<String> {
+        session_prompts(self.prompt_idx, self.multi.turns, self.agent_num as usize, self.attempts as usize)
     }
     pub fn affordable(&self, g: &crate::config::Guards, escrow: f64) -> bool {
         !fee_too_high(g, escrow, Some(self.fee))
@@ -1371,9 +1378,18 @@ impl Engine {
         let floor = escrow_floor(g, low);
         let ratio = ratio_floor(g, floor, fee);
         let target = spend_target(g, balance, fee, reserve, ratio, low);
+        // Multi-turn (17 Dec 2026): state/multi_turn_mode flag,
+        // funded-sdk approved only; canary forces parallel=1.
+        let multi_flag = std::fs::read_to_string(st.cfg.state_dir().join("multi_turn_mode")).ok();
+        let multi = resolve_multi_turn(multi_flag.as_deref(), sdk_path, st.cfg.funded_sdk_approved);
+        if multi.is_multi() {
+            st.log("INFO", &format!(
+                "spend: multi-turn mode turns={} canary={} (signed-offer only, maxTurns>={}, one attempt/channel, rollback: state/multi_turn_mode=off)",
+                multi.turns, multi.canary, multi.turns), now);
+        }
         // Parallel >1 funded-sdk approved only; >85x spacing rule
         // forces single (counted attempts >=30min apart there).
-        let parallel = if sdk_path && st.cfg.funded_sdk_approved
+        let parallel = if sdk_path && st.cfg.funded_sdk_approved && !multi.canary
             && mult.map(|m| m <= 85.0).unwrap_or(false) {
             st.cfg.max_parallel.clamp(1, 3)
         } else { 1 };
@@ -1423,9 +1439,13 @@ impl Engine {
             escrow_cap: g.escrow_cap,
             regime_ratio: self.sizing_regime(st).0,
             measured_value: self.sizing_regime(st).1,
-            prompt_tokens: (PROMPT_POOL[((attempts.count as usize) + (st.cfg.num as usize)*7) % PROMPT_POOL.len()].len() as f64) / 4.0,
+            prompt_tokens: session_prompt_tokens(
+                initial_prompt_idx((now / 86_400).max(0) as u64, attempts.count as usize, st.cfg.num as usize),
+                multi.turns, st.cfg.num as usize, attempts.count as usize),
             attempts: attempts.count,
-            prompt_idx: ((attempts.count as usize) + (st.cfg.num as usize)*7) % PROMPT_POOL.len(),
+            prompt_idx: initial_prompt_idx((now / 86_400).max(0) as u64, attempts.count as usize, st.cfg.num as usize),
+            multi,
+            agent_num: st.cfg.num,
             mult,
             now,
             parallel,
@@ -1488,11 +1508,26 @@ impl Engine {
             let mut slot_ctx = ctx.clone();
             slot_ctx.balance = balance - reserved;
             slot_ctx.attempts = attempts.count + reqs.len() as u32;
+            // Parallel-slot prompt fix (17 Dec 2026): prompt_idx and
+            // prompt_tokens were computed once before the slot loop,
+            // so parallel sessions shared one prompt and one sizing.
+            // Recompute per slot from day/seq/agent (seq includes
+            // the slot), distinct across slots and agents.
+            slot_ctx.prompt_idx = initial_prompt_idx(
+                (now / 86_400).max(0) as u64, slot_ctx.attempts as usize, st.cfg.num as usize);
+            slot_ctx.prompt_tokens = session_prompt_tokens(
+                slot_ctx.prompt_idx, slot_ctx.multi.turns, st.cfg.num as usize, slot_ctx.attempts as usize);
             slot_ctx.excluded_miners = reqs.iter().map(|r| r.miner.clone()).collect();
             let req = if low {
                 self.catalog_path(st, inputs, &slot_ctx)
                     .or_else(|| self.live_pick_path(st, inputs, &slot_ctx))
                     .or_else(|| self.offer_path(st, inputs, &slot_ctx))
+            } else if slot_ctx.multi.is_multi() {
+                // Multi-turn is signed-offer only (offer.maxTurns>=N;
+                // force-open is maxTurns=1 in the SDK). No catalog/
+                // force fallback: a multi session never silently
+                // degrades to a different open path.
+                self.offer_path(st, inputs, &slot_ctx)
             } else {
                 let signed = self.offer_path(st, inputs, &slot_ctx);
                 if signed.is_some() { signed } else {
@@ -1669,7 +1704,7 @@ impl Engine {
                 st.cool_miner(miner, 10.0, ctx.now);
                 continue;
             }
-            let (live_min, live_dur) = match self.live_offer(st, miner, &hash, ctx.low, ctx.escrow_cap, Some((choice.min_escrow, choice.max_duration))) {
+            let (live_min, live_dur) = match self.live_offer(st, miner, &hash, ctx.low, ctx.escrow_cap, Some((choice.min_escrow, choice.max_duration)), 1) {
                 Some(x) => x,
                 None => {
                     st.log("INFO", &format!("spend: catalog miner {} no live mailbox offer — cooling 10m", miner), ctx.now);
@@ -1702,6 +1737,9 @@ impl Engine {
                 via: "offer".into(),
                 rpc: crate::rpc_pool::current(&self.cfg.rpc_url),
                 prompt: PROMPT_POOL[ctx.prompt_idx % PROMPT_POOL.len()].to_string(),
+                prompts: vec![PROMPT_POOL[ctx.prompt_idx % PROMPT_POOL.len()].to_string()],
+                turns: 1,
+                prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
                 sizing_reason: sizing.reason.clone(),
             };
@@ -1791,6 +1829,9 @@ impl Engine {
             via: "force".into(),
             rpc: if pick.rpc.is_empty() { crate::rpc_pool::current(&self.cfg.rpc_url) } else { pick.rpc.clone() },
             prompt: PROMPT_POOL[ctx.prompt_idx % PROMPT_POOL.len()].to_string(),
+            prompts: vec![PROMPT_POOL[ctx.prompt_idx % PROMPT_POOL.len()].to_string()],
+            turns: 1,
+            prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
                 sizing_reason: sizing.reason.clone(),
         };
@@ -1875,7 +1916,7 @@ impl Engine {
                 st.cool_miner(&cand.miner, 10.0, ctx.now);
                 continue;
             }
-            let (live_min, live_dur) = match self.live_offer(st, &cand.miner, &hash, ctx.low, ctx.escrow_cap, Some((cand.min_escrow, cand.max_duration))) {
+            let (live_min, live_dur) = match self.live_offer(st, &cand.miner, &hash, ctx.low, ctx.escrow_cap, Some((cand.min_escrow, cand.max_duration)), ctx.multi.turns) {
                 Some(x) => x,
                 None => {
                     st.log("INFO", &format!("spend: offer miner {} no live mailbox offer — cooling 10m", cand.miner), ctx.now);
@@ -1911,6 +1952,9 @@ impl Engine {
                 via: "offer".into(),
                 rpc: crate::rpc_pool::current(&self.cfg.rpc_url),
                 prompt: PROMPT_POOL[ctx.prompt_idx % PROMPT_POOL.len()].to_string(),
+                prompts: ctx.prompts(),
+                turns: ctx.multi.turns,
+                prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
                 sizing_reason: sizing.reason.clone(),
             };
@@ -2026,6 +2070,7 @@ impl Engine {
         low: bool,
         escrow_cap: f64,
         staging_terms: Option<(f64, i64)>,
+        min_turns: usize,
     ) -> Option<(f64, i64)> {
         if model_hash.is_empty() {
             return None;
@@ -2058,7 +2103,7 @@ impl Engine {
         let res = session::run_with_timeout(&cli, &args, &BTreeMap::new(), None, Duration::from_secs(90));
         let start = res.stdout.find(['{', '['])?;
         let v: Value = serde_json::from_str(&res.stdout[start..]).ok()?;
-        best_live_offer(&v, low)
+        best_live_offer_turns(&v, low, min_turns)
     }
 
     fn execute_session(&self, st: &AgentState, req: &SessionRequest, now: i64, mult: Option<f64>) -> Outcome {
@@ -2068,9 +2113,9 @@ impl Engine {
         st.log(
             "INFO",
             &format!(
-                "spend: CONFIRMED {} escrow={:.6} fee_est={:.6} (estimate, not paid fee) miner={} model={} duration={} via={} open_mode={} sizing={}",
+                "spend: CONFIRMED {} escrow={:.6} fee_est={:.6} (estimate, not paid fee) miner={} model={} duration={} via={} open_mode={} turns={} prompt_idx={} sizing={}",
                 req.label, req.escrow, req.fee_estimate, req.miner, req.model, req.duration, req.via,
-                if req.sdk_path { "sdk" } else { "cli49" }, req.sizing_reason
+                if req.sdk_path { "sdk" } else { "cli49" }, req.turns, req.prompt_idx, req.sizing_reason
             ),
             now,
         );
@@ -2105,6 +2150,10 @@ impl Engine {
         env.insert("ENDPOINT".into(), req.endpoint.clone());
         env.insert("MAX_FLOP".into(), esc6(req.escrow));
         env.insert("PROMPT".into(), req.prompt.clone());
+        // Multi-turn: prompts list via env only, never argv.
+        env.insert("TURNS".into(), req.turns.to_string());
+        env.insert("PROMPTS_JSON".into(), serde_json::to_string(&req.prompts).unwrap_or_else(|_| "[]".into()));
+        env.insert("PROMPT_IDX".into(), req.prompt_idx.to_string());
         env.insert("SESSION_ATTEMPT_ID".into(), attempt_id.clone());
         // Per-wallet tx serialization (Phase 3): session-open and
         // native/Node reclaim share the account nonce. Reclaim holds
@@ -2366,6 +2415,11 @@ impl Engine {
             "stderr_tail": session::stderr_tail(&res.stderr, 20, 2000),
             "wrapper_exit": res.rc,
             "sizing_reason": req.sizing_reason,
+            "turns": req.turns,
+            "prompt_idx": req.prompt_idx,
+            "verified_turns": last.get("verified_turns").cloned().unwrap_or(json!(null)),
+            "aggregate_gn": last.get("aggregate_gn").cloned().unwrap_or(json!(null)),
+            "per_turn_gn": last.get("per_turn_gn").cloned().unwrap_or(json!(null)),
             "attempt_id": attempt_id,
         }));
         st.put(
@@ -3400,15 +3454,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, multi: MultiTurn::single(), agent_num: 1, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, multi: MultiTurn::single(), agent_num: 1, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, multi: MultiTurn::single(), agent_num: 1, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides

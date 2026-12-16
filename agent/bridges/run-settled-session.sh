@@ -55,6 +55,12 @@ VIA="${VIA:-offer}"
 # sets this per agent from state/session_open_mode; default cli.
 SESSION_OPEN_MODE="${SESSION_OPEN_MODE:-cli}"
 SDK_BRIDGE="${SDK_BRIDGE:-$FLOP_DIR/run-session-sdk.mjs}"
+# Multi-turn (17 Dec 2026): TURNS=2-3 + sdk mode + via=offer uses
+# run-session-sdk-multi.mjs (ChannelSession.chatTurn loop, signed
+# offer maxTurns>=TURNS). TURNS=1/absent = single-turn bridge
+# (rollback). Prompts travel via PROMPTS_JSON env only, never argv.
+TURNS="${TURNS:-1}"
+SDK_MULTI_BRIDGE="${SDK_MULTI_BRIDGE:-$FLOP_DIR/run-session-sdk-multi.mjs}"
 RPC="${RPC:-}"
 MAX_DURATION="${MAX_DURATION:-1200}"
 # Open-tx fee estimate: the loop passes the live fee quote. Default is
@@ -140,6 +146,13 @@ PYEOF
 [ -n "${ENDPOINT:-}" ] || fail "ENDPOINT is required (https origin from the offer)"
 [ -n "${MAX_FLOP:-}" ] || fail "MAX_FLOP is required (escrow in FLOP; escrow = spend)"
 [ -n "${PROMPT:-}" ]   || fail "PROMPT is required (a real job, not a fake loop)"
+case "$TURNS" in 1|2|3) ;; *) fail "TURNS must be 1, 2 or 3, got: $TURNS" ;; esac
+if [ "$TURNS" != "1" ]; then
+  [ "$SESSION_OPEN_MODE" = "sdk" ] || fail "multi-turn (TURNS=$TURNS) is funded-sdk only"
+  [ "$VIA" = "offer" ] || fail "multi-turn (TURNS=$TURNS) is signed-offer only (force is maxTurns=1)"
+  [ -n "${PROMPTS_JSON:-}" ] || fail "multi-turn requires PROMPTS_JSON (env only)"
+  SDK_BRIDGE="$SDK_MULTI_BRIDGE"
+fi
 case "$SESSION_OPEN_MODE" in
   cli) [ -x "$CLI" ] || fail "CLI not found at $CLI" ;;
   sdk) [ -f "$SDK_BRIDGE" ] || fail "SDK bridge not found at $SDK_BRIDGE" ;;
@@ -194,6 +207,7 @@ if [ "$SESSION_OPEN_MODE" = "sdk" ]; then
         "MAX_DURATION=$MAX_DURATION" "MAX_TOKENS=$MAX_TOKENS"
         "FEE_ESTIMATE=$FEE_ESTIMATE" "FEE_MAX_FLOP=$FEE_MAX"
         "ESCROW_CAP_FLOP=$ESCROW_CAP_FLOP" "SDK_MAX_MULT=${SDK_MAX_MULT:-85}"
+        "TURNS=$TURNS"
     node "$SDK_BRIDGE"
   )
 else
@@ -303,6 +317,7 @@ export FLOP_SESSION_PW
 FLOP_SESSION_PW="$(cat "$PASSWORD_FILE")"
 # Bridge takes the prompt via env only (never argv/command.txt).
 [ "$SESSION_OPEN_MODE" = "sdk" ] && export PROMPT
+[ "$TURNS" != "1" ] && export PROMPTS_JSON
 # Parallel open serialization marker (daemon holds wallet_tx.lock
 # until 60s past this file, then releases for inference overlap).
 [ -n "${SESSION_ATTEMPT_ID:-}" ] && : > "$FLOP_DIR/state/session_opening-$SESSION_ATTEMPT_ID" 2>/dev/null || true
@@ -608,6 +623,10 @@ row = {
     "cooperative": cooperative if isinstance(cooperative, bool) else None,
     "started_at": int(sys.argv[12]), "finished_at": int(time.time()),
     "via": sys.argv[13], "endpoint": sys.argv[14],
+    "verified_turns": obj.get("verified_turns"),
+    "aggregate_gn": obj.get("aggregate_gn"),
+    "per_turn_gn": obj.get("per_turn_gn"),
+    "turns_requested": obj.get("turns_requested"),
 }
 tmp = dst + ".tmp." + str(os.getpid())
 json.dump(row, open(tmp, "w"), indent=2); os.replace(tmp, dst)

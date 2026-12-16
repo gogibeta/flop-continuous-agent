@@ -63,6 +63,21 @@ watchdog in tmux. From then on everything is automatic:
   multiplier when that exceeds 1.2). Missing/stale multiplier data
   refuses fail-closed on every path; a proven pre-open ceiling
   refusal refunds the counted attempt.
+- **Multi-turn sessions (funded SDK only, 17 Dec 2026)**: protocol/SDK
+  low-level is multi-turn native (signed offers grant `maxTurns`, mostly
+  1024) but CLI/`runDirectSession` are single-turn, so
+  `agent/bridges/run-session-sdk-multi.mjs` loops
+  `ChannelSession.chatTurn()` 2-3 turns on one channel (full history,
+  per-turn tariff guard `forceSettlePayable <= escrow`, deadline stop
+  at <=525s left, settle verified prefix on any turn error, one
+  counted attempt per channel). Signed-offer only
+  (`offer.maxTurns >= TURNS`); escrow sizing sums Gn over all turns
+  (ceiling 27 unchanged, regime-B floor unchanged). Enable per funded
+  agent: `echo canary2 > <agent>/state/multi_turn_mode` (canary forces
+  parallel=1; `on2`/`on3` allow normal parallel). Rollback:
+  `echo off > <agent>/state/multi_turn_mode`. Friends/CLI/low-balance
+  always single-turn. Prompt pool: 48 initial + 24 follow-ups
+  (`agent/rust-fleet/src/prompt_pool.rs`, `prompts/session-prompts.md`).
 - **Fee-dip sniper** wakes low-balance wallets when the open fee
   falls to <=0.24 so fresh wallets can afford their first settle.
 - **Reclaim / automatic refund** (every discovered agent): per-cycle

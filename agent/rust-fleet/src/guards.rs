@@ -282,8 +282,36 @@ pub fn adaptive_escrow(
     regime_ratio: Option<f64>,
     measured_value: Option<f64>,
 ) -> EscrowSizing {
+    adaptive_escrow_turns(g, balance, fee, reserve, ratio_floor, live_min,
+        model_slug, prompt_tokens, paid_per_gn, regime_ratio, measured_value, 1)
+}
+
+/// Multi-turn adaptive escrow (17 Dec 2026): escrow covers the
+/// WHOLE channel, so identified compute scales with total Gn —
+/// prompt_tokens is the sum over all turns sent and output is
+/// turns x max_tokens (1536/turn hard guard unchanged). Regime-B
+/// measured value (voucher delta of a 1-turn settle) scales by
+/// turns, since voucher ~= Gn x coefficient. Ceiling 27, ratio
+/// floor, funded floor and +2.5% margin are unchanged; sizing
+/// still collapses to the ratio floor under regime B.
+#[allow(clippy::too_many_arguments)]
+pub fn adaptive_escrow_turns(
+    g: &Guards,
+    balance: f64,
+    fee: f64,
+    reserve: f64,
+    ratio_floor: f64,
+    live_min: f64,
+    model_slug: &str,
+    prompt_tokens: f64,
+    paid_per_gn: Option<f64>,
+    regime_ratio: Option<f64>,
+    measured_value: Option<f64>,
+    turns: usize,
+) -> EscrowSizing {
+    let turns = turns.clamp(1, 3);
     let params = model_params_b(model_slug).unwrap_or(14.0);
-    let tokens = prompt_tokens.max(0.0) + g.max_tokens as f64;
+    let tokens = prompt_tokens.max(0.0) + turns as f64 * g.max_tokens as f64;
     let gn = 2.0 * params * tokens;
     let rate = paid_per_gn
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -291,7 +319,7 @@ pub fn adaptive_escrow(
         .clamp(NETWORK_PAID_PER_GN_P25, NETWORK_PAID_PER_GN_P75);
     let network_value = gn * rate;
     let (identified, regime) = match (regime_ratio, measured_value) {
-        (Some(r), Some(v)) if r < 0.9 && v > 0.0 => (v, "measured-regime-B"),
+        (Some(r), Some(v)) if r < 0.9 && v > 0.0 => (v * turns as f64, "measured-regime-B"),
         (Some(r), _) if r >= 0.9 => (network_value, "voucher=escrow"),
         _ => (network_value, "network-value"),
     };
@@ -312,8 +340,8 @@ pub fn adaptive_escrow(
         gn,
         paid_per_gn: rate,
         reason: format!(
-            "adaptive[{} model={} params={}B tokens={:.0} gn={:.0} rate={:.3e} identified={:.3} +2.5% live_min={:.3} cap={} ceiling={:.3} -> escrow={:.6}]",
-            regime, model_slug, params, tokens, gn, rate, identified, live_min,
+            "adaptive[{} model={} params={}B turns={} tokens={:.0} gn={:.0} rate={:.3e} identified={:.3} +2.5% live_min={:.3} cap={} ceiling={:.3} -> escrow={:.6}]",
+            regime, model_slug, params, turns, tokens, gn, rate, identified, live_min,
             g.escrow_cap, ceiling, escrow
         ),
     }
@@ -816,26 +844,47 @@ pub fn probe_ok(resp: Option<&Value>, expected_model: &str) -> bool {
     true
 }
 
-pub const PROMPT_POOL: [&str; 18] = [
-    "Write a structured analysis of about 1,300 words on state-channel settlement and off-chain payment channels in decentralized inference networks. Use numbered sections covering: commitment schemes, HTLC/voucher metering, dispute windows, finality vs throughput, griefing vectors, mitigations. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on verifiable compute and deterministic inference metering in peer-to-peer GPU networks. Use numbered sections covering: token accounting, attestation vs optimistic verification, latency overhead, Sybil defenses, fee markets. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on mesh routing, NAT traversal and congestion control for AI inference workloads. Use numbered sections covering: DHT/gossip discovery, relay economics, backpressure, tail latency, fault-tolerant failover. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on database index design for time-series workloads at scale. Use numbered sections covering: B-tree vs LSM trade-offs, compaction, write amplification, query planning, caching layers. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on incident response for a distributed system with cascading failures. Use numbered sections covering: detection, blast-radius control, rollback strategy, communication, postmortem structure. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on compiler optimization passes for a small language. Use numbered sections covering: IR design, constant folding, dead-code elimination, register allocation, correctness proofs. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on threat modeling for a self-hosted home server. Use numbered sections covering: attack surface, authentication, network segmentation, backups, monitoring, update policy. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on the economics of open-source infrastructure funding. Use numbered sections covering: maintainer burnout, sponsorship models, foundation governance, sustainability metrics. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on designing a rate limiter for a public API. Use numbered sections covering: token bucket vs sliding window, distributed counters, fairness, abuse patterns, observability. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on migrating a monolith to modular services without downtime. Use numbered sections covering: strangler pattern, data ownership, contract testing, deployment sequencing, rollback. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on how vaccines train the immune system. Use numbered sections covering: antigen presentation, memory cells, herd effects, adjuvants, waning immunity. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on the history and engineering of suspension bridges. Use numbered sections covering: load paths, cable materials, aerodynamics, inspection, notable failures and lessons. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on soil health and regenerative agriculture practices. Use numbered sections covering: microbial networks, cover crops, water retention, carbon measurement, yield trade-offs. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on designing a personal knowledge management system. Use numbered sections covering: capture, organization, retrieval, spaced repetition, tool lock-in risks. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on the physics of ocean tides and coastal flooding. Use numbered sections covering: lunar forcing, resonance, storm surge, forecasting models, mitigation engineering. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on evaluating a startup business model critically. Use numbered sections covering: unit economics, moats, distribution, churn, capital efficiency, failure modes. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on accessibility engineering for web applications. Use numbered sections covering: semantic HTML, keyboard navigation, screen readers, contrast, testing workflows. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-    "Write a structured analysis of about 1,300 words on how GPS positioning actually works. Use numbered sections covering: trilateration, clock errors, atmospheric delay, multipath, augmentation systems. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
-];
+/// Expanded prompt pool (48 initial + 24 follow-ups, 17 Dec 2026
+/// multi-turn): defined in prompt_pool.rs, re-exported here so
+/// existing `crate::guards::*` call sites keep working.
+pub use crate::prompt_pool::{
+    followup_idx, initial_prompt_idx, next_free_prompt_idx, prompt_tokens_estimate,
+    render_followup, render_followup_with_excerpt, session_prompt_tokens, session_prompts,
+    FOLLOWUP_KINDS, FOLLOWUP_OUTPUT_WORDS, FOLLOWUP_POOL, PROMPT_OUTPUT_WORDS, PROMPT_POOL,
+    PROMPT_TOPICS,
+};
+
+/// Multi-turn mode from state/multi_turn_mode (17 Dec 2026).
+/// Exact values only; anything else (incl. missing) = single-turn
+/// rollback default. `canary2`/`canary3`: multi-turn, parallel
+/// forced 1 (first live proof). `on2`/`on3`: multi-turn with the
+/// normal funded parallel allowance. Effective ONLY on the
+/// funded-sdk path for a FUNDED_SDK_APPROVED agent — friends,
+/// CLI, low-balance and bootstrap always stay single-turn, so a
+/// flag copied to a friend can never enable it. One counted
+/// attempt per channel regardless of turns (attempt accounting
+/// is per session open, unchanged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiTurn {
+    pub turns: usize, // 1 = single-turn
+    pub canary: bool,
+}
+impl MultiTurn {
+    pub fn single() -> Self { MultiTurn { turns: 1, canary: false } }
+    pub fn is_multi(&self) -> bool { self.turns > 1 }
+}
+pub fn resolve_multi_turn(flag: Option<&str>, sdk_path: bool, funded_sdk_approved: bool) -> MultiTurn {
+    if !sdk_path || !funded_sdk_approved {
+        return MultiTurn::single();
+    }
+    match flag.map(|s| s.trim()) {
+        Some("canary2") => MultiTurn { turns: 2, canary: true },
+        Some("canary3") => MultiTurn { turns: 3, canary: true },
+        Some("on2") => MultiTurn { turns: 2, canary: false },
+        Some("on3") => MultiTurn { turns: 3, canary: false },
+        _ => MultiTurn::single(),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -988,6 +1037,28 @@ mod tests {
         let sb27 = adaptive_escrow(&g27, 100.0, 1.1, 1.5, 2.2, 0.01, "qwen/qwen3-14b", 1600.0, None, r, m);
         assert!((sb27.escrow - 2.2).abs() < 1e-9, "{}", sb27.reason);
     }
+
+    #[test]
+    fn multi_turn_flag_and_sizing() {
+        // Flag exact values, funded-sdk approved only.
+        assert_eq!(resolve_multi_turn(Some("canary2\n"), true, true), MultiTurn { turns: 2, canary: true });
+        assert_eq!(resolve_multi_turn(Some("on3"), true, true).turns, 3);
+        assert_eq!(resolve_multi_turn(Some("off"), true, true).turns, 1);
+        assert_eq!(resolve_multi_turn(None, true, true).turns, 1);
+        assert_eq!(resolve_multi_turn(Some("canary2"), false, true).turns, 1, "cli/friend never multi");
+        assert_eq!(resolve_multi_turn(Some("canary2"), true, false).turns, 1, "unapproved never multi");
+        assert_eq!(resolve_multi_turn(Some("CANARY2"), true, true).turns, 1, "exact value only");
+        // Sizing scales with total Gn, ceiling 27 unchanged.
+        let mut g27 = g(); g27.escrow_cap = 27.0;
+        let one = adaptive_escrow_turns(&g27, 74.58, 0.1, 1.2, 0.6, 0.5, "qwen/qwen3-14b", 300.0, None, None, None, 1);
+        let two = adaptive_escrow_turns(&g27, 74.58, 0.1, 1.2, 0.6, 0.5, "qwen/qwen3-14b", 600.0, None, None, None, 2);
+        assert!(two.gn > one.gn * 1.9 && two.escrow > one.escrow, "2-turn identified > 1-turn");
+        assert!(two.reason.contains("turns=2"));
+        // Regime B still collapses to ratio floor (measured x turns tiny).
+        let rb = adaptive_escrow_turns(&g27, 12.09, 0.07, 1.2, 0.6, 0.46, "qwen/qwen3-14b", 600.0, None, Some(0.0016), Some(0.001), 2);
+        assert!((rb.escrow - 0.6).abs() < 1e-9, "regime-B floor, got {}", rb.escrow);
+    }
+
     #[test]
     fn attempts_rollover_and_pause() {
         let a = Attempts::today("2026-12-13", "24", "2026-12-14");

@@ -598,6 +598,14 @@ pub fn sort_low_offer(cands: &mut [Candidate], now: i64) {
 /// Returns (live_min_escrow, max_duration). Low-balance prefers
 /// affordable escrow; funded prefers duration>=1200 then cheap.
 pub fn best_live_offer(cli_json: &Value, low_eligible: bool) -> Option<(f64, i64)> {
+    best_live_offer_turns(cli_json, low_eligible, 1)
+}
+
+/// Multi-turn variant: when min_turns > 1 the signed offer must
+/// explicitly grant maxTurns >= min_turns (98/100 live offers
+/// grant 1024, 17 Dec 2026); a missing maxTurns field fails
+/// closed for multi-turn, never assumed.
+pub fn best_live_offer_turns(cli_json: &Value, low_eligible: bool, min_turns: usize) -> Option<(f64, i64)> {
     let offers = rows_of(cli_json);
     let mut best: Option<((i64, f64, i64, i64), f64, i64)> = None;
     for o in &offers {
@@ -609,6 +617,12 @@ pub fn best_live_offer(cli_json: &Value, low_eligible: bool) -> Option<(f64, i64
         let dur = dur_of(i.get("maxDuration"));
         if esc <= 0.0 || dur < 600 {
             continue;
+        }
+        if min_turns > 1 {
+            let mt = i.get("maxTurns").and_then(json_f64).unwrap_or(0.0);
+            if mt < min_turns as f64 {
+                continue;
+            }
         }
         let key = if low_eligible {
             (
@@ -894,6 +908,14 @@ mod tests {
         ]});
         assert_eq!(best_live_offer(&cli, true), Some((0.5, 900)));
         assert_eq!(best_live_offer(&cli, false), Some((0.98, 1200)));
+        // Multi-turn: maxTurns>=N required, missing field fails closed.
+        let multi = serde_json::json!({"data":[
+            {"offer":{"minEscrow":"460000000000000000","maxDuration":1200,"maxTurns":1}},
+            {"offer":{"minEscrow":"980000000000000000","maxDuration":1200,"maxTurns":1024}},
+            {"offer":{"minEscrow":"500000000000000000","maxDuration":1200}}
+        ]});
+        assert_eq!(best_live_offer_turns(&multi, false, 2), Some((0.98, 1200)));
+        assert_eq!(best_live_offer_turns(&multi, false, 1), Some((0.46, 1200)));
     }
     #[test]
     fn catalog_real_shape_pick_fallbacks() {
