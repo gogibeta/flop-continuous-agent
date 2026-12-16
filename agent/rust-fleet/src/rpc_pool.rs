@@ -9,6 +9,17 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 static CURRENT: RwLock<Option<String>> = RwLock::new(None);
+/// Last benchmark ranking for dashboard (host only, never keyed URL).
+static RANKING: RwLock<Option<(i64, Vec<(String, Option<u128>, Option<u64>, usize)>, Option<String>)>> = RwLock::new(None);
+pub fn ranking_json() -> serde_json::Value {
+    match RANKING.read().unwrap().as_ref() {
+        Some((ts, rows, chosen)) => serde_json::json!({
+            "benchmark_ts": ts, "chosen_host": chosen,
+            "endpoints": rows.iter().map(|(h, ms, ht, ok)| serde_json::json!({"host": h, "median_ms": ms, "height": ht, "ok": ok})).collect::<Vec<_>>(),
+        }),
+        None => serde_json::json!({"benchmark_ts": null, "chosen_host": null, "endpoints": []}),
+    }
+}
 pub const BENCH_INTERVAL_SECS: u64 = 1800; // 30 minutes, user order
 
 pub fn current(fallback: &str) -> String {
@@ -134,6 +145,11 @@ pub fn run_benchmark(urls: &[String]) -> Option<String> {
     if let Some(c) = &chosen {
         *CURRENT.write().unwrap() = Some(c.clone());
     }
+    *RANKING.write().unwrap() = Some((
+        crate::util::now_epoch(),
+        benches.iter().map(|b| (host_of(&b.url), b.median_ms, b.height, b.ok)).collect(),
+        chosen.as_deref().map(host_of),
+    ));
     chosen
 }
 
