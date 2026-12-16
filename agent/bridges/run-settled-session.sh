@@ -329,7 +329,7 @@ FLOP_SESSION_PW="$(cat "$PASSWORD_FILE")"
 # bridge child. Never added to CMD, so dry-run output and
 # command.txt (both print CMD verbatim) cannot contain the key.
 if [ "$TURNS" != "1" ]; then
-  export HMS_API_KEY HMS_BASE_URL HMS_MODEL PROMPT_GEN PROMPT_TOPIC
+  export HMS_API_KEY HMS_BASE_URL HMS_MODEL BITLLM_BASE_URL BITLLM_API_KEY BITLLM_MODELS PROMPT_GEN PROMPT_TOPIC
 fi
 # Parallel open serialization marker (daemon holds wallet_tx.lock
 # until 60s past this file, then releases for inference overlap).

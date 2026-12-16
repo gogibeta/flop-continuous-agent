@@ -27,7 +27,7 @@ REPO="$PWD"
 # password, an HMS key) must survive the .env round-trip intact;
 # the old space-joined string truncated them at the first space.
 declare -A _PRESET=()
-for _v in FLEET_ROOT AGENT_COUNT DASHBOARD_PASSWORD DASHBOARD_PORT DASHBOARD_PUBLIC_PORT FLOP_RPC_URL FLOP_RPC_URLS SKIP_BUILD HMS_API_KEY HMS_BASE_URL HMS_MODEL; do
+for _v in FLEET_ROOT AGENT_COUNT DASHBOARD_PASSWORD DASHBOARD_PORT DASHBOARD_PUBLIC_PORT FLOP_RPC_URL FLOP_RPC_URLS SKIP_BUILD HMS_API_KEY HMS_BASE_URL HMS_MODEL BITLLM_BASE_URL BITLLM_API_KEY BITLLM_MODELS; do
   _PRESET[$_v]=${!_v:-}
 done
 if [ -f .env ]; then set -a; # shellcheck disable=SC1091
@@ -324,6 +324,9 @@ if [ -n "${HMS_API_KEY:-}" ]; then
     printf 'export HMS_API_KEY=%q\n' "$HMS_API_KEY"
     printf 'export HMS_BASE_URL=%q\n' "${HMS_BASE_URL:-https://100milionseek.top/v1}"
     printf 'export HMS_MODEL=%q\n' "${HMS_MODEL:-deepseek-v4.1-flash-free}"
+    [ -n "${BITLLM_BASE_URL:-}" ] && printf 'export BITLLM_BASE_URL=%q\n' "$BITLLM_BASE_URL"
+    [ -n "${BITLLM_API_KEY:-}" ] && printf 'export BITLLM_API_KEY=%q\n' "$BITLLM_API_KEY"
+    [ -n "${BITLLM_MODELS:-}" ] && printf 'export BITLLM_MODELS=%q\n' "$BITLLM_MODELS"
   } > "$BIN_DIR/prompt-gen-env.sh"
   echo "prompt-gen-env.sh written (mode 600; key from .env, not printed)"
 else

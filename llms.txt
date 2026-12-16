@@ -15,6 +15,6 @@ Research prompt generator (multi-turn only, optional): HMS_API_KEY in
 .env enables agent/bridges/prompt-gen.mjs (free OpenAI-compatible API,
 default https://100milionseek.top/v1 deepseek-v4.1-flash-free) to write
 initial prompt from pool topic + follow-ups from miner replies;
-capped-timeout + auto-retry + 48/24 pool fallback, never blocks/strands
+provider chain primary -> BitLLM fallback (BITLLM_BASE_URL/BITLLM_MODELS best-first) -> 48/24 pool; capped-timeout + auto-retry, never blocks/strands
 a channel; prompt_sources in session JSON; guards incl max_tokens 1536
 unchanged. No key = pool prompts.
