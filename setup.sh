@@ -22,7 +22,7 @@ REPO="$PWD"
 # .env provides defaults; variables already set in the environment win
 # (so SETUP_DRY_RUN=1 FLEET_ROOT=/tmp/x bash setup.sh stays in /tmp).
 _PRESET=""
-for _v in FLEET_ROOT AGENT_COUNT DASHBOARD_PASSWORD DASHBOARD_PORT DASHBOARD_PUBLIC_PORT FLOP_RPC_URL SKIP_BUILD; do
+for _v in FLEET_ROOT AGENT_COUNT DASHBOARD_PASSWORD DASHBOARD_PORT DASHBOARD_PUBLIC_PORT FLOP_RPC_URL FLOP_RPC_URLS SKIP_BUILD; do
   eval "_PRESET=\"$_PRESET $_v=\${$_v-}\""
 done
 if [ -f .env ]; then set -a; # shellcheck disable=SC1091
@@ -249,6 +249,7 @@ export SDK_FEE_MAX_FLOP=$AGENT_SDK_FEE
 export FUNDED_SDK_APPROVED=$AGENT_APPROVED
 export MAX_PARALLEL_SESSIONS=$AGENT_PAR
 export FLOP_RPC_URL=$FLOP_RPC_URL
+export FLOP_RPC_URLS=${FLOP_RPC_URLS:-}
 cd $D || exit 1
 exec $BIN run --root $FLEET_ROOT --confirm-spend "\$@"
 EOF

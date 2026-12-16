@@ -16,6 +16,7 @@ mod keystore;
 mod ops;
 mod reclaim_native;
 mod registry;
+mod rpc_pool;
 mod session;
 mod state;
 mod util;
@@ -189,6 +190,10 @@ fn build_config(args: &Args) -> FleetConfig {
             .get("FLOP_RPC_URL")
             .cloned()
             .unwrap_or_else(|| "wss://flop-testnet-rpc.publicnode.com".into()),
+        rpc_urls: env
+            .get("FLOP_RPC_URLS")
+            .map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+            .unwrap_or_default(),
         guards,
         agents,
     }
@@ -705,6 +710,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            crate::rpc_pool::spawn(cfg.rpc_urls.clone()); // 30-min re-benchmark, fastest-healthy
             let interval = cfg.loop_interval_secs;
             let engine = Arc::new(engine::curl_engine(cfg));
             // hourly stranded-escrow scan+reclaim thread (master
