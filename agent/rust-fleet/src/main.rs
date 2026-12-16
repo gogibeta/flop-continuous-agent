@@ -21,7 +21,7 @@ mod session;
 mod state;
 mod util;
 
-use config::{discover_agent, process_env_map, FleetConfig, Guards};
+use config::{discover_agent, discover_agents, process_env_map, FleetConfig, Guards};
 use engine::Engine;
 use http::FixtureTransport;
 use serde_json::json;
@@ -156,7 +156,7 @@ fn build_config(args: &Args) -> FleetConfig {
         eprintln!("refusing: --staging with live root /opt; pass --root <staging dir>");
         std::process::exit(2);
     }
-    let agents: Vec<_> = (1..=10).map(|n| discover_agent(&root, n, &env)).collect();
+    let agents: Vec<_> = discover_agents(&root, &env);
     // Guards: agent-01 run-loop exports are the fleet template, env wins.
     let mut guard_env = agents
         .first()

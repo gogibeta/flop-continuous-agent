@@ -56,6 +56,9 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
     let (mut total_bal, mut total_vouch, mut up) = (0.0f64, 0.0f64, 0u32);
     for n in 1..=10u32 {
         let base = crate::config::FleetConfig::agent_dir(root, n);
+        if !base.is_dir() {
+            continue; // removed agent: no phantom tab/row
+        }
         let sp = base.join("dashboard/status.json");
         let mut a = json!({"num": format!("{:02}", n), "up": false});
         match std::fs::read_to_string(&sp)
@@ -112,7 +115,7 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
         agents.push(a);
     }
     json!({
-        "ts": now, "agents": agents, "up": up, "total": 10,
+        "ts": now, "total": agents.len(), "agents": agents, "up": up,
         "total_balance": (total_bal * 1e6).round() / 1e6,
         "total_vouchers": (total_vouch * 100.0).round() / 100.0,
     })
@@ -484,10 +487,10 @@ mod tests {
         let now = now_epoch();
         let p = build_fleet_payload(&root, now);
         assert_eq!(p["up"], 2);
-        assert_eq!(p["total"], 10);
+        assert_eq!(p["total"], 2);
         assert_eq!(p["total_balance"], 21.0);
         assert_eq!(p["total_vouchers"], 5.0);
-        assert_eq!(p["agents"].as_array().unwrap().len(), 10);
+        assert_eq!(p["agents"].as_array().unwrap().len(), 2);
         // unknown balance/vouchers render null, never 0.0, and are
         // excluded from totals (not summed as zero-balance agents)
         let dir = crate::config::FleetConfig::agent_dir(&root, 3).join("dashboard");
@@ -522,11 +525,15 @@ mod tests {
         assert!(tail_lines(&dir.join("missing.log"), 3).is_empty());
     }
     #[test]
-    fn index_has_11_tabs() {
+    fn index_tabs_match_existing_agents() {
+        let root = std::env::temp_dir().join(format!("flop-tabs-{}", crate::util::rand_u64()));
+        for n in [1u32, 6, 7, 8, 10] {
+            std::fs::create_dir_all(crate::config::FleetConfig::agent_dir(&root, n)).unwrap();
+        }
         let cfg = DashboardConfig {
-            root: std::env::temp_dir(),
-            agent01_dir: std::env::temp_dir(),
-            dash_dir: std::env::temp_dir(),
+            root: root.clone(),
+            agent01_dir: root.clone(),
+            dash_dir: root.clone(),
             hash_file: PathBuf::from("/nonexistent"),
             bind: "127.0.0.1".into(),
             port: 0,
@@ -534,6 +541,6 @@ mod tests {
             staging: true,
         };
         let html = render_index(&cfg, now_epoch());
-        assert_eq!(html.matches("data-tab=").count(), 11);
+        assert_eq!(html.matches("data-tab=").count(), 6); // fleet + 5 agents
     }
 }

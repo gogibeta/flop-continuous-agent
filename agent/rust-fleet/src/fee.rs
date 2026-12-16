@@ -216,8 +216,7 @@ pub const TRIGGER_COOLDOWN: i64 = 1800;
 /// Reclaim-wake order: escrow-locked below-1 agents first, then
 /// the rest of the below-1 class, funded last (bal<1 gate in the
 /// sniper excludes funded anyway). All 10 covered (16 Dec 2026).
-pub const RECLAIM_ORDER: [&str; 10] =
-    ["02", "03", "05", "09", "04", "07", "08", "10", "01", "06"];
+pub const RECLAIM_ORDER: [&str; 5] = ["07", "08", "10", "01", "06"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SniperEval {

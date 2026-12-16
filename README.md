@@ -9,6 +9,8 @@ This is the exact system running live since 14 Dec 2026
 
 ## Quickstart — only add your keys in env
 
+> Live fleet note (17 Dec 2026): operator fleet reduced 10 -> 5 agents (01/06/07/08/10); locked 02/03/04/05/09 archived privately and removed, no replacements. Discovery is existing-dir based, so AGENT_COUNT template installs work at any count.
+
 Prerequisites: Linux x86_64, `tmux`, `node` 22 + `npm`, `python3`,
 `curl`. (Rust is installed automatically by setup if missing.)
 

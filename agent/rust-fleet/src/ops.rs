@@ -394,7 +394,7 @@ pub fn sniper_poll(engine: &Engine, state: &mut SniperState, write_triggers: boo
         // interval is preserved (CPU/registry guard): every eligible
         // dip-queue wallet gets its wake, in agent-number order,
         // each once per episode.
-        for num in 1..=10u32 {
+        for num in cfg.agents.iter().map(|a| a.num) {
             let n = format!("{:02}", num);
             let already = ep["dip"]["triggered"]
                 .as_array()
