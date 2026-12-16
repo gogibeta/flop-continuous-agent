@@ -15,6 +15,7 @@ mod guards;
 mod http;
 mod keystore;
 mod ops;
+mod prompt_pool;
 mod reclaim_native;
 mod registry;
 mod rpc_pool;

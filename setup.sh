@@ -207,7 +207,7 @@ for N in $(seq 1 "$AGENT_COUNT"); do
 
   # bridge scripts the daemon shells out to (session open, dashboard
   # generation, reclaim fallback) — identity placeholders filled in
-  for f in run-settled-session.sh run-session-sdk.mjs reclaim-timeout.mjs \
+  for f in run-settled-session.sh run-session-sdk.mjs run-session-sdk-multi.mjs reclaim-timeout.mjs \
            claim-async-faucet.mjs find-channel-by-tx.mjs; do
     [ -f "agent/bridges/$f" ] && cp "agent/bridges/$f" "$D/$f"
   done
