@@ -151,8 +151,8 @@ pub fn limits_unreadable_backoff(consecutive_failures: u32) -> Option<i64> {
 /// Proxy rotation is NOT used to multiply grants — only when the
 /// direct egress is ip-locked (existing decide() rule).
 pub fn priority_friend(day_number: i64) -> u32 {
-    const FRIENDS: [u32; 8] = [2, 3, 4, 5, 7, 8, 9, 10];
-    FRIENDS[day_number.rem_euclid(8) as usize]
+    const FRIENDS: [u32; 3] = [7, 8, 10]; // 02/03/04/05/09 removed 17 Dec 2026
+    FRIENDS[day_number.rem_euclid(3) as usize]
 }
 pub fn faucet_priority(agent_num: u32, day_number: i64) -> bool {
     agent_num == 1 || agent_num == 6 || agent_num == priority_friend(day_number)

@@ -68,6 +68,11 @@ fn simulate_writes_catalog_cheapest_and_dashboard_bridge() {
 #[test]
 fn hourly_reclaim_dry_run_reports_all_agents() {
     let root = std::env::temp_dir().join(format!("flop-it-hourly-{}", std::process::id()));
+    for n in [1u32, 6, 7, 8, 10] {
+        let dir = if n == 1 { root.join("flop-agent") } else { root.join(format!("flop-agent-{:02}", n)) };
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+    }
     let out = Command::new(bin())
         .args([
             "reclaim",
@@ -81,7 +86,7 @@ fn hourly_reclaim_dry_run_reports_all_agents() {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(out.status.success(), "{}", text);
-    assert_eq!(text.matches("dry-run").count(), 10, "one line per agent: {}", text);
+    assert_eq!(text.matches("dry-run").count(), 5, "one line per agent: {}", text);
     assert!(text.contains("hourly scan/reclaim done"));
 }
 #[test]

@@ -476,6 +476,19 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
     }
 }
 
+/// Discover agents whose directories actually exist under root
+/// (17 Dec 2026: locked agents 02/03/04/05/09 removed from the
+/// active fleet; discovery must not resurrect them as phantom
+/// agents with empty identity/balance). Template installs create
+/// exactly the dirs they want (AGENT_COUNT), so existing-dir
+/// discovery is the fleet definition.
+pub fn discover_agents(root: &Path, env: &BTreeMap<String, String>) -> Vec<AgentConfig> {
+    (1..=10)
+        .filter(|n| FleetConfig::agent_dir(root, *n).is_dir())
+        .map(|n| discover_agent(root, n, env))
+        .collect()
+}
+
 pub fn process_env_map() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
@@ -483,6 +496,17 @@ pub fn process_env_map() -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discover_agents_skips_removed_dirs() {
+        let root = std::env::temp_dir().join(format!("flop-disc-{}", crate::util::rand_u64()));
+        for n in [1u32, 6, 7, 8, 10] {
+            std::fs::create_dir_all(FleetConfig::agent_dir(&root, n).join("keys")).unwrap();
+        }
+        let agents = discover_agents(&root, &BTreeMap::new());
+        let nums: Vec<u32> = agents.iter().map(|a| a.num).collect();
+        assert_eq!(nums, vec![1, 6, 7, 8, 10]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn guard_defaults_exact() {
         let g = Guards::default();
