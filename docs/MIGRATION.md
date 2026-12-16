@@ -116,7 +116,8 @@ watchdog first, drain bridges, start Rust, verify).
 tmux ls
 # expect: flop-rust, flop-dash, flop-dash-pub, flop-watchdog (+tailscaled)
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/        # 401
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:27117/       # 401
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:27117/       # 401 login page, no data
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:27117/login  # 200 login form
 tail -f /opt/flop-agent/logs/flop-rust-$(date -u +%F).log
 ```
 
@@ -198,3 +199,16 @@ zero-balance only, and common-control grouping makes rotation a
 rules risk. Replacement is archive-only (old wallet kept,
 read-only) and requires **written FLOP Labs OK + the wallet
 owner's consent** first. No transfers between fleet wallets.
+
+## Migration warn-only report
+
+`flop-fleetd self-test` (and setup) prints `MIGRATION WARN:`
+lines for per-agent drift: missing/invalid `session_open_mode` /
+`faucet_native_mode` / `reclaim_native_mode`, funded approval vs
+session mode mismatch, SDK caps configured without approval,
+missing `state/agent_name`, bridge/dashboard files still carrying
+identity placeholders, known channels missing escrow/deadline,
+`AGENT_COUNT` vs discovered-dir mismatch, missing dashboard hash.
+Warnings never fail self-test or setup — fix at leisure, re-run.
+Dashboard auth expectation: unauthenticated `/` = 401 login
+page (no Basic popup, no data), `/login` = 200, `/api/*` = 401.

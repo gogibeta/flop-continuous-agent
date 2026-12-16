@@ -2,7 +2,11 @@
 
 ## Install (turnkey)
 
-Prerequisites: Linux x86_64, tmux, node 22 + npm, python3, curl.
+Prerequisites: Linux x86_64, tmux, node 22 + npm, python3, curl, and a C toolchain for the musl build (`cc`/`gcc`, `pkg-config`, `musl-gcc` — Debian/Ubuntu: `apt install build-essential musl-tools pkg-config`). Setup checks these up front and fails with the install command instead of a linker error.
+
+Long setup? Run it in tmux with logging so a disconnect can't kill it: `tmux new -s flop-setup 'bash setup.sh 2>&1 | tee setup.log'`.
+
+Add an agent later: raise `AGENT_COUNT` (and optionally set `AGENT_NN_NAME` for the dashboard display name) in `.env`, re-run `bash setup.sh` — existing keystores/state/names are never overwritten. Migration drift (per-agent mode flags, placeholders, missing names) is reported as warn-only `MIGRATION WARN` lines in self-test/setup output; warnings never block setup.
 Rust is installed by setup via rustup if cargo is missing.
 
 ```bash
@@ -40,7 +44,7 @@ bash setup.sh
    mode flags (faucet native, reclaim shadow, low-balance on).
 4. Writes proxies (600) + dashboard password hash (600).
 5. Starts tmux: `flop-rust`, `flop-dash` (8080), `flop-dash-pub`
-   (27117), `flop-watchdog`. Verifies dashboard returns 401.
+   (27117), `flop-watchdog`. Verifies unauthenticated `/` returns 401 with the login page (no data, no Basic popup) and `/login` returns 200.
 
 Idempotent: existing keystores/state are never overwritten.
 Dry test without touching a live system:
@@ -49,7 +53,7 @@ Dry test without touching a live system:
 ## Operations
 
 - Dashboard: http://127.0.0.1:8080/ (user `flop`). Put your domain
-  or reverse proxy in front of port 27117 for public access.
+  or reverse proxy in front of the public dashboard port for public access. Login is an in-page form (httpOnly SameSite cookie, logout, rate limit); Basic Auth is fallback only.
 - Restart: `bash /opt/flop-rust/start-rust.sh` (idempotent).
   Watchdog revives dead services every minute.
 - Logs: `flop-agent/logs/flop-rust-<date>.log`,

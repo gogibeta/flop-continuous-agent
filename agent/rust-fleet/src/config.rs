@@ -180,7 +180,7 @@ impl Guards {
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    pub num: u32, // 1..=10
+    pub num: u32, // agent number from dir name (flop-agent=1, flop-agent-NN)
     pub base_dir: PathBuf,
     pub address: String, // SS58, from keys/.identity or AGENT env; may be empty in staging fixtures
     pub did: String,
@@ -225,6 +225,13 @@ impl AgentConfig {
     }
     pub fn label(&self) -> String {
         format!("agent-{:02}", self.num)
+    }
+    /// Human name from state/agent_name (repo-owner report §4.10:
+    /// name labels were never read; dashboard showed Agent NN).
+    /// Falls back to "Agent NN". Sanitised: single line, <=40
+    /// chars, no control characters.
+    pub fn display_name(&self) -> String {
+        agent_display_name(&self.base_dir, self.num)
     }
 }
 
@@ -411,19 +418,19 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
             }
         }
     }
+    // Identity single source (repo-owner report §4.11):
+    // keys/.identity wins over env AGENT/DID — a stale run-loop
+    // export must never point the daemon at another wallet.
+    // Env is only a fallback when no identity file exists yet.
     let identity = crate::util::read_trim(&base_dir.join("keys/.identity"));
     let mut id_lines = identity.lines();
-    let address = env
-        .get("AGENT")
-        .cloned()
-        .filter(|s| !s.is_empty())
-        .or_else(|| id_lines.next().map(|s| s.trim().to_string()))
+    let id_address = id_lines.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let id_did = id_lines.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let address = id_address
+        .or_else(|| env.get("AGENT").cloned().filter(|s| !s.is_empty() && !s.starts_with("PLACE_YOUR")))
         .unwrap_or_default();
-    let did = env
-        .get("DID")
-        .cloned()
-        .filter(|s| !s.is_empty())
-        .or_else(|| id_lines.next().map(|s| s.trim().to_string()))
+    let did = id_did
+        .or_else(|| env.get("DID").cloned().filter(|s| !s.is_empty() && !s.starts_with("PLACE_YOUR")))
         .unwrap_or_default();
     let keystore = env
         .get("KEYSTORE")
@@ -476,31 +483,79 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
     }
 }
 
-/// Discover agents whose directories actually exist under root
-/// (17 Dec 2026: locked agents 02/03/04/05/09 removed from the
-/// active fleet; discovery must not resurrect them as phantom
-/// agents with empty identity/balance). Template installs create
-/// exactly the dirs they want (AGENT_COUNT), so existing-dir
-/// discovery is the fleet definition.
-/// Any agent count: scan root for flop-agent (=01) and
-/// flop-agent-NN dirs; no hardcoded fleet size (5 live, 10 template,
-/// any N for other operators).
-pub fn discover_agent_nums(root: &Path) -> Vec<u32> {
-    let mut nums = Vec::new();
+/// Human display name for an agent dir: state/agent_name if
+/// present and sane, else "Agent NN".
+pub fn agent_display_name(base_dir: &Path, num: u32) -> String {
+    let raw = crate::util::read_trim(&base_dir.join("state/agent_name"));
+    let name: String = raw
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        format!("Agent {:02}", num)
+    } else {
+        name
+    }
+}
+
+/// AGENT_COUNT from env (setup .env): how many agents the
+/// operator configured. Respected as a cap on discovery
+/// (repo-owner report §4.9: hardcoded 1..=10 ignored it and
+/// created phantom dirs). Invalid/out-of-range -> None
+/// (existing-dir discovery alone defines the fleet).
+pub fn agent_count(env: &BTreeMap<String, String>) -> Option<u32> {
+    env.get("AGENT_COUNT")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|v| (1..=99).contains(v))
+}
+
+/// Agent numbers whose directories actually exist under root,
+/// by scanning flop-agent / flop-agent-NN entries (fleet-
+/// agnostic: works for 1, 5, 7 or 10 agents, contiguous or
+/// not), capped by AGENT_COUNT when set. Existing-dir
+/// discovery is the fleet definition: template installs create
+/// exactly the dirs they want, and a removed agent's dir must
+/// never resurrect as a phantom with empty identity/balance.
+pub fn discover_agent_nums(root: &Path, env: &BTreeMap<String, String>) -> Vec<u32> {
+    let cap = agent_count(env);
+    let mut nums: Vec<u32> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(root) {
         for e in rd.flatten() {
-            if !e.path().is_dir() { continue; }
+            if !e.path().is_dir() {
+                continue;
+            }
             let name = e.file_name().to_string_lossy().to_string();
-            if name == "flop-agent" { nums.push(1); }
-            else if let Some(rest) = name.strip_prefix("flop-agent-") {
-                if let Ok(n) = rest.parse::<u32>() { if n >= 2 { nums.push(n); } }
+            let num = if name == "flop-agent" {
+                Some(1)
+            } else if let Some(rest) = name.strip_prefix("flop-agent-") {
+                rest.parse::<u32>().ok().filter(|n| *n >= 2)
+            } else {
+                None
+            };
+            if let Some(n) = num {
+                if cap.map(|c| n <= c).unwrap_or(true) && !nums.contains(&n) {
+                    nums.push(n);
+                }
             }
         }
     }
-    nums.sort_unstable(); nums.dedup(); nums
+    // Root unreadable / empty (fresh staging): fall back to the
+    // configured count's dirs that exist, else none.
+    nums.sort_unstable();
+    nums
 }
+
 pub fn discover_agents(root: &Path, env: &BTreeMap<String, String>) -> Vec<AgentConfig> {
-    discover_agent_nums(root).iter().map(|n| discover_agent(root, *n, env)).collect()
+    discover_agent_nums(root, env)
+        .into_iter()
+        .map(|n| discover_agent(root, n, env))
+        .collect()
 }
 
 pub fn process_env_map() -> BTreeMap<String, String> {
@@ -511,14 +566,33 @@ pub fn process_env_map() -> BTreeMap<String, String> {
 mod tests {
     use super::*;
     #[test]
-    fn discover_agents_skips_removed_dirs() {
+    fn discover_agents_existing_dirs_and_agent_count() {
         let root = std::env::temp_dir().join(format!("flop-disc-{}", crate::util::rand_u64()));
-        for n in [1u32, 6, 7, 8, 10] {
+        // Non-contiguous fleet (any count): only existing dirs.
+        for n in [1u32, 3, 7] {
             std::fs::create_dir_all(FleetConfig::agent_dir(&root, n).join("keys")).unwrap();
         }
-        let agents = discover_agents(&root, &BTreeMap::new());
-        let nums: Vec<u32> = agents.iter().map(|a| a.num).collect();
-        assert_eq!(nums, vec![1, 6, 7, 8, 10]);
+        let nums: Vec<u32> = discover_agents(&root, &BTreeMap::new()).iter().map(|a| a.num).collect();
+        assert_eq!(nums, vec![1, 3, 7], "existing dirs define the fleet");
+        // AGENT_COUNT respected as a cap (report §4.9).
+        let mut env = BTreeMap::new();
+        env.insert("AGENT_COUNT".to_string(), "3".to_string());
+        assert_eq!(discover_agent_nums(&root, &env), vec![1, 3]);
+        env.insert("AGENT_COUNT".to_string(), "1".to_string());
+        assert_eq!(discover_agent_nums(&root, &env), vec![1]);
+        env.insert("AGENT_COUNT".to_string(), "bogus".to_string());
+        assert_eq!(discover_agent_nums(&root, &env), vec![1, 3, 7], "invalid count ignored");
+        // Full 10-agent shape still discovers all 10.
+        for n in 1..=10u32 {
+            std::fs::create_dir_all(FleetConfig::agent_dir(&root, n).join("keys")).unwrap();
+        }
+        assert_eq!(discover_agent_nums(&root, &BTreeMap::new()).len(), 10);
+        // agent_name display + fallback
+        let d1 = FleetConfig::agent_dir(&root, 1);
+        std::fs::create_dir_all(d1.join("state")).unwrap();
+        assert_eq!(agent_display_name(&d1, 1), "Agent 01");
+        std::fs::write(d1.join("state/agent_name"), "Saroo\n").unwrap();
+        assert_eq!(agent_display_name(&d1, 1), "Saroo");
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]

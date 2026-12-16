@@ -276,6 +276,24 @@ impl AgentState {
     /// Ok(true) newly added, Ok(false) already present/invalid id,
     /// Err(reason) on lock/write failure (caller logs loudly).
     pub fn upsert_known_channel(&self, id: &str, miner: &str, now: i64) -> Result<bool, String> {
+        self.upsert_known_channel_full(id, miner, now, None, None)
+    }
+    /// Upsert with escrow amount + opened/deadline (repo-owner
+    /// report: known_channels carried no escrow amount or
+    /// deadline, so recovery state was invisible and locked
+    /// totals unknown). Existing entries are enriched in place
+    /// (missing fields filled, never overwritten with empties).
+    /// deadline_at = opened_at + duration_secs (wall-clock
+    /// estimate; chain block deadline is recorded separately by
+    /// reclaim when it reads the channel).
+    pub fn upsert_known_channel_full(
+        &self,
+        id: &str,
+        miner: &str,
+        now: i64,
+        escrow_flop: Option<f64>,
+        duration_secs: Option<i64>,
+    ) -> Result<bool, String> {
         let valid = id.len() == 66
             && id.starts_with("0x")
             && id[2..].chars().all(|c| c.is_ascii_hexdigit());
@@ -290,24 +308,83 @@ impl AgentState {
         .ok_or_else(|| "known_channels lock timeout".to_string())?;
         // Re-read under lock: wrapper/reclaim may have written.
         let mut known = self.known_channels();
-        if known.iter().any(|e| {
-            e.as_str() == Some(id)
-                || e.get("id").and_then(|v| v.as_str()) == Some(id)
-        }) {
-            return Ok(false);
+        let enrich = |e: &mut Value| -> bool {
+            let mut changed = false;
+            let obj = match e.as_object_mut() {
+                Some(o) => o,
+                None => return false,
+            };
+            if let Some(esc) = escrow_flop.filter(|v| v.is_finite() && *v > 0.0) {
+                if obj.get("escrowFlop").and_then(crate::util::json_f64).is_none() {
+                    obj.insert("escrowFlop".into(), json!(esc));
+                    changed = true;
+                }
+            }
+            if obj.get("opened_at").and_then(crate::util::json_f64).is_none() {
+                obj.insert("opened_at".into(), json!(now));
+                obj.insert("opened_utc".into(), json!(iso_utc(now)));
+                changed = true;
+            }
+            if let Some(dur) = duration_secs.filter(|d| *d > 0) {
+                if obj.get("deadline_at").and_then(crate::util::json_f64).is_none() {
+                    let opened = obj.get("opened_at").and_then(crate::util::json_f64).unwrap_or(now as f64) as i64;
+                    obj.insert("duration_secs".into(), json!(dur));
+                    obj.insert("deadline_at".into(), json!(opened + dur));
+                    obj.insert("deadline_utc".into(), json!(iso_utc(opened + dur)));
+                    changed = true;
+                }
+            }
+            if !miner.is_empty()
+                && obj.get("miner").and_then(|v| v.as_str()).map(|m| m.is_empty()).unwrap_or(true)
+            {
+                obj.insert("miner".into(), json!(miner));
+                changed = true;
+            }
+            changed
+        };
+        for e in known.iter_mut() {
+            let is_this = e.as_str() == Some(id)
+                || e.get("id").and_then(|v| v.as_str()) == Some(id);
+            if is_this {
+                if e.is_string() {
+                    *e = json!({"id": id, "first_seen_utc": iso_utc(now)});
+                }
+                if enrich(e) {
+                    atomic_write_str(
+                        &self.p("known_channels.json"),
+                        &serde_json::to_string_pretty(&known).unwrap_or_else(|_| "[]".into()),
+                    )
+                    .map_err(|e| format!("known_channels write failed: {e}"))?;
+                }
+                return Ok(false);
+            }
         }
-        known.push(json!({
+        let mut entry = json!({
             "id": id,
             "first_seen_utc": iso_utc(now),
             "miner": miner,
             "recovered_from": "rust-engine:last_session",
-        }));
+        });
+        enrich(&mut entry);
+        known.push(entry);
         atomic_write_str(
             &self.p("known_channels.json"),
             &serde_json::to_string_pretty(&known).unwrap_or_else(|_| "[]".into()),
         )
         .map_err(|e| format!("known_channels write failed: {e}"))?;
         Ok(true)
+    }
+    /// Parked escrow summary from known_channels: (count,
+    /// known_total, has_unknown_amount, earliest_deadline_at).
+    pub fn parked_summary(&self) -> (usize, f64, bool, Option<i64>) {
+        let known = self.known_channels();
+        let (total, unknown) = crate::balance_mode::locked_escrow(&known);
+        let deadline = known
+            .iter()
+            .filter_map(|e| e.get("deadline_at").and_then(crate::util::json_f64))
+            .map(|v| v as i64)
+            .min();
+        (known.len(), total, unknown, deadline)
     }
     /// dashboard/status.json — same keys dashboard.py + /api/fleet read.
     pub fn write_status(&self, now: i64, dry_run: bool, cheapest: &Value) {
@@ -367,8 +444,13 @@ impl AgentState {
             "next_threshold_flop": mode_json.get("next_threshold_flop").cloned().unwrap_or(json!(null)),
             "next_threshold": mode_json.get("next_threshold").cloned().unwrap_or(json!(null)),
             "refill_unlocked_behavior": "graduated: low-balance bootstrap sizing off, faucet refill claimable (unchanged)",
+            "agent_name": self.cfg.display_name(),
+            "agent_num": self.cfg.num,
             "reclaim_known_channels": self.known_channels().len(),
             "reclaim_queue": self.get_json("reclaim_queue.json").unwrap_or(json!({})),
+            "parked_escrow_flop": self.parked_summary().1,
+            "parked_unknown": self.parked_summary().2,
+            "parked_deadline_at": self.parked_summary().3,
             "engine": "rust-fleetd",
         });
         let path = self.cfg.dash_dir().join("status.json");
@@ -460,6 +542,14 @@ mod tests {
         let known = st.known_channels();
         assert_eq!(known.len(), 1);
         assert_eq!(known[0]["recovered_from"], "rust-engine:last_session");
+        // enrich existing entry with escrow + deadline (no dup)
+        assert_eq!(st.upsert_known_channel_full(&id, "miner1", now, Some(4.374), Some(1200)), Ok(false));
+        let known = st.known_channels();
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0]["escrowFlop"], 4.374);
+        assert_eq!(known[0]["opened_at"], now);
+        assert_eq!(known[0]["deadline_at"], now + 1200);
+        assert_eq!(st.parked_summary(), (1, 4.374, false, Some(now + 1200)));
         // counted attempt persists spacing time; refund clears it
         st.put("mintfleet_vouchers", "8.470000");
         st.put("mintfleet_updated", &(now - 301).to_string());

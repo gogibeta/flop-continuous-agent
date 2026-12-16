@@ -171,13 +171,61 @@ pub fn is_preopen_error(error_class: &str, channel: &str) -> bool {
             || error_class.starts_with("preflight_"))
 }
 
+/// Cooperative-only settle proof: cooperative==true on a fresh
+/// last_session but the same-source MintFleet voucher delta is
+/// known and did NOT move. Residual outcome-labelling bug
+/// (repo-owner report §4.1): coop-only was labelled Settled and
+/// reset the regime breaker / fed sizing even though no voucher
+/// mint was proven. Downgrade to Unknown for breaker/miner/
+/// sizing; a later mint still resolves via sizing-pending.
+pub fn coop_only_unproven(
+    snapshot: &Value,
+    last_session: &Value,
+    mintfleet_vouchers_after: Option<f64>,
+) -> bool {
+    let started = snapshot.get("started_at").and_then(crate::util::json_f64).unwrap_or(0.0);
+    let finished = last_session.get("finished_at").and_then(crate::util::json_f64).unwrap_or(0.0);
+    let coop = started > 0.0
+        && finished >= started
+        && last_session.get("cooperative").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !coop {
+        return false;
+    }
+    let before = snapshot
+        .get("mintfleet_vouchers_before")
+        .and_then(crate::util::json_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let after = mintfleet_vouchers_after.filter(|v| v.is_finite() && *v >= 0.0);
+    match (before, after) {
+        (Some(b), Some(a)) => a - b <= 0.000001,
+        _ => false, // delta unknown: coop proof stands
+    }
+}
+
+/// Proven zero-cost Unknown: no channel opened and free balance
+/// identical before/after (both known). Such attempts debited
+/// nothing (repo-owner report §4.3/§4.6) and must not count
+/// toward the consecutive-failure pause, miner demotion or the
+/// fee-loss ledger. Unknown balance/channel never qualifies.
+pub fn zero_cost_unknown(
+    channel: &str,
+    balance_before: Option<f64>,
+    balance_after: Option<f64>,
+) -> bool {
+    channel.is_empty()
+        && match (balance_before, balance_after) {
+            (Some(b), Some(a)) => (b - a).abs() <= 0.000001,
+            _ => false,
+        }
+}
+
 /// finish_spend_attempt classification. Settled requires proof:
-/// cooperative==true on a fresh last_session, OR a same-source
-/// MintFleet voucher delta (mintfleet_vouchers_before -> after).
-/// A bare settle_tx with cooperative=false/absent is NOT settled
-/// (timeout/finalize txs look identical), and a refill-unlocked
-/// flip alone is NOT settled (it can flip on a prior session's
-/// voucher mint landing late).
+/// cooperative==true on a fresh last_session (unless the known
+/// voucher delta contradicts it — coop-only downgrade above),
+/// OR a same-source MintFleet voucher delta. A bare settle_tx
+/// with cooperative=false/absent is NOT settled (timeout/
+/// finalize txs look identical), and a refill-unlocked flip
+/// alone is NOT settled.
 pub fn classify_outcome(
     snapshot: &Value,
     last_session: &Value,
@@ -202,6 +250,9 @@ pub fn classify_outcome(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if coop {
+            if coop_only_unproven(snapshot, last_session, mintfleet_vouchers_after) {
+                return Outcome::Unknown;
+            }
             return Outcome::Settled;
         }
     }
@@ -507,9 +558,20 @@ mod tests {
         // bare settle_tx, cooperative absent: NOT settled
         let last = json!({"settle_tx":"0xabc","finished_at":1500,"channel":"0x1"});
         assert_eq!(classify_outcome(&snap, &last, 0, Some(8.47)), Outcome::Unknown);
-        // cooperative=true fresh: settled even without settle_tx/delta
+        // cooperative=true fresh but known voucher delta did not
+        // move: coop-only downgrade to Unknown (breaker counts it)
         let last = json!({"cooperative":true,"finished_at":1500,"channel":"0x1"});
-        assert_eq!(classify_outcome(&snap, &last, 1, Some(8.47)), Outcome::Settled);
+        assert_eq!(classify_outcome(&snap, &last, 1, Some(8.47)), Outcome::Unknown);
+        assert!(coop_only_unproven(&snap, &last, Some(8.47)));
+        // coop + voucher delta: settled
+        assert_eq!(classify_outcome(&snap, &last, 1, Some(8.471)), Outcome::Settled);
+        // coop + delta unknown (mintfleet read failed): coop stands
+        assert_eq!(classify_outcome(&snap, &last, 1, None), Outcome::Settled);
+        // zero-cost unknown: no channel + identical balance
+        assert!(zero_cost_unknown("", Some(1.0), Some(1.0)));
+        assert!(!zero_cost_unknown("0x1", Some(1.0), Some(1.0)));
+        assert!(!zero_cost_unknown("", Some(1.0), Some(0.9)));
+        assert!(!zero_cost_unknown("", None, Some(1.0)));
         // refill flip alone (refill_before=false, no delta/coop): NOT settled
         assert_eq!(classify_outcome(&snap, &json!({"channel":"0x1","finished_at":1500}), 0, Some(8.47)), Outcome::Unknown);
         // error_class=opened + rc!=0: Unknown, never Failed

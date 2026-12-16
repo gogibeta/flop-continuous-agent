@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================
-# FLOP Rust fleet — turnkey setup (multi-wallet, 1-10 agents)
+# FLOP Rust fleet — turnkey setup (multi-wallet, AGENT_COUNT agents)
+# Long setup? Run in tmux with logging:
+#   tmux new -s flop-setup 'bash setup.sh 2>&1 | tee setup.log'
 #
 #   cp .env.example .env   # fill dashboard password + any keys
 #   bash setup.sh          # everything else is automatic
@@ -10,7 +12,7 @@
 # sessions via the official @flop-labs/cli, reclaim, watchdog and
 # the password-protected dashboard. Fresh wallets are generated
 # for any agent whose key fields are left empty in .env — exactly
-# how agents 02-10 were created on the live fleet.
+# how friend agents are created.
 #
 # Idempotent: existing keystores/state are never overwritten.
 # Dry test:  SETUP_DRY_RUN=1 FLEET_ROOT=/tmp/flop-test bash setup.sh
@@ -44,13 +46,20 @@ BIN="$BIN_DIR/flop-fleetd"
 say() { printf '\n== %s ==\n' "$*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-[ "$AGENT_COUNT" -ge 1 ] && [ "$AGENT_COUNT" -le 10 ] || die "AGENT_COUNT must be 1-10"
+[ "$AGENT_COUNT" -ge 1 ] && [ "$AGENT_COUNT" -le 99 ] || die "AGENT_COUNT must be 1-99"
 if [ -z "$DRY" ]; then
   [ -n "${DASHBOARD_PASSWORD:-}" ] || die "set DASHBOARD_PASSWORD in .env"
   case "$DASHBOARD_PASSWORD" in PLACE_YOUR*) die "replace the placeholder DASHBOARD_PASSWORD in .env";; esac
   for c in tmux node npm python3 curl; do
     command -v "$c" >/dev/null || die "missing prerequisite: $c (install it, then re-run)"
   done
+  # Rust musl build needs a C linker + musl tools; fail clearly
+  # here instead of a cryptic linker error mid-build.
+  if [ -z "${SKIP_BUILD:-}" ]; then
+    (command -v cc >/dev/null || command -v gcc >/dev/null) || die "missing C compiler (cc/gcc). Debian/Ubuntu: apt install build-essential musl-tools pkg-config"
+    command -v pkg-config >/dev/null || die "missing pkg-config. Debian/Ubuntu: apt install build-essential musl-tools pkg-config"
+    command -v musl-gcc >/dev/null || echo "WARN: musl-gcc not found — build may fall back to glibc target. Debian/Ubuntu: apt install musl-tools"
+  fi
 fi
 
 agent_dir() { if [ "$1" -eq 1 ]; then echo "$FLEET_ROOT/flop-agent"; else printf '%s/flop-agent-%02d' "$FLEET_ROOT" "$1"; fi; }
@@ -203,8 +212,15 @@ for N in $(seq 1 "$AGENT_COUNT"); do
     [ -f "agent/bridges/$f" ] && cp "agent/bridges/$f" "$D/$f"
   done
   cp frontend/dashboard.py "$D/dashboard.py"
-  sed -i "s/PLACE_YOUR_AGENT_SS58_HERE/$ADDR/g; s|PLACE_YOUR_AGENT_DID_HERE|$DID|g; s/agent-01\.json/agent-$NN.json/g" \
-    "$D"/*.sh "$D"/*.mjs "$D"/*.py 2>/dev/null || true
+  # Bridges are generic: identity comes from keys/.identity + env
+  # at runtime (no placeholder sed — stale copies can't point at
+  # another agent). Only the keystore filename is per-agent.
+  sed -i "s/agent-01\.json/agent-$NN.json/g" "$D"/*.sh "$D"/*.mjs "$D"/*.py 2>/dev/null || true
+  eval "NAME_IN=\${AGENT_${NN}_NAME:-}"
+  if [ -n "$NAME_IN" ] && [ ! -f "$D/state/agent_name" ]; then
+    printf '%s\n' "$NAME_IN" > "$D/state/agent_name"
+    echo "agent_name: $NAME_IN"
+  fi
   chmod +x "$D"/*.sh 2>/dev/null || true
 
   # shared CLI + proxy list (symlinks, saves ~250MB/agent)
@@ -250,6 +266,7 @@ export FUNDED_SDK_APPROVED=$AGENT_APPROVED
 export MAX_PARALLEL_SESSIONS=$AGENT_PAR
 export FLOP_RPC_URL=$FLOP_RPC_URL
 export FLOP_RPC_URLS=${FLOP_RPC_URLS:-}
+export AGENT_COUNT=$AGENT_COUNT
 cd $D || exit 1
 exec $BIN run --root $FLEET_ROOT --confirm-spend "\$@"
 EOF
@@ -296,10 +313,10 @@ set -u
 BIN=$BIN
 cd $A1 || exit 1
 ensure() { tmux has-session -t "=\$1" 2>/dev/null || tmux new-session -d -s "\$1" "\$2"; }
-ensure flop-rust "cd $A1 && CONFIRM_SPEND=yes \$BIN run --root $FLEET_ROOT --confirm-spend >> logs/flop-rust-\\\$(date -u +%F).log 2>&1"
-ensure flop-dash "cd $A1 && \$BIN dashboard --root $FLEET_ROOT --port $DASHBOARD_PORT --bind 127.0.0.1 >> logs/dashboard-$DASHBOARD_PORT.log 2>&1"
-ensure flop-dash-pub "cd $A1 && \$BIN dashboard --root $FLEET_ROOT --port $DASHBOARD_PUBLIC_PORT --bind 0.0.0.0 >> logs/dashboard-$DASHBOARD_PUBLIC_PORT.log 2>&1"
-ensure flop-watchdog "cd $A1 && FLOP_RUST_MODE=1 FLOP_FLEETD_BIN=\$BIN \$BIN watchdog --execute --root $FLEET_ROOT >> logs/watchdog-rust-\\\$(date -u +%F).log 2>&1"
+ensure flop-rust "cd $A1 && AGENT_COUNT=$AGENT_COUNT DASHBOARD_PORT=$DASHBOARD_PORT DASHBOARD_PUBLIC_PORT=$DASHBOARD_PUBLIC_PORT CONFIRM_SPEND=yes \$BIN run --root $FLEET_ROOT --confirm-spend >> logs/flop-rust-\\\$(date -u +%F).log 2>&1"
+ensure flop-dash "cd $A1 && AGENT_COUNT=$AGENT_COUNT \$BIN dashboard --root $FLEET_ROOT --port $DASHBOARD_PORT --bind 127.0.0.1 >> logs/dashboard-$DASHBOARD_PORT.log 2>&1"
+ensure flop-dash-pub "cd $A1 && AGENT_COUNT=$AGENT_COUNT \$BIN dashboard --root $FLEET_ROOT --port $DASHBOARD_PUBLIC_PORT --bind 0.0.0.0 >> logs/dashboard-$DASHBOARD_PUBLIC_PORT.log 2>&1"
+ensure flop-watchdog "cd $A1 && AGENT_COUNT=$AGENT_COUNT DASHBOARD_PORT=$DASHBOARD_PORT DASHBOARD_PUBLIC_PORT=$DASHBOARD_PUBLIC_PORT FLOP_RUST_MODE=1 FLOP_FLEETD_BIN=\$BIN \$BIN watchdog --execute --root $FLEET_ROOT >> logs/watchdog-rust-\\\$(date -u +%F).log 2>&1"
 tmux ls 2>/dev/null | grep -E 'flop-rust|flop-dash|flop-watchdog' || true
 EOF
 chmod +x "$BIN_DIR/start-rust.sh"
@@ -307,7 +324,7 @@ chmod +x "$BIN_DIR/start-rust.sh"
 if [ -n "$DRY" ]; then
   say "Dry-run complete"
   echo "layout under $FLEET_ROOT:"; ls "$FLEET_ROOT"
-  if [ -x "$BIN" ]; then "$BIN" self-test --root "$FLEET_ROOT" --staging > /tmp/flop-selftest.txt 2>&1 && sed -n "1,20p" /tmp/flop-selftest.txt; else echo "(no binary — self-test skipped)"; fi
+  if [ -x "$BIN" ]; then "$BIN" self-test --root "$FLEET_ROOT" --staging > /tmp/flop-selftest.txt 2>&1 || true; sed -n "1,20p" /tmp/flop-selftest.txt; grep -E "MIGRATION WARN|migration warnings" /tmp/flop-selftest.txt || echo "migration warnings: none"; else echo "(no binary — self-test skipped)"; fi
   exit 0
 fi
 
@@ -315,7 +332,10 @@ bash "$BIN_DIR/start-rust.sh"
 sleep 3
 say "Verify"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$DASHBOARD_PORT/" || echo 000)
-echo "dashboard http://127.0.0.1:$DASHBOARD_PORT/ -> HTTP $CODE (401 = up, password-protected)"
+LCODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$DASHBOARD_PORT/login" || echo 000)
+echo "dashboard http://127.0.0.1:$DASHBOARD_PORT/ -> HTTP $CODE (401 = login page, no data leaked); /login -> HTTP $LCODE (200 = login form)"
+"$BIN" self-test --root "$FLEET_ROOT" --staging > /tmp/flop-selftest.txt 2>&1 || true
+grep -E "MIGRATION WARN|migration warnings" /tmp/flop-selftest.txt || echo "migration warnings: none (warn-only, never blocks setup)"
 tmux ls | grep -E 'flop-rust|flop-dash|flop-watchdog' || true
 cat <<EOF
 
@@ -324,7 +344,8 @@ Done. The fleet is running automatically:
   - fee-dip sniper + voucher sessions inside the guards
     (max ${MAX_SPENDS_PER_DAY:-24}/day, escrow cap ${SPEND_MAX_ESCROW_FLOP:-2.5} default / per-agent override, reserve ${MIN_FREE_RESERVE_FLOP:-1.2})
   - reclaim, watchdog revival, dashboard
-Dashboard: http://127.0.0.1:$DASHBOARD_PORT/  (user: flop)
+Dashboard: http://127.0.0.1:$DASHBOARD_PORT/login  (user: flop; in-page login, Basic Auth fallback)
+Add an agent later: set AGENT_COUNT higher (+ AGENT_NN_NAME) in .env and re-run setup.sh — existing agents are never overwritten.
 Public port $DASHBOARD_PUBLIC_PORT — put your domain/reverse-proxy in front.
 Restart anytime: bash $BIN_DIR/start-rust.sh
 EOF

@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! flop-fleetd — Rust fleet daemon for the FLOP testnet continuous agents.
 //! Default-safe: staging/dry-run/no-spend unless explicitly confirmed.
 //! Live spend requires --confirm-spend AND env CONFIRM_SPEND=yes AND a
@@ -41,7 +42,7 @@ fn usage() -> &'static str {
        reclaim --hourly    hourly scan+reclaim all agents once (watchdog parity)\n\
        self-test           config/guard check, no network, no spend\n\
        mode-check          pure BalanceMode resolve (no writes): --balance X [--locked Y|--locked-unknown] [--prev MODE] [--approved] [--session-sdk]\n\
-       simulate            staging simulation: 10 agents vs fixtures, latency/CPU/RSS\n\
+       simulate            staging simulation: AGENT_COUNT agents (default 10) vs fixtures\n\
        cpu-bench           guard/candidate hot-loop benchmark\n\
      Options:\n\
        --root DIR          fleet root containing flop-agent[-NN] (default /opt)\n\
@@ -269,6 +270,62 @@ fn self_test(cfg: &FleetConfig) -> i32 {
             .label()
         );
     }
+    // Migration warn-only report (repo-owner report): per-agent
+    // flag/config drift is surfaced, never fails self-test/setup.
+    let mut mig_warns = 0usize;
+    let mut mig = |msg: String| { mig_warns += 1; println!("  MIGRATION WARN: {}", msg); };
+    let env_map: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    if let Some(want) = config::agent_count(&env_map) {
+        if want as usize != cfg.agents.len() {
+            mig(format!("AGENT_COUNT={} but {} agent dir(s) discovered under {} (existing dirs win; run setup to add)", want, cfg.agents.len(), cfg.root.display()));
+        }
+    }
+    for a in &cfg.agents {
+        let label = a.label();
+        for (flag, valid) in [("session_open_mode", &["cli", "sdk"][..]),
+                              ("faucet_native_mode", &["native", "node", "shadow"][..]),
+                              ("reclaim_native_mode", &["native", "node", "shadow"][..])] {
+            match std::fs::read_to_string(a.state_dir().join(flag)) {
+                Ok(v) if valid.contains(&v.trim()) => {}
+                Ok(v) => mig(format!("{} {}='{}' not one of {:?}", label, flag, v.trim(), valid)),
+                Err(_) => mig(format!("{} missing state/{} (default applies; set explicitly on migration)", label, flag)),
+            }
+        }
+        let smode = std::fs::read_to_string(a.state_dir().join("session_open_mode")).unwrap_or_default();
+        if a.funded_sdk_approved && smode.trim() != "sdk" {
+            mig(format!("{} FUNDED_SDK_APPROVED=1 but session_open_mode='{}' (SDK caps inert until sdk)", label, smode.trim()));
+        }
+        if !a.funded_sdk_approved && (a.max_parallel > 1 || a.escrow_cap > 2.5) {
+            mig(format!("{} not funded-sdk approved but max_parallel={} escrow_cap={} configured (effective caps stay 2.5/parallel 1)", label, a.max_parallel, a.escrow_cap));
+        }
+        if !a.state_dir().join("agent_name").exists() {
+            mig(format!("{} no state/agent_name (dashboard shows Agent {:02}; set AGENT_{:02}_NAME)", label, a.num, a.num));
+        }
+        for f in ["run-settled-session.sh", "reclaim-timeout.mjs", "dashboard.py"] {
+            match std::fs::read_to_string(a.base_dir.join(f)) {
+                Ok(t) if t.contains("PLACE_YOUR") || t.contains("YOUR_WALLET_ADDRESS") =>
+                    mig(format!("{} {} still contains identity placeholders (re-run setup; bridges read keys/.identity)", label, f)),
+                Ok(_) => {}
+                Err(_) => mig(format!("{} missing {} (re-run setup)", label, f)),
+            }
+        }
+        if let Ok(t) = std::fs::read_to_string(a.state_dir().join("known_channels.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                let missing = v.as_array().map(|arr| arr.iter()
+                    .filter(|e| e.get("escrowFlop").is_none() || e.get("deadline_at").is_none())
+                    .count()).unwrap_or(0);
+                if missing > 0 {
+                    mig(format!("{} {} known channel(s) missing escrow/deadline (enriched on next reclaim read; relief budget needs escrow)", label, missing));
+                }
+            }
+        }
+    }
+    if let Some(first) = cfg.agents.first() {
+        if !first.base_dir.join(".dashboard_pw_hash").exists() {
+            mig("dashboard password hash missing (.dashboard_pw_hash in first agent dir)".into());
+        }
+    }
+    println!("  migration warnings: {} (warn-only)", mig_warns);
     // guard math spot checks (same values as unit tests)
     assert_eq!(guards::effective_reserve(g, Some(0.85)), 0.05);
     assert!(guards::ceiling_refuse(g, Some(49.0)));
@@ -312,7 +369,7 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     assert_eq!(balance_mode::resolve(None, Some(50.0), 0.0, false, false, true).mode, balance_mode::BalanceMode::FundedCli, "friend bal50 approved=0 never SDK");
     assert_eq!(balance_mode::resolve(Some(balance_mode::BalanceMode::FundedSdk), Some(2.999999), 0.0, false, true, true).mode, balance_mode::BalanceMode::Bootstrap, "sdk hard-off below 3.0");
     assert_eq!(balance_mode::resolve(Some(balance_mode::BalanceMode::DipQueue), Some(1.10), 0.0, false, false, false).mode, balance_mode::BalanceMode::Bootstrap);
-    println!("  lifecycle17dec: dip-queue <0.90 enter / >=1.10 exit, bootstrap 0.90-3.0, funded-cli >=3.0 exit <2.60, funded-sdk >=3.0+approved(own run-loop)+session sdk hard-off <3.0; caps sdk-only escrow<=5 fee<=1.25 ceil<=100x else 2.5/1.0/49x; sniper wakes all dip-queue; starter onboarding bootstrap-sized until first settle; stuck wallets kept (no replacement)");
+    println!("  lifecycle17dec: dip-queue <0.90 enter / >=1.10 exit, bootstrap 0.90-3.0, funded-cli >=3.0 exit <2.60, funded-sdk >=3.0+approved(own run-loop)+session sdk hard-off <3.0; caps sdk-only escrow<=27 ceiling (adaptive sizing) fee<=1.25 ceil<=100x else 2.5/1.0/49x; sniper wakes all dip-queue; starter onboarding bootstrap-sized until first settle; stuck wallets kept (no replacement)");
     println!("  guard math spot checks: ok");
     println!("self-test {}", if ok { "PASS" } else { "FAIL" });
     if ok {
@@ -412,7 +469,8 @@ fn simulate(args: &Args) -> i32 {
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join(format!("flop-sim-{}", util::rand_u64())));
     // build staging agent dirs with fixture state (no keys, no secrets)
-    for n in 1..=10u32 {
+    let sim_count = config::agent_count(&std::env::vars().collect()).unwrap_or(10);
+    for n in 1..=sim_count as u32 {
         let dir = FleetConfig::agent_dir(&root, n);
         let _ = std::fs::create_dir_all(dir.join("state"));
         let _ = std::fs::create_dir_all(dir.join("keys"));
@@ -445,7 +503,7 @@ fn simulate(args: &Args) -> i32 {
     let mut decisions = Vec::new();
     for cycle in 0..cycles {
         let ct = Instant::now();
-        // 10 agent cycles concurrently, shared cache/registry
+        // agent cycles concurrently, shared cache/registry
         let engine_ref = &engine;
         let now = util::now_epoch();
         let results: Vec<String> = std::thread::scope(|scope| {
@@ -458,8 +516,9 @@ fn simulate(args: &Args) -> i32 {
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         println!(
-            "simulate cycle {}: 10 agents in {:?} decisions={:?}",
+            "simulate cycle {}: {} agents in {:?} decisions={:?}",
             cycle,
+            sim_count,
             ct.elapsed(),
             results.iter().map(|r| r.chars().take(40).collect::<String>()).collect::<Vec<_>>()
         );
@@ -467,10 +526,11 @@ fn simulate(args: &Args) -> i32 {
     }
     let wall = t0.elapsed();
     println!(
-        "simulate: cycles={} agents=10 wall={:?} per-agent-cycle={:?} cpu_ms={} rss_kb={}->{} http_calls={} (mailbox+fee shared, not 10x)",
+        "simulate: cycles={} agents={} wall={:?} per-agent-cycle={:?} cpu_ms={} rss_kb={}->{} http_calls={} (mailbox+fee shared, not Nx)",
         cycles,
+        sim_count,
         wall,
-        wall / (cycles as u32 * 10),
+        wall / (cycles as u32 * sim_count as u32),
         ops::cpu_time_ms() - cpu0,
         rss0,
         ops::rss_kb(),
@@ -550,7 +610,7 @@ fn main() {
                     0
                 }
                 None => {
-                    eprintln!("agent {} not in 1..=10", num);
+                    eprintln!("agent {} not discovered under root (existing dirs / AGENT_COUNT)", num);
                     2
                 }
             }

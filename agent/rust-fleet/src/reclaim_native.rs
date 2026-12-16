@@ -589,6 +589,60 @@ pub fn budget_cap(free: f64, mult: Option<f64>) -> f64 {
 }
 /// Cumulative fee budget check, dispatch-error fees included by
 /// the caller in fees_spent. Unknown balance refuses.
+/// Relief budget when parked escrow is known (repo-owner
+/// report §2.1/§6.2): the old below-3 cap min(1.0, 0.85*free)
+/// blocked reclaim exactly when free was small but parked
+/// escrow was large. When parked >> fee, allow fee up to
+/// 0.99*free — recovering 4.374 for a 0.15 fee is obviously
+/// worth spending almost all free balance. Fee cap vs
+/// recovered: cumulative reclaim fees never exceed 50% of the
+/// parked escrow being recovered (paying 1.35 to recover 0.6
+/// waits for a dip / passive timeout instead). Unknown parked
+/// amount keeps the base budget unchanged.
+pub fn budget_cap_parked(free: f64, mult: Option<f64>, parked: Option<f64>) -> f64 {
+    let base = budget_cap(free, mult);
+    match parked.filter(|p| p.is_finite() && *p > 0.0) {
+        Some(p) => (0.99 * free).min(0.5 * p),
+        None => base,
+    }
+}
+pub fn budget_ok_parked(
+    fees_spent: f64,
+    fee_flop: f64,
+    free_flop: Option<f64>,
+    mult: Option<f64>,
+    parked: Option<f64>,
+) -> bool {
+    match free_flop {
+        Some(free) if fee_flop > 0.0 && fee_flop.is_finite() => {
+            fees_spent + fee_flop <= budget_cap_parked(free, mult, parked)
+        }
+        _ => false,
+    }
+}
+/// Enrich a known_channels entry from the on-chain channel
+/// read: escrow amount + opened/deadline blocks, so recovery
+/// state (parked amount, deadline) is visible without a chain
+/// read (dashboard/reclaim_queue). Existing wall-clock
+/// opened_at/deadline_at from session recording are kept.
+pub fn enrich_known_entry(entry: &Value, ch: &Channel) -> Value {
+    let mut e = if entry.is_object() {
+        entry.clone()
+    } else {
+        json!({"id": entry.as_str().unwrap_or("")})
+    };
+    if let Some(obj) = e.as_object_mut() {
+        obj.insert("escrowFlop".into(), json!(ch.escrow_flop()));
+        obj.insert("opened_block".into(), json!(ch.opened_at));
+        obj.insert("max_duration".into(), json!(ch.max_duration));
+        obj.insert(
+            "deadline_block".into(),
+            json!(ch.opened_at as u64 + ch.max_duration as u64),
+        );
+        obj.insert("channel_state".into(), json!(ch.state.label()));
+    }
+    e
+}
 pub fn budget_ok(fees_spent: f64, fee_flop: f64, free_flop: Option<f64>) -> bool {
     budget_ok_mult(fees_spent, fee_flop, free_flop, None)
 }
@@ -1288,6 +1342,10 @@ pub fn run_reclaim_native(
         }
     }
 
+    // Total parked escrow known from recorded amounts (relief
+    // budget denominator); per-channel chain escrow below can
+    // only raise it for that channel's decision.
+    let (parked_total, _parked_unknown) = crate::balance_mode::locked_escrow(&known);
     for entry in &known {
         let Some(id) = entry_id(entry) else { continue };
         let Some(id_bytes) = hex32(&id).filter(|_| id.len() == 66) else {
@@ -1356,6 +1414,8 @@ pub fn run_reclaim_native(
                 continue;
             }
         };
+        let enriched = enrich_known_entry(entry, &ch);
+        let entry = &enriched;
         let call = match decide(&ch, &our_pubkey, chain.head) {
             Decision::Submit(c) => c,
             Decision::Skip(why) => {
@@ -1485,7 +1545,8 @@ pub fn run_reclaim_native(
             }
         };
         constructions += 1;
-        let budget = fee_flop.map(|f| budget_ok_mult(fees_spent, f, free_flop, chain.mult));
+        let parked = Some(parked_total.max(ch.escrow_flop()));
+        let budget = fee_flop.map(|f| budget_ok_parked(fees_spent, f, free_flop, chain.mult, parked));
         if shadow {
             let row = json!({
                 "ts": iso_utc(now), "channel": id, "action": "shadow-construct",
@@ -1516,10 +1577,10 @@ pub fn run_reclaim_native(
             kept.push(entry.clone());
             continue;
         };
-        if !budget_ok_mult(fees_spent, fee, free_flop, chain.mult) {
+        if !budget_ok_parked(fees_spent, fee, free_flop, chain.mult, Some(parked_total.max(ch.escrow_flop()))) {
             lines.push(format!(
                 "reclaim-native: skip {id} waiting for fee dip: fee={fee:.6} cumulative budget cap={:.6} (free={}) multiplier={}",
-                free_flop.map(|f| budget_cap(f, chain.mult)).unwrap_or(0.0),
+                free_flop.map(|f| budget_cap_parked(f, chain.mult, Some(parked_total.max(ch.escrow_flop())))).unwrap_or(0.0),
                 free_flop
                     .map(|f| format!("{f:.6}"))
                     .unwrap_or_else(|| "unknown".into()),
@@ -2002,6 +2063,19 @@ mod tests {
         assert!((budget_cap(0.086073, Some(100.0)) - 0.85 * 0.086073).abs() < 1e-12);
         assert!((budget_cap(0.85, Some(100.0)) - 0.7225).abs() < 1e-9);
         assert!(!budget_ok_mult(0.0, 1.35, Some(0.85), Some(100.0)));
+        // Relief: free 0.16, parked 4.374, fee 0.15 at ~12x.
+        // Old cap 0.85*0.16=0.136 blocked; relief 0.99*free allows.
+        assert!(!budget_ok_mult(0.0, 0.15, Some(0.16), Some(12.0)));
+        assert!(budget_ok_parked(0.0, 0.15, Some(0.16), Some(12.0), Some(4.374)));
+        // Still physically impossible when fee > free (0.0526 case):
+        assert!(!budget_ok_parked(0.0, 0.15, Some(0.0526), Some(12.0), Some(4.374)));
+        // Fee cap vs recovered: never >50% of parked.
+        assert!(!budget_ok_parked(0.0, 1.35, Some(44.0), Some(100.0), Some(0.6)));
+        assert!(budget_ok_parked(0.0, 0.29, Some(44.0), Some(100.0), Some(0.6)));
+        // Unknown parked: base budget unchanged.
+        assert_eq!(budget_cap_parked(0.85, Some(100.0), None), budget_cap(0.85, Some(100.0)));
+        // Cumulative relief still binds.
+        assert!(!budget_ok_parked(0.10, 0.10, Some(0.16), Some(12.0), Some(4.374)));
     }
 
     #[test]
