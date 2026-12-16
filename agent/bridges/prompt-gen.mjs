@@ -19,6 +19,11 @@
 
 export const DEFAULT_BASE_URL = 'https://100milionseek.top/v1';
 export const DEFAULT_MODEL = 'deepseek-v4.1-flash-free';
+// Fallback provider (BitLLM): any OpenAI-compatible gateway the
+// operator runs/points at, configured purely by env
+// (BITLLM_BASE_URL / BITLLM_API_KEY / BITLLM_MODELS). No base
+// URL configured = provider skipped, pool fallback unchanged.
+export const BITLLM_MAX_MODELS = 3;
 export const MIN_PROMPT_CHARS = 400;
 export const MAX_PROMPT_CHARS = 4000;
 export const PRIOR_REPLY_EXCERPT_CHARS = 3000;
@@ -146,80 +151,143 @@ function contentOf(data) {
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/// Generate one research prompt via the API, or return the pool
-/// fallback. Never throws. timeoutMs caps each attempt;
-/// totalTimeoutMs (optional) caps attempts + backoff together.
-/// Returns { prompt, source: 'api'|'fallback', attempts, latencyMs }.
+/// Pure: rank model ids best-first for prompt writing. Explicit
+/// BITLLM_MODELS order always wins (handled by caller); this
+/// heuristic only orders a /models listing: sealed/tee first,
+/// then family quality, then larger parameter count in the id.
+export function rankModels(ids) {
+  const score = (id) => {
+    const s = String(id).toLowerCase();
+    let v = 0;
+    if (s.startsWith('tee/')) v += 1000;
+    if (s.includes('deepseek')) v += 500;
+    else if (s.includes('glm')) v += 400;
+    else if (s.includes('qwen')) v += 300;
+    else if (s.includes('llama')) v += 200;
+    const m = s.match(/(\d+(?:\.\d+)?)\s*b\b/);
+    if (m) v += Math.min(Number(m[1]), 999);
+    if (s.includes('flash') || s.includes('mini') || s.includes('small')) v -= 50;
+    return v;
+  };
+  return [...new Set((ids || []).map(String).filter(Boolean))]
+    .sort((a, b) => score(b) - score(a) || a.localeCompare(b));
+}
+
+function parseModelList(env) {
+  return String(env?.BITLLM_MODELS || '').split(',').map((x) => x.trim()).filter(Boolean);
+}
+
+/// One provider attempt loop. Never throws. Returns
+/// { prompt|null, attempts } — null means try next provider.
+async function tryProvider({ baseUrl, key, models, messages, retries, perAttemptMs, deadline, fetchImpl, sleepImpl }) {
+  let attempts = 0;
+  for (const model of models.slice(0, BITLLM_MAX_MODELS)) {
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { prompt: null, attempts };
+      attempts++;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.min(perAttemptMs, remaining));
+      let retryable = false;
+      let retryAfterMs = null;
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (isUsableKey(key)) headers.Authorization = `Bearer ${key.trim()}`;
+        const res = await fetchImpl(`${baseUrl}/chat/completions`, {
+          method: 'POST', headers,
+          body: JSON.stringify({ model, messages, temperature: 0.8, max_tokens: 900 }),
+          signal: controller.signal,
+        });
+        if (res?.ok) {
+          const data = await res.json().catch(() => null);
+          const verdict = validatePrompt(contentOf(data));
+          if (verdict.ok) return { prompt: verdict.prompt, attempts };
+          break; // invalid output: next model/provider, no retry
+        }
+        const status = Number(res?.status) || 0;
+        retryable = RETRYABLE_STATUS.has(status);
+        const retryAfter = Number(res?.headers?.get?.('retry-after'));
+        if (Number.isFinite(retryAfter) && retryAfter > 0) retryAfterMs = Math.min(retryAfter * 1000, 10_000);
+        if (!retryable) break; // e.g. model unavailable: next model
+      } catch {
+        retryable = true;
+      } finally { clearTimeout(timer); }
+      if (!retryable || attempt >= retries) break;
+      const backoff = retryAfterMs ?? Math.min(1000 * 2 ** attempt, 8000);
+      if (Date.now() + backoff >= deadline) return { prompt: null, attempts };
+      await sleepImpl(backoff);
+    }
+  }
+  return { prompt: null, attempts };
+}
+
+async function discoverModels({ baseUrl, key, perAttemptMs, deadline, fetchImpl }) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(perAttemptMs, remaining));
+  try {
+    const headers = {};
+    if (isUsableKey(key)) headers.Authorization = `Bearer ${key.trim()}`;
+    const res = await fetchImpl(`${baseUrl}/models`, { method: 'GET', headers, signal: controller.signal });
+    if (!res?.ok) return [];
+    const data = await res.json().catch(() => null);
+    const ids = (data?.data || []).map((m) => m?.id).filter(Boolean);
+    return rankModels(ids).slice(0, BITLLM_MAX_MODELS);
+  } catch { return []; } finally { clearTimeout(timer); }
+}
+
+/// Generate one research prompt via provider chain, or return
+/// the pool fallback. Chain: primary (100milionseek, source
+/// 'api') -> BitLLM fallback gateway best-model order (source
+/// 'bitllm') -> inbuilt pool (source 'fallback'). Never throws.
+/// Total budget is split so a saturated primary cannot starve
+/// the fallback: primary gets 55% of totalTimeoutMs when a
+/// fallback is configured. Returns
+/// { prompt, source, attempts, latencyMs }.
 export async function generateResearchPrompt({
-  kind = 'initial',
-  topic = '',
-  priorReply = '',
-  fallback = '',
-  env = process.env,
-  fetchImpl = globalThis.fetch,
-  timeoutMs = 30_000,
-  totalTimeoutMs = null,
-  sleepImpl = defaultSleep,
+  kind = 'initial', topic = '', priorReply = '', fallback = '',
+  env = process.env, fetchImpl = globalThis.fetch,
+  timeoutMs = 30_000, totalTimeoutMs = null, sleepImpl = defaultSleep,
 } = {}) {
   const started = Date.now();
-  const done = (prompt, source, attempts) => ({
-    prompt, source, attempts, latencyMs: Date.now() - started,
-  });
-  const key = env?.HMS_API_KEY;
-  if (!isUsableKey(key) || typeof fetchImpl !== 'function') {
-    return done(fallback, 'fallback', 0);
-  }
-  const baseUrl = String(env?.HMS_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
-  const model = String(env?.HMS_MODEL || DEFAULT_MODEL);
-  const retries = parseRetries(env);
+  const done = (prompt, source, attempts) => ({ prompt, source, attempts, latencyMs: Date.now() - started });
+  if (typeof fetchImpl !== 'function') return done(fallback, 'fallback', 0);
   const perAttemptMs = Math.max(1, Number(timeoutMs) || 30_000);
   const deadline = totalTimeoutMs ? started + Math.max(1, Number(totalTimeoutMs)) : Infinity;
   const messages = buildMessages({ kind, topic, priorReply, fallback });
-
+  const bitllmBase = String(env?.BITLLM_BASE_URL || '').replace(/\/+$/, '');
+  const bitllmConfigured = !!bitllmBase && !/PLACE_YOUR/i.test(bitllmBase);
   let attempts = 0;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    attempts++;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.min(perAttemptMs, remaining));
-    let retryable = false;
-    let retryAfterMs = null;
-    try {
-      const res = await fetchImpl(`${baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${key.trim()}`,
-        },
-        body: JSON.stringify({ model, messages, temperature: 0.8, max_tokens: 900 }),
-        signal: controller.signal,
+
+  if (isUsableKey(env?.HMS_API_KEY)) {
+    const primaryDeadline = bitllmConfigured && Number.isFinite(deadline)
+      ? started + Math.floor((deadline - started) * 0.55) : deadline;
+    const r = await tryProvider({
+      baseUrl: String(env?.HMS_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, ''),
+      key: env.HMS_API_KEY, models: [String(env?.HMS_MODEL || DEFAULT_MODEL)],
+      messages, retries: parseRetries(env), perAttemptMs,
+      deadline: primaryDeadline, fetchImpl, sleepImpl,
+    });
+    attempts += r.attempts;
+    if (r.prompt) return done(r.prompt, 'api', attempts);
+  }
+
+  if (bitllmConfigured) {
+    let models = parseModelList(env);
+    if (!models.length) {
+      models = await discoverModels({
+        baseUrl: bitllmBase, key: env?.BITLLM_API_KEY, perAttemptMs, deadline, fetchImpl,
       });
-      if (res?.ok) {
-        const data = await res.json().catch(() => null);
-        const verdict = validatePrompt(contentOf(data));
-        if (verdict.ok) return done(verdict.prompt, 'api', attempts);
-        return done(fallback, 'fallback', attempts); // invalid output: pool wins, no retry
-      }
-      const status = Number(res?.status) || 0;
-      retryable = RETRYABLE_STATUS.has(status);
-      const retryAfter = Number(res?.headers?.get?.('retry-after'));
-      if (Number.isFinite(retryAfter) && retryAfter > 0) {
-        retryAfterMs = Math.min(retryAfter * 1000, 10_000);
-      }
-      if (!retryable) return done(fallback, 'fallback', attempts);
-    } catch {
-      // Timeout (AbortError) and transient network failures are
-      // retryable within the same caps; anything else still ends
-      // in fallback once retries/total budget are exhausted.
-      retryable = true;
-    } finally {
-      clearTimeout(timer);
     }
-    if (!retryable || attempt >= retries) break;
-    const backoff = retryAfterMs ?? Math.min(1000 * 2 ** attempt, 8000);
-    if (Date.now() + backoff >= deadline) break;
-    await sleepImpl(backoff);
+    if (models.length) {
+      const r = await tryProvider({
+        baseUrl: bitllmBase, key: env?.BITLLM_API_KEY, models,
+        messages, retries: 1, perAttemptMs, deadline, fetchImpl, sleepImpl,
+      });
+      attempts += r.attempts;
+      if (r.prompt) return done(r.prompt, 'bitllm', attempts);
+    }
   }
   return done(fallback, 'fallback', attempts);
 }

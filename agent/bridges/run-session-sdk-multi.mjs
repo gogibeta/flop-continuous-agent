@@ -116,7 +116,7 @@ const indexerUrl = env.FLOP_INDEXER_URL || 'https://mailbox.testnet.flop.network
 // Prompt generator gate: explicit PROMPT_GEN=1 plus a usable key.
 // Placeholder/absent key = pool prompts, exactly as before.
 const promptGenRequested = env.PROMPT_GEN === '1';
-const promptGenKeyPresent = !!env.HMS_API_KEY && !/^PLACE_YOUR/i.test(env.HMS_API_KEY.trim());
+const promptGenKeyPresent = (!!env.HMS_API_KEY && !/^PLACE_YOUR/i.test(env.HMS_API_KEY.trim())) || (!!env.BITLLM_BASE_URL && !/PLACE_YOUR/i.test(env.BITLLM_BASE_URL));
 const promptGenEnabled = promptGenRequested && promptGenKeyPresent;
 const promptTopic = env.PROMPT_TOPIC || '';
 const promptSources = prompts.map(() => 'fallback');
@@ -167,7 +167,7 @@ if (!password) fail('keystore password environment variable is unset: FLOP_SESSI
 if (promptGenEnabled) {
   const gen = await maybeGeneratePrompt('initial', prompts[0], 30_000, 100_000);
   promptSources[0] = gen.source;
-  if (gen.source === 'api') prompts[0] = gen.prompt;
+  if (gen.source !== 'fallback') prompts[0] = gen.prompt;
   console.error(`sdk multi bridge: prompt-gen kind=initial source=${gen.source} attempts=${gen.attempts} latency_ms=${gen.latencyMs}`);
 }
 
@@ -416,7 +416,7 @@ try {
           const gen = await maybeGeneratePrompt(
             'followup', prompts[t], 30_000, 75_000, lastReply.slice(0, 3000));
           promptSources[t] = gen.source;
-          if (gen.source === 'api') prompts[t] = gen.prompt;
+          if (gen.source !== 'fallback') prompts[t] = gen.prompt;
           console.error(`sdk multi bridge: prompt-gen kind=followup turn=${t + 1} source=${gen.source} attempts=${gen.attempts} latency_ms=${gen.latencyMs}`);
         } else {
           console.error(`sdk multi bridge: prompt-gen kind=followup turn=${t + 1} source=fallback attempts=0 latency_ms=0 (deadline)`);

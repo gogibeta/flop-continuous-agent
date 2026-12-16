@@ -3,7 +3,7 @@
 // Run: node --test agent/bridges/prompt-gen.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMessages, generateResearchPrompt, validatePrompt } from './prompt-gen.mjs';
+import { buildMessages, generateResearchPrompt, rankModels, validatePrompt } from './prompt-gen.mjs';
 
 const FALLBACK = 'Pool fallback prompt that must survive every API failure unchanged.';
 const VALID = [
@@ -135,4 +135,26 @@ test('buildMessages: followup truncates prior reply to 3000 chars and names topi
   assert.ok(!msgs[1].content.includes('y'.repeat(3001)));
   const initial = buildMessages({ kind: 'initial', topic: 'ocean tides', fallback: FALLBACK });
   assert.match(initial[1].content, /ocean tides/);
+});
+
+test('bitllm fallback: primary 503s, bitllm best model order wins', async () => {
+  const calls=[];
+  const fetchImpl=async(url,opts)=>{calls.push(url);
+    if(url.includes('100milionseek')) return errResponse(503);
+    const body=JSON.parse(opts.body);
+    return body.model==='best-model' ? okResponse(VALID) : errResponse(404);};
+  const r=await generateResearchPrompt({kind:'initial',topic:'t',fallback:FALLBACK,
+    env:{...ENV,HMS_RETRIES:'0',BITLLM_BASE_URL:'http://127.0.0.1:7778/v1',BITLLM_MODELS:'best-model,second'},
+    fetchImpl,sleepImpl:noSleep,totalTimeoutMs:5000});
+  assert.equal(r.source,'bitllm'); assert.equal(r.prompt,VALID);
+  assert.ok(calls.some(u=>u.includes('127.0.0.1:7778')));
+});
+test('bitllm discovery: /models ranked best-first, pool if all fail', async () => {
+  assert.deepEqual(rankModels(['llama-8b','tee/deepseek-v4','qwen-32b'])[0],'tee/deepseek-v4');
+  const fetchImpl=async(url)=> url.endsWith('/models')
+    ? {ok:true,status:200,headers:{get:()=>null},json:async()=>({data:[{id:'llama-8b'},{id:'qwen-32b'}]})}
+    : errResponse(503);
+  const r=await generateResearchPrompt({kind:'initial',topic:'t',fallback:FALLBACK,
+    env:{BITLLM_BASE_URL:'http://127.0.0.1:7778/v1'},fetchImpl,sleepImpl:noSleep,totalTimeoutMs:5000,timeoutMs:100});
+  assert.equal(r.source,'fallback'); assert.equal(r.prompt,FALLBACK);
 });

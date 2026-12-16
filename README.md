@@ -82,7 +82,7 @@ watchdog in tmux. From then on everything is automatic:
   `.env` and a free OpenAI-compatible API
   (`agent/bridges/prompt-gen.mjs`) writes the initial prompt from
   the pool topic and each follow-up from the miner's last reply —
-  capped-timeout (initial ~100s pre-open; follow-up 30s/attempt,
+  Provider chain: primary -> BitLLM fallback gateway (`BITLLM_BASE_URL`/`BITLLM_MODELS` best-first, empty=models discovery+ranking) -> pool. Capped-timeout (initial ~100s pre-open; follow-up 30s/attempt,
   only with >600s channel life left), auto-retry, and the pool
   above as fallback on any failure, so a saturated API can never
   block or strand a channel. Session JSON reports
