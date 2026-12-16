@@ -1,0 +1,13 @@
+# FLOP Rust fleet — llms.txt
+Turnkey multi-wallet FLOP testnet continuous agents (Rust daemon flop-fleetd).
+Start: README.md, docs/SETUP.md, docs/MIGRATION.md, docs/MISTAKES.md, prompts/.
+Wallet lifecycle modes (17 Dec 2026): dip-queue <0.90 (exit >=1.10),
+bootstrap 0.90-3.0, funded-cli >=3.0 (exit <2.60), funded-sdk >=3.0 +
+FUNDED_SDK_APPROVED=1 in own run-loop.sh + session_open_mode=sdk only
+(cap<=5, fee<=1.25, ceiling<=100x; hard-off below 3.0). Balance alone
+never grants SDK. Fresh generated wallets: onboarding_stage=starter,
+bootstrap-sized first session until first settle. Keep stuck wallets:
+never delete/replace a wallet/keystore; starter grant is first-time
+zero-balance only; replacement archive-only with written FLOP Labs OK
++ owner consent. Guards: 24 attempts/day, CLI escrow<=2.5 fee<=1.0
+refuse >=49x, reserve 1.2 timeout-scaled, adaptive escrow sizing.

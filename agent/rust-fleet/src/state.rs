@@ -220,6 +220,19 @@ impl AgentState {
         };
         let last_faucet = self.get("last_faucet_result");
         let last_spend = self.get("last_spend_decision");
+        // Wallet lifecycle mode (17 Dec 2026): resolved once/cycle
+        // into state/balance_mode.json; status mirrors it + the
+        // EFFECTIVE caps for that mode (funded-sdk only may exceed
+        // escrow 2.5 / fee 1.0 / 49x). Missing file = not yet
+        // resolved this deploy; report unknown + CLI caps, never
+        // guess funded privileges.
+        let mode_json = self.get_json("balance_mode.json").unwrap_or(json!({}));
+        let mode_label = mode_json.get("mode").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+        let eff = |k: &str, dflt: f64| mode_json.get(k).and_then(crate::util::json_f64).unwrap_or(dflt);
+        let onboarding = {
+            let v = self.get("onboarding_stage");
+            if v == "starter" { "starter".to_string() } else { "graduated".to_string() }
+        };
         let status = json!({
             "generated_utc": iso_utc(now),
             "agent": self.cfg.address,
@@ -243,6 +256,19 @@ impl AgentState {
             "sdk_fee_max_flop": self.cfg.sdk_fee_max,
             "sdk_ceiling_mult": self.cfg.sdk_ceiling_mult,
             "fee_max_cli_flop": 1.0,
+            "balance_mode": mode_label,
+            "mode_balance_flop": mode_json.get("mode_balance_flop").cloned().unwrap_or(json!(null)),
+            "locked_known_flop": mode_json.get("locked_known_flop").cloned().unwrap_or(json!(null)),
+            "locked_unknown": mode_json.get("locked_unknown").cloned().unwrap_or(json!(null)),
+            "mode_frozen": mode_json.get("frozen").cloned().unwrap_or(json!(null)),
+            "funded_sdk_approved": self.cfg.funded_sdk_approved,
+            "onboarding_stage": onboarding,
+            "effective_escrow_cap_flop": eff("effective_escrow_cap_flop", self.cfg.escrow_cap.min(2.5)),
+            "effective_fee_max_flop": eff("effective_fee_max_flop", 1.0),
+            "effective_ceiling_mult": eff("effective_ceiling_mult", 49.0),
+            "next_threshold_flop": mode_json.get("next_threshold_flop").cloned().unwrap_or(json!(null)),
+            "next_threshold": mode_json.get("next_threshold").cloned().unwrap_or(json!(null)),
+            "refill_unlocked_behavior": "graduated: low-balance bootstrap sizing off, faucet refill claimable (unchanged)",
             "reclaim_known_channels": self.known_channels().len(),
             "reclaim_queue": self.get_json("reclaim_queue.json").unwrap_or(json!({})),
             "engine": "rust-fleetd",
@@ -293,6 +319,7 @@ mod tests {
             escrow_cap: 2.5,
             sdk_fee_max: 1.0,
             sdk_ceiling_mult: 85.0,
+            funded_sdk_approved: false,
             env: BTreeMap::new(),
         };
         let st = AgentState::new(cfg);

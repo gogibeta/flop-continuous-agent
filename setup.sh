@@ -147,9 +147,16 @@ for N in $(seq 1 "$AGENT_COUNT"); do
   AGENT_SDK_FEE="${SDK_FEE_IN:-1.0}"
   python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0 < v <= 1.25 else 1)" "$AGENT_SDK_FEE" \
     || die "AGENT_${NN}_SDK_FEE_MAX_FLOP must be (0,1.25], got $AGENT_SDK_FEE"
+  # Wallet lifecycle (17 Dec 2026): funded-sdk approval, default 0.
+  # Balance alone NEVER grants SDK/cap-5/100x; set 1 only for an
+  # agent a human has approved (live fleet: agent-01/06 only).
+  eval "APPROVED_IN=\${AGENT_${NN}_FUNDED_SDK_APPROVED:-}"
+  AGENT_APPROVED="${APPROVED_IN:-0}"
+  case "$AGENT_APPROVED" in 0|1) ;; *) die "AGENT_${NN}_FUNDED_SDK_APPROVED must be 0 or 1, got $AGENT_APPROVED";; esac
   eval "KS_IN=\${AGENT_${NN}_KEYSTORE_FILE:-}"
   eval "PW_IN=\${AGENT_${NN}_PASSWORD:-}"
 
+  GENERATED_FRESH=""
   if [ -f "$KS" ]; then
     echo "keystore exists — keeping it (never overwritten)"
   elif [ -n "$KS_IN" ]; then
@@ -160,12 +167,14 @@ for N in $(seq 1 "$AGENT_COUNT"); do
   elif [ -n "$DRY" ]; then
     cp agent/rust-fleet/fixtures/throwaway-keystore.json "$KS"
     printf 'dry-run-dummy' > "$PW_FILE"
+    GENERATED_FRESH=1
     echo "dry-run: dummy throwaway keystore"
   else
     PW=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
     printf '%s' "$PW" > "$PW_FILE"
     FLOP_PW="$PW" "$CLI" keys generate --type ed25519 --name "flop-agent-$NN" \
       --out "$KS" --password-env FLOP_PW --json >/dev/null
+    GENERATED_FRESH=1
     echo "generated fresh ed25519 wallet"
   fi
   chmod 600 "$KS" "$PW_FILE"
@@ -204,7 +213,18 @@ for N in $(seq 1 "$AGENT_COUNT"); do
   # low-balance bootstrap on for fresh wallets
   [ -f "$D/state/faucet_native_mode" ] || echo native > "$D/state/faucet_native_mode"
   [ -f "$D/state/reclaim_native_mode" ] || echo shadow > "$D/state/reclaim_native_mode"
+  [ -f "$D/state/session_open_mode" ] || echo cli > "$D/state/session_open_mode"
   touch "$D/state/low_balance_enabled"  # bootstrap path; inert once refill unlocks
+  # Onboarding (17 Dec 2026): a FRESH generated wallet (never an
+  # imported/existing one) starts onboarding_stage=starter — first
+  # session bootstrap-sized (0.5 floor / 0.6 prefer, CLI) until
+  # first settle, then auto BalanceMode by balance. Starter grant
+  # (5 FLOP) is first-time zero-balance only. Stuck wallets are
+  # KEPT, never deleted/replaced (docs/SETUP.md lifecycle rules).
+  if [ -n "$GENERATED_FRESH" ] && [ ! -f "$D/state/onboarding_stage" ]; then
+    echo starter > "$D/state/onboarding_stage"
+    echo "onboarding_stage=starter (fresh wallet; graduates on first settle)"
+  fi
 
   # per-agent env the daemon reads (run-loop.sh exports)
   cat > "$D/run-loop.sh" <<EOF
@@ -223,6 +243,7 @@ export MIN_FREE_RESERVE_FLOP=${MIN_FREE_RESERVE_FLOP:-1.2}
 export FEE_MAX_FLOP=${FEE_MAX_FLOP:-1.0}
 export SDK_MAX_MULT=$AGENT_SDK_MULT
 export SDK_FEE_MAX_FLOP=$AGENT_SDK_FEE
+export FUNDED_SDK_APPROVED=$AGENT_APPROVED
 export FLOP_RPC_URL=$FLOP_RPC_URL
 cd $D || exit 1
 exec $BIN run --root $FLEET_ROOT --confirm-spend "\$@"

@@ -146,7 +146,9 @@ pub const SNIPER_AGREE_TOL: f64 = 0.20;
 pub const TRIGGER_SPACING: i64 = 240;
 pub const TRIGGER_TTL: i64 = 600;
 pub const TRIGGER_COOLDOWN: i64 = 1800;
-pub const LOW_ORDER: [&str; 4] = ["04", "08", "07", "10"];
+// LOW_ORDER removed 17 Dec 2026 (wallet lifecycle modes): the
+// sniper wakes EVERY dip-queue agent (balance_mode.json), not a
+// fixed 04/08/07/10 list that excluded escrow-locked friends.
 /// Reclaim-wake order: escrow-locked below-1 agents first, then
 /// the rest of the below-1 class, funded last (bal<1 gate in the
 /// sniper excludes funded anyway). All 10 covered (16 Dec 2026).

@@ -616,6 +616,7 @@ mod tests {
             escrow_cap: 2.5,
             sdk_fee_max: 1.0,
             sdk_ceiling_mult: 85.0,
+            funded_sdk_approved: false,
             env: BTreeMap::new(),
         }
     }

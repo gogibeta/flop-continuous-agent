@@ -389,29 +389,34 @@ pub fn sniper_poll(engine: &Engine, state: &mut SniperState, write_triggers: boo
         if ep["dip"]["active"].as_bool() != Some(true) {
             ep["dip"] = json!({"active": true, "triggered": []});
         }
-        for n in fee::LOW_ORDER {
-            let num: u32 = n.parse().unwrap_or(0);
+        // Wake ALL dip-queue agents over the episode (17 Dec 2026;
+        // fixed LOW_ORDER list dropped). One trigger per spacing
+        // interval is preserved (CPU/registry guard): every eligible
+        // dip-queue wallet gets its wake, in agent-number order,
+        // each once per episode.
+        for num in 1..=10u32 {
+            let n = format!("{:02}", num);
             let already = ep["dip"]["triggered"]
                 .as_array()
-                .map(|a| a.iter().any(|v| v.as_str() == Some(n)))
+                .map(|a| a.iter().any(|v| v.as_str() == Some(n.as_str())))
                 .unwrap_or(false);
             if already {
                 continue;
             }
             let dir = FleetConfig::agent_dir(&cfg.root, num);
-            if !low_eligible_dir(&dir, fee_now, now) {
+            if !dip_queue_eligible_dir(&dir, fee_now, now) {
                 continue;
             }
             if !cooldown_ok(&dir, "dip", now) {
                 continue;
             }
-            touch_trigger(&dir, "low-balance", fee_now, eval.mult.unwrap_or(0.0), now);
+            touch_trigger(&dir, "dip-queue", fee_now, eval.mult.unwrap_or(0.0), now);
             record_cooldown(&dir, "dip", now);
             if let Some(arr) = ep["dip"]["triggered"].as_array_mut() {
                 arr.push(json!(n));
             }
             ep["last_trigger_ts"] = json!(now);
-            msg.push_str(&format!(" TRIGGER agent-{} low-balance early-wake", n));
+            msg.push_str(&format!(" TRIGGER agent-{} dip-queue early-wake", n));
             triggered = true;
             break;
         }
@@ -454,9 +459,23 @@ pub fn sniper_poll(engine: &Engine, state: &mut SniperState, write_triggers: boo
     let _ = atomic_write_str(&ep_path, &ep.to_string());
     msg
 }
-fn low_eligible_dir(dir: &std::path::Path, fee_now: f64, now: i64) -> bool {
-    if !dir.join("state/low_balance_enabled").exists() {
-        return false;
+/// Dip-queue wake eligibility: resolved balance_mode=dip-queue
+/// (state/balance_mode.json). Pre-mode state (no file yet, first
+/// cycles after deploy) falls back to the legacy low-balance
+/// markers so no wake is lost in the transition.
+fn dip_queue_eligible_dir(dir: &std::path::Path, fee_now: f64, now: i64) -> bool {
+    let mode = std::fs::read_to_string(dir.join("state/balance_mode.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(String::from));
+    match mode.as_deref() {
+        Some("dip-queue") => {}
+        Some(_) => return false,
+        None => {
+            if !dir.join("state/low_balance_enabled").exists() {
+                return false;
+            }
+        }
     }
     if read_trim(&dir.join("state/mintfleet_refill_unlocked")) == "true" {
         return false;
@@ -500,7 +519,7 @@ fn touch_trigger(dir: &std::path::Path, kind: &str, fee_now: f64, mult: f64, now
     );
 }
 fn any_trigger_outstanding(cfg: &FleetConfig, now: i64) -> String {
-    for n in fee::LOW_ORDER.iter().chain(fee::RECLAIM_ORDER.iter()) {
+    for n in fee::RECLAIM_ORDER.iter() {
         let num: u32 = n.parse().unwrap_or(0);
         let path = FleetConfig::agent_dir(&cfg.root, num).join("state/fee_dip_trigger");
         if let Ok(text) = std::fs::read_to_string(&path) {
