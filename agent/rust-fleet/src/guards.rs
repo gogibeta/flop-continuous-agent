@@ -279,6 +279,35 @@ pub fn adaptive_escrow(
     }
 }
 
+/// Regime detector over own settled samples (ratio, delta) in
+/// chronological order. Uses only the LAST 3 samples: a regime
+/// flip (17 Dec 2026 ~01:00 IST: voucher delta collapsed from
+/// =escrow to ~0.001 on escrow 5, twice in a row) must collapse
+/// sizing after 2 contrary settles, not after a median-of-10
+/// slowly turns over — the old all-samples median read ratio=1.0
+/// with samples [1, 1, 0.0002, 0.00019] and would have burned
+/// another full-cap escrow, and its measured delta (median of
+/// all deltas incl. pre-flip 5.0s) was still 5.0. Returns
+/// (median ratio of last 3, median delta of last 3 when that
+/// ratio shows regime B).
+pub fn regime_from_samples(samples: &[(f64, f64)]) -> (Option<f64>, Option<f64>) {
+    let recent = &samples[samples.len().saturating_sub(3)..];
+    if recent.is_empty() {
+        return (None, None);
+    }
+    let mut ratios: Vec<f64> = recent.iter().map(|s| s.0).collect();
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_ratio = ratios[ratios.len() / 2];
+    let measured = if median_ratio < 0.9 {
+        let mut deltas: Vec<f64> = recent.iter().map(|s| s.1).collect();
+        deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        deltas.get(deltas.len() / 2).copied()
+    } else {
+        None
+    };
+    (Some(median_ratio), measured)
+}
+
 pub fn session_duration(g: &Guards, offer_duration: Option<f64>) -> u32 {
     let d = offer_duration.map(|v| v as i64).unwrap_or(1200);
     d.clamp(g.duration_min as i64, g.duration_max as i64) as u32
@@ -802,6 +831,21 @@ mod tests {
         // per-miner rate clamped to IQR
         let sr = adaptive_escrow(&g5, 74.58, 0.56, 1.28, 1.12, 0.85, "qwen/qwen3-14b", 1600.0, Some(9.9), None, None);
         assert_eq!(sr.paid_per_gn, NETWORK_PAID_PER_GN_P75);
+        // Regime detector: last-3 only. Live flip samples
+        // [1, 1, 0.0002, 0.00019] must read regime B with measured
+        // ~0.001, not ratio 1.0 / measured 5.0 (17 Dec 2026).
+        let (r, m) = regime_from_samples(&[(1.0, 5.0), (1.0, 5.0), (0.0002, 0.001), (0.00019, 0.000932)]);
+        assert!(r.unwrap() < 0.9, "{r:?}");
+        assert!((m.unwrap() - 0.001).abs() < 1e-9, "{m:?}");
+        // One contrary settle does not flip; steady A stays A.
+        let (r, m) = regime_from_samples(&[(1.0, 5.0), (1.0, 5.0), (0.0002, 0.001)]);
+        assert_eq!(r, Some(1.0));
+        assert_eq!(m, None);
+        assert_eq!(regime_from_samples(&[]), (None, None));
+        // Regime B sizing collapses to the fee-ratio floor, not cap.
+        let (r, m) = regime_from_samples(&[(1.0, 5.0), (1.0, 5.0), (0.0002, 0.001), (0.00019, 0.000932)]);
+        let sreg = adaptive_escrow(&g5, 20.32, 0.425, 1.2, 0.85, 0.01, "qwen/qwen3-14b", 1600.0, None, r, m);
+        assert!((sreg.escrow - 0.85).abs() < 1e-9, "{}", sreg.reason);
     }
     #[test]
     fn attempts_rollover_and_pause() {
