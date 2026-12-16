@@ -226,14 +226,15 @@ fn self_test(cfg: &FleetConfig) -> i32 {
             a.low_balance_enabled
         );
         println!(
-            "    caps: escrow_cli={} escrow_sdk={} fee_cli={} fee_sdk={} ceiling_cli=>={}x ceiling_sdk=>{}x (per-agent own run-loop only; sdk caps effective funded-sdk mode only) funded_sdk_approved={}",
+            "    caps: escrow_cli={} escrow_sdk={} fee_cli={} fee_sdk={} ceiling_cli=>={}x ceiling_sdk=>{}x (per-agent own run-loop only; sdk caps effective funded-sdk mode only) funded_sdk_approved={} max_parallel={}",
             guards::effective_escrow_cap(a.escrow_cap, false),
             guards::effective_escrow_cap(a.escrow_cap, true),
             g.fee_max.min(1.0),
             a.sdk_fee_max,
             g.ceiling_mult_refuse,
             a.sdk_ceiling_mult,
-            a.funded_sdk_approved
+            a.funded_sdk_approved,
+            a.max_parallel
         );
         for e in cfg.guards_for(a).validate() {
             println!("  GUARD ERROR {}: {}", a.label(), e);

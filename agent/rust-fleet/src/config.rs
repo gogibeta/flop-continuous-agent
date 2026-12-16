@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Guards {
     pub max_attempts_per_day: u32, // 24
-    pub escrow_cap: f64,           // fleet default 2.5; per-agent override <=5.0 (funded SDK only effective >2.5)
+    pub escrow_cap: f64,           // fleet default 2.5; per-agent override <=27.0 (funded SDK only effective >2.5, user 17 Dec Joey-scale)
     pub reserve: f64,              // 1.2 (effective 0.05 while balance < 3)
     pub bootstrap_reserve: f64,    // 0.05
     pub bootstrap_balance_below: f64, // 3.0
@@ -29,7 +29,7 @@ pub struct Guards {
     pub probe_cool_mins: f64,      // 45 after probe failure
     pub preopen_cool_mins: f64,    // 10 for no_live_offer/nonce_used
     pub capacity_free_min_gn: f64, // >=6000 G_n/s headroom, fail-open no data
-    pub fleet_max_concurrent: usize, // 5
+    pub fleet_max_concurrent: usize, // 8 concurrent sessions fleet-wide (2 funded x3 parallel + friends share rest)
     pub fleet_claim_ttl_secs: i64, // 1900
     pub mailbox_limit: usize,      // 300 offers (3 pages x 100)
     pub max_tokens: u32,           // 1536 hard
@@ -70,7 +70,7 @@ impl Default for Guards {
             probe_cool_mins: 45.0,
             preopen_cool_mins: 10.0,
             capacity_free_min_gn: 6000.0,
-            fleet_max_concurrent: 5,
+            fleet_max_concurrent: 8,
             fleet_claim_ttl_secs: 1900,
             mailbox_limit: 300,
             max_tokens: 1536,
@@ -153,8 +153,8 @@ impl Guards {
                 self.max_attempts_per_day
             ));
         }
-        if !(0.5..=5.0).contains(&self.escrow_cap) {
-            errs.push(format!("escrow_cap {} outside 0.5..=5.0", self.escrow_cap));
+        if !(0.5..=27.0).contains(&self.escrow_cap) {
+            errs.push(format!("escrow_cap {} outside 0.5..=27.0", self.escrow_cap));
         }
         if self.sdk_ceiling_mult_refuse <= 0.0 || self.sdk_ceiling_mult_refuse > 100.0 {
             errs.push(format!(
@@ -207,6 +207,10 @@ pub struct AgentConfig {
     /// a human sets this per agent (live: agent-01/06 only).
     /// Process env can never set it (anti-leak, like the caps).
     pub funded_sdk_approved: bool,
+    /// MAX_PARALLEL_SESSIONS in own run-loop.sh only (1..=3,
+    /// default 1). Effective >1 ONLY on funded-sdk path with
+    /// funded_sdk_approved; friends/bootstrap/CLI always 1.
+    pub max_parallel: usize,
     pub env: BTreeMap<String, String>,
 }
 impl AgentConfig {
@@ -354,7 +358,7 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
     let escrow_cap = run_loop_env
         .get("SPEND_MAX_ESCROW_FLOP")
         .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| (0.5..=5.0).contains(v))
+        .filter(|v| (0.5..=27.0).contains(v))
         .unwrap_or(2.5);
     // Funded-SDK caps: run-loop.sh only, same anti-leak rule.
     let sdk_fee_max = run_loop_env
@@ -372,6 +376,11 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
         .get("FUNDED_SDK_APPROVED")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
+    let max_parallel = run_loop_env
+        .get("MAX_PARALLEL_SESSIONS")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| (1..=3).contains(v))
+        .unwrap_or(1);
     // Process env wins over run-loop exports, as in shell — EXCEPT
     // the per-agent privilege keys, which are run-loop-only. Before
     // 17 Dec 2026 a daemon-process FLOP_SESSION_MODE=sdk leaked
@@ -380,12 +389,13 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
     // caps had the same shape and were already read pre-merge.
     // Protected keys are restored from run-loop (or removed) after
     // the merge so agent.env can never carry a leaked value.
-    const PROTECTED: [&str; 5] = [
+    const PROTECTED: [&str; 6] = [
         "FLOP_SESSION_MODE",
         "FUNDED_SDK_APPROVED",
         "SPEND_MAX_ESCROW_FLOP",
         "SDK_FEE_MAX_FLOP",
         "SDK_MAX_MULT",
+        "MAX_PARALLEL_SESSIONS",
     ];
     for (k, v) in process_env {
         env.insert(k.clone(), v.clone());
@@ -460,6 +470,7 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
         sdk_fee_max,
         sdk_ceiling_mult,
         funded_sdk_approved,
+        max_parallel,
         env,
     }
 }
@@ -536,10 +547,10 @@ mod tests {
     #[test]
     fn per_agent_escrow_cap_from_run_loop_only() {
         let root = std::env::temp_dir().join(format!("flop-cap-test-{}", std::process::id()));
-        for (num, cap) in [(1u32, "5.0"), (2, "2.5"), (6, "5"), (7, "9")] {
+        for (num, cap) in [(1u32, "27.0"), (2, "2.5"), (6, "27"), (7, "99")] {
             let dir = FleetConfig::agent_dir(&root, num);
             std::fs::create_dir_all(&dir).unwrap();
-            let sdk = if num == 1 || num == 6 { "export SDK_FEE_MAX_FLOP=1.25\nexport SDK_MAX_MULT=100\n" } else if num == 7 { "export SDK_FEE_MAX_FLOP=9\nexport SDK_MAX_MULT=101\n" } else { "" };
+            let sdk = if num == 1 || num == 6 { "export SDK_FEE_MAX_FLOP=1.25\nexport SDK_MAX_MULT=100\nexport MAX_PARALLEL_SESSIONS=3\n" } else if num == 7 { "export SDK_FEE_MAX_FLOP=9\nexport SDK_MAX_MULT=101\n" } else { "" };
             std::fs::write(dir.join("run-loop.sh"), format!("export SPEND_MAX_ESCROW_FLOP={}\n{}", cap, sdk)).unwrap();
         }
         // Process env trying to set 5 fleet-wide must be ignored for caps.
@@ -547,9 +558,10 @@ mod tests {
         proc.insert("SPEND_MAX_ESCROW_FLOP".to_string(), "5.0".to_string());
         proc.insert("SDK_FEE_MAX_FLOP".to_string(), "1.25".to_string());
         proc.insert("SDK_MAX_MULT".to_string(), "100".to_string());
-        assert_eq!(discover_agent(&root, 1, &proc).escrow_cap, 5.0);
+        proc.insert("MAX_PARALLEL_SESSIONS".to_string(), "3".to_string());
+        assert_eq!(discover_agent(&root, 1, &proc).escrow_cap, 27.0);
         assert_eq!(discover_agent(&root, 2, &proc).escrow_cap, 2.5);
-        assert_eq!(discover_agent(&root, 6, &proc).escrow_cap, 5.0);
+        assert_eq!(discover_agent(&root, 6, &proc).escrow_cap, 27.0);
         assert_eq!(discover_agent(&root, 7, &proc).escrow_cap, 2.5, "out-of-range falls back");
         assert_eq!(discover_agent(&root, 3, &proc).escrow_cap, 2.5, "missing run-loop defaults");
         // Funded SDK caps: per-agent run-loop only, process env cannot leak.
@@ -601,6 +613,7 @@ mod tests {
             sdk_fee_max: 1.0,
             sdk_ceiling_mult: 85.0,
             funded_sdk_approved: false,
+            max_parallel: 1,
             env: BTreeMap::new(),
         };
         let c = FleetConfig {

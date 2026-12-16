@@ -64,14 +64,17 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
         {
             Some(st) => {
                 a["address"] = json!(st.get("agent").and_then(|v| v.as_str()).unwrap_or(""));
+                // Unknown is null, never 0.0: an unread balance
+                // rendered as zero looks like a drained wallet.
+                // Negative reads clamp to unknown; -0.0 -> 0.0.
                 let bal = st
                     .get("balance_flop")
                     .and_then(crate::util::json_f64)
-                    .unwrap_or(0.0);
+                    .and_then(crate::util::nonnegative_amount);
                 let vouch = st
                     .get("voucher_units")
                     .and_then(crate::util::json_f64)
-                    .unwrap_or(0.0);
+                    .and_then(crate::util::nonnegative_amount);
                 a["balance"] = json!(bal);
                 a["vouchers"] = json!(vouch);
                 a["faucet"] = json!(truncate(st.get("last_faucet_result").and_then(|v| v.as_str()).unwrap_or(""), 120));
@@ -96,8 +99,10 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
                 a["up"] = json!(is_up);
                 if is_up {
                     up += 1;
-                    total_bal += bal;
-                    total_vouch += vouch;
+                    // Totals sum KNOWN values only; unknown agents
+                    // are excluded, not counted as zero-balance.
+                    if let Some(b) = bal { total_bal += b; }
+                    if let Some(v) = vouch { total_vouch += v; }
                 }
             }
             None => {
@@ -173,8 +178,10 @@ pub fn build_live_payload(cfg: &DashboardConfig, now: i64) -> Value {
             .and_then(|r| r.json())
         {
             let raw = fs.get("balance").or_else(|| fs.get("free")).or_else(|| fs.get("total"));
-            if let Some(raw) = raw.and_then(crate::util::json_f64) {
-                bal = Some(raw / 1e18);
+            if let Some(raw) = raw.and_then(crate::util::json_f64)
+                .and_then(|r| crate::util::nonnegative_amount(if r > 10000.0 { r / 1e18 } else { r }))
+            {
+                bal = Some(raw);
                 bal_src = Some("flopscan");
             }
         }
@@ -189,12 +196,16 @@ pub fn build_live_payload(cfg: &DashboardConfig, now: i64) -> Value {
             .and_then(|r| r.json())
         {
             if bal.is_none() {
-                if let Some(f) = mf.get("freeFlop").and_then(crate::util::json_f64) {
+                if let Some(f) = mf.get("freeFlop").and_then(crate::util::json_f64)
+                    .and_then(crate::util::nonnegative_amount)
+                {
                     bal = Some(f);
                     bal_src = Some("mintfleet");
                 }
             }
-            if let Some(v) = mf.get("agentVoucher").and_then(crate::util::json_f64) {
+            if let Some(v) = mf.get("agentVoucher").and_then(crate::util::json_f64)
+                .and_then(crate::util::nonnegative_amount)
+            {
                 vouch = Some(v);
                 vouch_src = Some("mintfleet");
             }
@@ -203,7 +214,9 @@ pub fn build_live_payload(cfg: &DashboardConfig, now: i64) -> Value {
         }
     }
     if bal.is_none() {
-        if let Ok(b) = read_trim(&cfg.agent01_dir.join("state/balance")).parse::<f64>() {
+        if let Some(b) = read_trim(&cfg.agent01_dir.join("state/balance")).parse::<f64>().ok()
+            .and_then(crate::util::nonnegative_amount)
+        {
             bal = Some(b);
             bal_src = Some("state-file");
         }
@@ -211,7 +224,7 @@ pub fn build_live_payload(cfg: &DashboardConfig, now: i64) -> Value {
     if vouch.is_none() {
         let t = read_trim(&cfg.agent01_dir.join("state/vouchers"));
         if let Some(last) = t.split_whitespace().last() {
-            if let Ok(v) = last.parse::<f64>() {
+            if let Some(v) = last.parse::<f64>().ok().and_then(crate::util::nonnegative_amount) {
                 vouch = Some(v);
                 vouch_src = Some("state-file");
             }
@@ -475,6 +488,23 @@ mod tests {
         assert_eq!(p["total_balance"], 21.0);
         assert_eq!(p["total_vouchers"], 5.0);
         assert_eq!(p["agents"].as_array().unwrap().len(), 10);
+        // unknown balance/vouchers render null, never 0.0, and are
+        // excluded from totals (not summed as zero-balance agents)
+        let dir = crate::config::FleetConfig::agent_dir(&root, 3).join("dashboard");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("status.json"),
+            json!({"agent":"addr3","balance_flop":"unknown","voucher_units":"-2.5",
+                   "generated_utc":"2026-12-14T00:00:00Z"})
+            .to_string(),
+        )
+        .unwrap();
+        let p = build_fleet_payload(&root, now);
+        let a3 = &p["agents"].as_array().unwrap()[2];
+        assert_eq!(a3["balance"], json!(null));
+        assert_eq!(a3["vouchers"], json!(null), "negative clamps to unknown");
+        assert_eq!(p["total_balance"], 21.0);
+        assert_eq!(p["total_vouchers"], 5.0);
     }
     #[test]
     fn tail_lines_reads_only_tail() {

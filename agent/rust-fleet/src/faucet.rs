@@ -131,6 +131,20 @@ pub fn parse_limits_funded(v: &Value) -> Option<bool> {
         .and_then(|f| f.get("funded"))
         .and_then(|x| x.as_bool())
 }
+/// /limits unreadable backoff: after 3 consecutive unreadable
+/// reads (HTTP failure or unparseable shape — failures are not
+/// cached, so every shot refetched and hammered a down endpoint),
+/// back off 300s. A readable limits resets the count. Queued
+/// receipt polls are exempt (caller).
+pub const LIMITS_UNREADABLE_LIMIT: u32 = 3;
+pub const LIMITS_UNREADABLE_BACKOFF_SECS: i64 = 300;
+pub fn limits_unreadable_backoff(consecutive_failures: u32) -> Option<i64> {
+    if consecutive_failures >= LIMITS_UNREADABLE_LIMIT {
+        Some(LIMITS_UNREADABLE_BACKOFF_SECS)
+    } else {
+        None
+    }
+}
 /// Per-IP grant cap is 3/day (perClient.ipGrantsPerDay): grant
 /// priority is funded 01/06 + one rotating friend per UTC day;
 /// everyone else shoots slower instead of racing the same IP cap.
@@ -947,6 +961,11 @@ mod tests {
         assert_eq!(parse_limits_funded(&json!({"faucet":{"funded":true}})), Some(true));
         assert_eq!(parse_limits_funded(&json!({"faucet":{}})), None);
         assert_eq!(parse_limits_funded(&json!({})), None);
+        // unreadable backoff: 300s after 3 consecutive failures only
+        assert_eq!(limits_unreadable_backoff(0), None);
+        assert_eq!(limits_unreadable_backoff(2), None);
+        assert_eq!(limits_unreadable_backoff(3), Some(300));
+        assert_eq!(limits_unreadable_backoff(9), Some(300));
         // exactly 3 priority agents/day (per-IP cap): 01, 06, 1 friend
         for day in 0..16i64 {
             let pri: Vec<u32> = (1..=10).filter(|n| faucet_priority(*n, day)).collect();

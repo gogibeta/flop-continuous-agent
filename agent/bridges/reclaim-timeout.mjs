@@ -83,6 +83,45 @@ function atomicWrite(path, value) {
 }
 let known = [];
 try { known = JSON.parse(fs.readFileSync(`${BASE}/state/known_channels.json`, 'utf8')); } catch { known = []; }
+// Per-channel deterministic dispatch-error ledger (shared shape
+// with Rust reclaim_native): state/reclaim_dispatch_errors.json
+// {id:{count,last_error_at(epoch secs),state,error}}. Cooldown
+// 1h -> 6h -> 24h; after 3 errors in the same channel state,
+// stop until the on-chain state changes.
+let errorLedger = {};
+try { errorLedger = JSON.parse(fs.readFileSync(`${BASE}/state/reclaim_dispatch_errors.json`, 'utf8')); } catch { errorLedger = {}; }
+if (!errorLedger || typeof errorLedger !== 'object' || Array.isArray(errorLedger)) errorLedger = {};
+const errorLedgerRemoved = new Set();
+function persistErrorLedger() {
+  if (!LIVE) return;
+  let disk = {};
+  try { disk = JSON.parse(fs.readFileSync(`${BASE}/state/reclaim_dispatch_errors.json`, 'utf8')); } catch { disk = {}; }
+  if (!disk || typeof disk !== 'object' || Array.isArray(disk)) disk = {};
+  for (const id of errorLedgerRemoved) delete disk[id];
+  for (const [id, e] of Object.entries(errorLedger)) if (!errorLedgerRemoved.has(id)) disk[id] = e;
+  atomicWrite(`${BASE}/state/reclaim_dispatch_errors.json`, disk);
+}
+function errorGate(id, stateLabel) {
+  const e = errorLedger[id];
+  if (!e || !e.count) return null;
+  if (e.state && e.state !== stateLabel) return null; // state changed
+  const cooldown = e.count >= 3 ? 24 * 3600 : e.count === 2 ? 6 * 3600 : 3600;
+  const age = Math.floor(Date.now() / 1000) - (e.last_error_at || 0);
+  if (age < cooldown) return `dispatch-error cooldown: ${e.count} deterministic error(s), ${cooldown - age}s left (state ${stateLabel})`;
+  if (e.count >= 3) return `dispatch-error stop: ${e.count} deterministic errors in state ${stateLabel} — waiting for state change`;
+  return null;
+}
+function recordDispatchError(id, stateLabel, error) {
+  const prev = errorLedger[id];
+  const count = prev && prev.state === stateLabel ? (prev.count || 0) + 1 : 1;
+  errorLedger[id] = { count, last_error_at: Math.floor(Date.now() / 1000), state: stateLabel, error: String(error).slice(0, 200) };
+  errorLedgerRemoved.delete(id);
+  persistErrorLedger();
+  return count;
+}
+function clearDispatchError(id) {
+  if (errorLedger[id]) { delete errorLedger[id]; errorLedgerRemoved.add(id); persistErrorLedger(); }
+}
 if (!Array.isArray(known) || known.length === 0) { console.log('reclaim: no known channels tracked'); process.exit(0); }
 
 // Chain RPC: the network's own wss://testnet.flop.network 429s
@@ -199,7 +238,7 @@ async function submitAndWait(tx) {
     });
   });
 }
-async function submitReclaim(tx, id, via, feeFlop) {
+async function submitReclaim(tx, id, via, feeFlop, stateLabel) {
   const result = await submitAndWait(tx);
   if (result.status === 'dispatch_error') {
     // A dispatch error still burns the weight fee on-chain, so it
@@ -209,8 +248,9 @@ async function submitReclaim(tx, id, via, feeFlop) {
     feesSpent += feeFlop;
     submitted++;
     dispatchErrors++;
-    logLine({ channel: id, action: via + '-dispatch-error', txHash: result.hash, feeFlop, reason: result.error });
-    console.log(`reclaim: ${via} dispatch error for ${id}: ${result.error} (fee counted, submitted=${submitted})`);
+    const errCount = recordDispatchError(id, stateLabel || 'open', result.error);
+    logLine({ channel: id, action: via + '-dispatch-error', txHash: result.hash, feeFlop, reason: result.error, dispatchErrorCount: errCount });
+    console.log(`reclaim: ${via} dispatch error for ${id}: ${result.error} (fee counted, submitted=${submitted}, ledger count=${errCount})`);
     return false; // keep tracking; do not record reclaimed
   }
   feesSpent += feeFlop;
@@ -224,19 +264,19 @@ async function submitReclaim(tx, id, via, feeFlop) {
     return false; // keep known until chain state resolves
   }
   reclaimedIds.add(id);
+  clearDispatchError(id);
   logLine({ channel: id, action: via + '-included', txHash: result.hash, feeFlop, status: result.status });
   console.log(`reclaim: ${via} included for ${id} tx=${result.hash} fee=${feeFlop}`);
   // Refund landed: refresh free balance so the next channel's budget
   // is judged against post-refund funds, not the stale initial read.
-  // feesSpent resets with the refresh (the new balance already
-  // reflects fees paid; counting them again would double-charge).
+  // feesSpent is NOT reset: resetting let one run burn past the
+  // cumulative budget across successive refunds.
   try {
     const account = await api.query.system.account(ADDR);
     const freeRaw = account?.data?.free?.toString();
     if (freeRaw !== undefined) {
       freeBal = Number(BigInt(freeRaw)) / 1e18;
-      feesSpent = 0;
-      console.log(`reclaim: free balance refreshed after refund: ${freeBal} FLOP`);
+      console.log(`reclaim: free balance refreshed after refund: ${freeBal} FLOP (cumulative feesSpent=${feesSpent} kept)`);
     }
   } catch {}
   return true; // safe to drop from known
@@ -268,6 +308,11 @@ for (const entry of known) {
   // keeping forever. Our old code only handled the Open+timeout case.
   const st = j.state || {};
   if (st.closed !== undefined) { logLine({ channel: id, action: 'drop', reason: 'channel closed' }); continue; }
+  const stateLabel = st.pendingAck !== undefined ? 'pendingAck'
+    : ((st.challengeEnd ?? (st.challenging && st.challenging.challengeEnd) ?? (st.finalizing && st.finalizing.challengeEnd)) != null ? 'settling'
+    : (st.open !== undefined ? 'open' : 'unknown'));
+  const gateWhy = errorGate(id, stateLabel);
+  if (gateWhy) { logLine({ channel: id, action: 'skip', reason: gateWhy }); console.log(`reclaim: skip ${id} ${gateWhy}`); kept.push(entry); continue; }
   if (st.pendingAck !== undefined) {
     const dl = (st.pendingAck && st.pendingAck.ackDeadline) || 0;
     if (head <= dl) { logLine({ channel: id, action: 'skip', reason: `pendingAck until ${dl}, head ${head}` }); kept.push(entry); continue; }
@@ -276,7 +321,7 @@ for (const entry of known) {
       const tx = api.tx.computeChannel.expireForceOpen(id);
       const feeFlop = await feeOk(tx);
       if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: expireForceOpen fee > 0.85 x free balance' }); kept.push(entry); continue; }
-      if (!await submitReclaim(tx, id, 'expireForceOpen', feeFlop)) kept.push(entry);
+      if (!await submitReclaim(tx, id, 'expireForceOpen', feeFlop, stateLabel)) kept.push(entry);
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'expireForceOpen failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
     continue;
   }
@@ -288,7 +333,7 @@ for (const entry of known) {
       const tx = api.tx.computeChannel.finalize(id);
       const feeFlop = await feeOk(tx);
       if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: finalize fee > 0.85 x free balance' }); kept.push(entry); continue; }
-      if (!await submitReclaim(tx, id, 'finalize', feeFlop)) kept.push(entry);
+      if (!await submitReclaim(tx, id, 'finalize', feeFlop, stateLabel)) kept.push(entry);
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'finalize failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
     continue;
   }
@@ -304,7 +349,7 @@ for (const entry of known) {
       logLine({ channel: id, action: 'skip', reason: `waiting for fee dip or balance unknown: cumulative reclaim fee budget (below-3 min(1,0.85xfree); funded timeout-scaled reserve cap) free=${freeBal ?? 'unknown'} multiplier=${mult}x` });
       kept.push(entry); continue;
     }
-    if (!await submitReclaim(tx, id, 'timeout', feeFlop)) kept.push(entry);
+    if (!await submitReclaim(tx, id, 'timeout', feeFlop, stateLabel)) kept.push(entry);
   } catch (e) { logLine({ channel: id, action: 'error', reason: 'submit failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
 }
 

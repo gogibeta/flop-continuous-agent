@@ -65,7 +65,7 @@ pub fn funded_reserve(g: &Guards, balance: f64, mult: Option<f64>) -> f64 {
 /// paths stay capped at 2.5 even if run-loop.sh says 5, so a friend
 /// can never inherit the funded cap by config copy-paste.
 pub fn effective_escrow_cap(configured: f64, sdk_path: bool) -> f64 {
-    if sdk_path { configured.min(5.0) } else { configured.min(2.5) }
+    if sdk_path { configured.min(27.0) } else { configured.min(2.5) }
 }
 pub fn ratio_floor(g: &Guards, floor: f64, fee: f64) -> f64 {
     floor.max(fee / g.fee_ratio_max)
@@ -387,6 +387,38 @@ pub fn force_allowed(mult: Option<f64>) -> bool {
 pub fn high_mult_budget_exhausted(mult: Option<f64>, attempts_today: u32) -> bool {
     mult.map(|m| m > HIGH_MULT_THRESHOLD).unwrap_or(false)
         && attempts_today >= HIGH_MULT_ATTEMPT_BUDGET
+}
+/// High-mult spacing: while mult >85x, counted attempts must be
+/// >=30 min apart (last counted attempt time persisted in state).
+/// At/below 85x no spacing beyond existing gates. Unknown mult:
+/// no spacing claim (ceiling gate fails closed separately).
+pub const HIGH_MULT_SPACING_SECS: i64 = 30 * 60;
+pub fn high_mult_spacing_wait(mult: Option<f64>, last_counted_at: i64, now: i64) -> Option<i64> {
+    match mult {
+        Some(m) if m > HIGH_MULT_THRESHOLD && last_counted_at > 0 => {
+            let wait = HIGH_MULT_SPACING_SECS - (now - last_counted_at);
+            if wait > 0 { Some(wait) } else { None }
+        }
+        _ => None,
+    }
+}
+/// Daily non-settled fee-loss budget: pause spends once today's
+/// summed fees of non-settled counted attempts reach
+/// min(2.0, 25% of balance). Settled attempts' fees do not count
+/// (they bought vouchers). Unknown balance: budget unknown, the
+/// balance gate refuses separately — never invent a budget.
+pub const FEE_LOSS_BUDGET_CAP_FLOP: f64 = 2.0;
+pub const FEE_LOSS_BUDGET_BALANCE_FRAC: f64 = 0.25;
+pub fn fee_loss_budget(balance: Option<f64>) -> Option<f64> {
+    balance
+        .filter(|b| b.is_finite() && *b >= 0.0)
+        .map(|b| FEE_LOSS_BUDGET_CAP_FLOP.min(b * FEE_LOSS_BUDGET_BALANCE_FRAC))
+}
+pub fn fee_loss_budget_exhausted(nonsettled_fee_today: f64, balance: Option<f64>) -> bool {
+    match fee_loss_budget(balance) {
+        Some(budget) => nonsettled_fee_today >= budget && budget > 0.0,
+        None => false,
+    }
 }
 /// Defer a reclaim submit only when balance is ample, multiplier
 /// high, and the oldest tracked channel is young (age known).
@@ -846,6 +878,17 @@ mod tests {
         let (r, m) = regime_from_samples(&[(1.0, 5.0), (1.0, 5.0), (0.0002, 0.001), (0.00019, 0.000932)]);
         let sreg = adaptive_escrow(&g5, 20.32, 0.425, 1.2, 0.85, 0.01, "qwen/qwen3-14b", 1600.0, None, r, m);
         assert!((sreg.escrow - 0.85).abs() < 1e-9, "{}", sreg.reason);
+        // Joey-scale ceiling 27 (17 Dec, user approved): SDK only,
+        // adaptive still identified+2.5% (~15.7 for 14B), never blind 27;
+        // CLI/friends stay 2.5; regime B collapses to ratio floor.
+        assert_eq!(effective_escrow_cap(27.0, true), 27.0);
+        assert_eq!(effective_escrow_cap(27.0, false), 2.5);
+        assert_eq!(effective_escrow_cap(99.0, true), 27.0);
+        let mut g27 = g(); g27.escrow_cap = effective_escrow_cap(27.0, true);
+        let sj = adaptive_escrow(&g27, 100.0, 1.1, 1.5, 2.2, 0.85, "qwen/qwen3-14b", 1600.0, None, Some(1.0), None);
+        assert!(sj.escrow > 15.0 && sj.escrow < 16.5, "{}", sj.reason);
+        let sb27 = adaptive_escrow(&g27, 100.0, 1.1, 1.5, 2.2, 0.01, "qwen/qwen3-14b", 1600.0, None, r, m);
+        assert!((sb27.escrow - 2.2).abs() < 1e-9, "{}", sb27.reason);
     }
     #[test]
     fn attempts_rollover_and_pause() {
@@ -889,6 +932,24 @@ mod tests {
         assert!(!high_mult_budget_exhausted(Some(100.0), 7));
         assert!(high_mult_budget_exhausted(Some(100.0), 8));
         assert!(!high_mult_budget_exhausted(None, 24));
+        // high-mult spacing >=30min between counted attempts >85x
+        assert_eq!(high_mult_spacing_wait(Some(100.0), 1000, 1000), Some(1800));
+        assert_eq!(high_mult_spacing_wait(Some(100.0), 1000, 2799), Some(1));
+        assert_eq!(high_mult_spacing_wait(Some(100.0), 1000, 2800), None);
+        assert_eq!(high_mult_spacing_wait(Some(85.0), 1000, 1000), None, "at threshold: no spacing");
+        assert_eq!(high_mult_spacing_wait(Some(50.0), 1000, 1000), None);
+        assert_eq!(high_mult_spacing_wait(None, 1000, 1000), None);
+        assert_eq!(high_mult_spacing_wait(Some(100.0), 0, 1000), None, "no prior counted attempt");
+        // fee-loss budget min(2.0, 25% balance)
+        assert_eq!(fee_loss_budget(Some(40.0)), Some(2.0));
+        assert_eq!(fee_loss_budget(Some(4.0)), Some(1.0));
+        assert_eq!(fee_loss_budget(Some(0.85)), Some(0.2125));
+        assert_eq!(fee_loss_budget(None), None);
+        assert_eq!(fee_loss_budget(Some(-1.0)), None);
+        assert!(fee_loss_budget_exhausted(2.0, Some(40.0)));
+        assert!(!fee_loss_budget_exhausted(1.99, Some(40.0)));
+        assert!(fee_loss_budget_exhausted(0.25, Some(0.85)), "25% of 0.85 = 0.2125");
+        assert!(!fee_loss_budget_exhausted(5.0, None), "unknown balance: no invented budget");
         assert!(reclaim_defer(Some(15.0), Some(71.0), Some(3600)));
         assert!(!reclaim_defer(Some(14.9), Some(100.0), Some(3600)), "escrow needed");
         assert!(!reclaim_defer(Some(50.0), Some(70.0), Some(3600)), "dip: submit");

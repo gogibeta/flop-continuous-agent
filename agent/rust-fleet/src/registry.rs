@@ -85,10 +85,15 @@ impl Registry {
             },
         }
     }
-    /// Claim miner for me. Distinct miner per agent + at most
-    /// max_concurrent other agents. Fail-closed on lock timeout.
+    /// Claim miner for me. Distinct miner per session (including
+    /// my own parallel sessions), at most max_concurrent sessions
+    /// fleet-wide, at most per_agent_max sessions for me.
+    /// Fail-closed on lock timeout.
     pub fn claim(&self, miner: &str, me: &str, now: i64) -> bool {
-        if me.is_empty() || miner.is_empty() {
+        self.claim_with_limit(miner, me, now, 1)
+    }
+    pub fn claim_with_limit(&self, miner: &str, me: &str, now: i64, per_agent_max: usize) -> bool {
+        if me.is_empty() || miner.is_empty() || per_agent_max == 0 {
             return false;
         }
         let _lock = match FileLock::acquire(&self.lock_path(), Duration::from_secs(10), 120) {
@@ -96,19 +101,17 @@ impl Registry {
             None => return false,
         };
         let mut m = self.load(now);
-        if let Some(cur) = m.get(miner) {
-            if cur.get("agent").and_then(|a| a.as_str()) != Some(me) {
-                return false;
-            }
-        } else {
-            let others: std::collections::BTreeSet<&str> = m
-                .values()
-                .filter_map(|e| e.get("agent").and_then(|a| a.as_str()))
-                .filter(|a| *a != me)
-                .collect();
-            if others.len() >= self.max_concurrent {
-                return false;
-            }
+        if m.contains_key(miner) {
+            return false; // distinct miner per session, even parallel own
+        }
+        if m.len() >= self.max_concurrent {
+            return false;
+        }
+        let mine = m.values()
+            .filter(|e| e.get("agent").and_then(|a| a.as_str()) == Some(me))
+            .count();
+        if mine >= per_agent_max {
+            return false;
         }
         m.insert(
             miner.to_string(),
@@ -138,7 +141,7 @@ impl Registry {
 }
 
 pub fn registry_at(root: &Path) -> Registry {
-    Registry::new(root.join("flop-fleet-miner-inuse.json"), 5, 1900)
+    Registry::new(root.join("flop-fleet-miner-inuse.json"), 8, 1900)
 }
 
 #[cfg(test)]
@@ -155,7 +158,7 @@ mod tests {
         let now = 1_000_000;
         assert!(r.claim("m1", "a1", now));
         assert!(!r.claim("m1", "a2", now), "same miner, other agent");
-        assert!(r.claim("m1", "a1", now), "re-claim own");
+        assert!(!r.claim("m1", "a1", now), "same miner distinct even for own parallel");
         assert!(r.in_use_by_other("m1", "a2", now));
         assert!(!r.in_use_by_other("m1", "a1", now));
         for i in 2..=5 {
@@ -188,5 +191,21 @@ mod tests {
         }
         let wins = handles.into_iter().map(|h| h.join().unwrap()).filter(|w| *w).count();
         assert_eq!(wins, 1);
+    }
+
+    #[test]
+    fn parallel_per_agent_limit_and_fleet_session_cap() {
+        let r = Registry::new(tmp(), 8, 1900);
+        let now = 2_000_000;
+        // funded agent: 3 distinct miners ok, 4th refused, same miner refused
+        for m in ["p1","p2","p3"] { assert!(r.claim_with_limit(m, "funded", now, 3)); }
+        assert!(!r.claim_with_limit("p4", "funded", now, 3), "per-agent 3 cap");
+        assert!(!r.claim_with_limit("p1", "funded", now, 3), "distinct miner");
+        // friend limit 1
+        assert!(r.claim_with_limit("f1", "friend", now, 1));
+        assert!(!r.claim_with_limit("f2", "friend", now, 1));
+        // fleet session cap 8 total
+        for i in 0..4 { assert!(r.claim_with_limit(&format!("x{}",i), &format!("a{}",i), now, 1)); }
+        assert!(!r.claim_with_limit("x9", "a9", now, 1), "fleet 8 session cap");
     }
 }

@@ -12,7 +12,7 @@
 // indexerUrl, genesis-pinned FlopClient from the same keystore),
 // plus exactly one extra option: maxFeeMultiplierRaw = per-agent
 // SDK_MAX_MULT (default 85x, hard cap 100x).
-// Per-agent escrow cap (<=5 funded SDK agents, user-approved 16 Dec
+// Per-agent escrow cap (<=27 funded SDK agents, user-approved 17 Dec
 // 2026; wrapper hard-caps cli mode at 2.5), fee_max (<=1.25 funded
 // SDK, daemon passes per-agent value; CLI path stays 1.0), ratio,
 // reserve and attempt guards are
@@ -89,8 +89,8 @@ function parseFlopRaw(s, name) {
 }
 const maxFlopRaw = parseFlopRaw(env.MAX_FLOP || '', 'MAX_FLOP');
 const escrowFlop = Number(env.MAX_FLOP);
-if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 5.0)) {
-  fail(`escrow ${env.MAX_FLOP} outside 0.5-${escrowCap} (cap <= 5 hard guard, funded SDK only)`);
+if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
+  fail(`escrow ${env.MAX_FLOP} outside 0.5-${escrowCap} (cap <= 27 hard guard, funded SDK only)`);
 }
 if (feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
 

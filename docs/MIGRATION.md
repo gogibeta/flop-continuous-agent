@@ -20,7 +20,7 @@ nonces. Written for a human or an AI agent following step by step.
 | Processes | 25 tmux (10 loops + 10 faucet + sniper + watchdog + 2 dash + tailscale) | 5 tmux (`flop-rust`, `flop-dash`, `flop-dash-pub`, `flop-watchdog`, tailscaled) |
 | Faucet signing | Node script per shot | native Rust (Node fallback kept) |
 | CPU / RAM (10 agents) | ~1.23 vCPU, ~1.7 GB | ~0.3-0.5 vCPU, ~200 MB |
-| Guards | 24/day, per-agent escrow cap 2.5 default (<=5 funded SDK only), reserve 1.2, fee cap 1.0 | **identical, hard-bounded in code** |
+| Guards | 24/day, per-agent escrow cap 2.5 default (<=27 funded SDK only), reserve 1.2, fee cap 1.0 | **identical, hard-bounded in code** |
 
 ## Step 0 — Prerequisites
 
@@ -176,7 +176,7 @@ claimable.
 | `dip-queue` | mode balance < 0.90 | >= 1.10 | escrow <=2.5, fee <=1.0, refuse >=49x; fee-dip sniper wakes **all** dip-queue agents |
 | `bootstrap` | 0.90-3.0 | <0.90 or >=3.0 | 0.5 floor / 0.6 prefer sizing, CLI, cap 2.5, fee 1.0, refuse >=49x |
 | `funded-cli` | >= 3.0 | < 2.60 | cap 2.5, fee 1.0, refuse >=49x |
-| `funded-sdk` | >= 3.0 **and** `FUNDED_SDK_APPROVED=1` in the agent's own `run-loop.sh` **and** `state/session_open_mode=sdk` | hard-off below 3.0 exactly | cap <=5, fee <=1.25, ceiling <=100x — only in this mode |
+| `funded-sdk` | >= 3.0 **and** `FUNDED_SDK_APPROVED=1` in the agent's own `run-loop.sh` **and** `state/session_open_mode=sdk` | hard-off below 3.0 exactly | cap <=27, fee <=1.25, ceiling <=100x — only in this mode |
 
 Balance alone never grants funded-sdk: a friend at 50 FLOP with
 approved=0 stays `funded-cli` forever until a human approves.

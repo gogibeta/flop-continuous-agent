@@ -34,7 +34,7 @@ impl AgentState {
         // faucet nonce persisted before POST, attempt counter/date,
         // egress/blocked bookkeeping. Telemetry (balance, decisions,
         // mintfleet mirrors) is write-if-changed without fsync.
-        const CRITICAL: [&str; 11] = [
+        const CRITICAL: [&str; 14] = [
             "last_faucet_nonce",
             "spend_count_today",
             "last_spend_date",
@@ -42,6 +42,9 @@ impl AgentState {
             "catalog_attempts_date",
             "spend_probe_pending",
             "last_spend_started_at",
+            "last_counted_attempt_at",
+            "nonsettled_fee_today",
+            "nonsettled_fee_date",
             "faucet_egress_key",
             "faucet_direct_blocked_until",
             "faucet_blocked_until",
@@ -76,8 +79,34 @@ impl AgentState {
         if b.is_empty() || b == "unknown" {
             None
         } else {
-            b.parse().ok()
+            // Negative/NaN reads clamp to unknown, -0.0 to 0.0.
+            b.parse::<f64>().ok().and_then(crate::util::nonnegative_amount)
         }
+    }
+    /// Last counted attempt start (high-mult spacing), 0 = none.
+    pub fn last_counted_attempt_at(&self) -> i64 {
+        self.get("last_counted_attempt_at").parse().unwrap_or(0)
+    }
+    /// Today's summed fees of non-settled counted attempts
+    /// (fee-loss budget ledger, UTC rollover).
+    pub fn nonsettled_fee_today(&self, now: i64) -> f64 {
+        if self.get("nonsettled_fee_date") == date_utc(now) {
+            self.get("nonsettled_fee_today")
+                .parse::<f64>()
+                .ok()
+                .and_then(crate::util::nonnegative_amount)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+    pub fn add_nonsettled_fee(&self, now: i64, fee: f64) {
+        if !(fee.is_finite() && fee > 0.0) {
+            return;
+        }
+        let total = self.nonsettled_fee_today(now) + fee;
+        self.put("nonsettled_fee_date", &date_utc(now));
+        self.put("nonsettled_fee_today", &crate::util::esc6(total));
     }
     pub fn attempts(&self, now: i64) -> Attempts {
         Attempts::today(
@@ -95,7 +124,8 @@ impl AgentState {
             0
         }
     }
-    pub fn begin_attempt(&self, now: i64, label: &str, miner: &str, escrow: f64) -> u32 {
+    pub fn begin_attempt(&self, now: i64, label: &str, miner: &str, escrow: f64) -> (u32, String) {
+        let _lock = FileLock::acquire(&self.p("attempts.lock"), Duration::from_secs(30), 120);
         let a = self.attempts(now);
         self.put("last_spend_date", &a.date);
         self.put("spend_count_today", &(a.count + 1).to_string());
@@ -105,18 +135,30 @@ impl AgentState {
             self.put("catalog_attempts_today", &(c + 1).to_string());
         }
         self.put("last_spend_started_at", &now.to_string());
-        self.put_json(
-            "spend_snapshot.json",
-            &json!({
-                "label": label, "miner": miner, "escrow": format!("{:.6}", escrow),
-                "voucher_units_before": self.get("voucher_units"),
-                "mintfleet_vouchers_before": self.get("mintfleet_vouchers"),
-                "refill_before": self.get("mintfleet_refill_unlocked"),
-                "balance_before": self.get("balance"),
-                "started_at": now,
-            }),
-        );
-        a.count + 1
+        self.put("last_counted_attempt_at", &now.to_string());
+        // Same-source delta proof needs a FRESH MintFleet before
+        // read: a stale mintfleet_vouchers mirror (>300s, fetch
+        // failing) would attribute an earlier mint to this attempt.
+        let mf_updated: i64 = self.get("mintfleet_vouchers_updated").parse()
+            .unwrap_or_else(|_| self.get("mintfleet_updated").parse().unwrap_or(0));
+        let mf_before = if mf_updated > 0 && now - mf_updated <= 300 {
+            self.get("mintfleet_vouchers")
+        } else {
+            String::new()
+        };
+        let id = format!("{}-{}-{}", now, &miner[..miner.len().min(8)], crate::util::rand_u64() % 1_000_000);
+        let snap = json!({
+            "label": label, "miner": miner, "escrow": format!("{:.6}", escrow),
+            "voucher_units_before": self.get("voucher_units"),
+            "mintfleet_vouchers_before": mf_before,
+            "mintfleet_updated_before": mf_updated,
+            "refill_before": self.get("mintfleet_refill_unlocked"),
+            "balance_before": self.get("balance"),
+            "started_at": now, "attempt_id": id,
+        });
+        self.put_json(&format!("spend_snapshot-{}.json", id), &snap);
+        self.put_json("spend_snapshot.json", &snap);
+        (a.count + 1, id)
     }
     /// Refund one counted attempt proven pre-open (fee-ceiling refusal,
     /// no channel, no tx submitted — wrapper/bridge guarantee). The
@@ -125,7 +167,9 @@ impl AgentState {
     /// when the refusal is proven to have spent nothing. Same UTC day
     /// as the attempt start only; never below zero; no double refund
     /// (caller classifies once per executed session).
-    pub fn refund_attempt(&self, started_at: i64) -> bool {
+    pub fn refund_attempt(&self, started_at: i64) -> bool { self.refund_attempt_id(started_at, None) }
+    pub fn refund_attempt_id(&self, started_at: i64, attempt_id: Option<&str>) -> bool {
+        let _lock = FileLock::acquire(&self.p("attempts.lock"), Duration::from_secs(30), 120);
         if self.get("last_spend_date") != date_utc(started_at) {
             return false;
         }
@@ -134,10 +178,16 @@ impl AgentState {
             return false;
         }
         self.put("spend_count_today", &(count - 1).to_string());
+        // A refunded attempt was never counted: it must not impose
+        // high-mult spacing on the next attempt.
+        if self.last_counted_attempt_at() == started_at {
+            self.put("last_counted_attempt_at", "0");
+        }
         // A proven pre-open catalog refusal also refunds the
         // catalog budget slot (nothing was spent).
+        let snap_name = attempt_id.map(|i| format!("spend_snapshot-{}.json", i)).unwrap_or_else(|| "spend_snapshot.json".into());
         let label = self
-            .get_json("spend_snapshot.json")
+            .get_json(&snap_name)
             .and_then(|v| v.get("label").and_then(|x| x.as_str()).map(String::from))
             .unwrap_or_default();
         if label == "catalog-14b" {
@@ -154,6 +204,12 @@ impl AgentState {
             paused_until: self.get("spend_paused_until").parse().unwrap_or(0),
             probe_pending: self.get("spend_probe_pending") == "1",
         }
+    }
+    pub fn note_outcome(&self, g: &crate::config::Guards, outcome: crate::guards::Outcome, now: i64, settled: bool) {
+        let _lock = FileLock::acquire(&self.p("fail_tracker.lock"), Duration::from_secs(10), 120);
+        let mut t = self.fail_tracker();
+        t.note(g, outcome, now);
+        self.save_fail_tracker(&t, settled);
     }
     pub fn save_fail_tracker(&self, t: &FailTracker, settled: bool) {
         self.put("consec_failures", &t.consec.to_string());
@@ -212,6 +268,47 @@ impl AgentState {
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default()
     }
+    /// Upsert a channel id into known_channels.json under the same
+    /// flock the wrapper/reclaim use. The wrapper recorder is
+    /// best-effort (silent failures stranded escrow); the daemon
+    /// re-records from last_session after every session so reclaim
+    /// tracking does not depend on the wrapper alone. Returns
+    /// Ok(true) newly added, Ok(false) already present/invalid id,
+    /// Err(reason) on lock/write failure (caller logs loudly).
+    pub fn upsert_known_channel(&self, id: &str, miner: &str, now: i64) -> Result<bool, String> {
+        let valid = id.len() == 66
+            && id.starts_with("0x")
+            && id[2..].chars().all(|c| c.is_ascii_hexdigit());
+        if !valid {
+            return Ok(false);
+        }
+        let _lock = FileLock::acquire(
+            &self.p("known_channels.lock"),
+            Duration::from_secs(60),
+            600,
+        )
+        .ok_or_else(|| "known_channels lock timeout".to_string())?;
+        // Re-read under lock: wrapper/reclaim may have written.
+        let mut known = self.known_channels();
+        if known.iter().any(|e| {
+            e.as_str() == Some(id)
+                || e.get("id").and_then(|v| v.as_str()) == Some(id)
+        }) {
+            return Ok(false);
+        }
+        known.push(json!({
+            "id": id,
+            "first_seen_utc": iso_utc(now),
+            "miner": miner,
+            "recovered_from": "rust-engine:last_session",
+        }));
+        atomic_write_str(
+            &self.p("known_channels.json"),
+            &serde_json::to_string_pretty(&known).unwrap_or_else(|_| "[]".into()),
+        )
+        .map_err(|e| format!("known_channels write failed: {e}"))?;
+        Ok(true)
+    }
     /// dashboard/status.json — same keys dashboard.py + /api/fleet read.
     pub fn write_status(&self, now: i64, dry_run: bool, cheapest: &Value) {
         let or_unknown = |name: &str| {
@@ -253,6 +350,7 @@ impl AgentState {
             "dry_run": if dry_run { "1" } else { "0" },
             "explorer": format!("https://testnet.flopscan.io/account/{}", self.cfg.address),
             "escrow_cap_flop": self.cfg.escrow_cap,
+            "max_parallel_sessions": self.cfg.max_parallel,
             "sdk_fee_max_flop": self.cfg.sdk_fee_max,
             "sdk_ceiling_mult": self.cfg.sdk_ceiling_mult,
             "fee_max_cli_flop": 1.0,
@@ -320,17 +418,72 @@ mod tests {
             sdk_fee_max: 1.0,
             sdk_ceiling_mult: 85.0,
             funded_sdk_approved: false,
+            max_parallel: 1,
             env: BTreeMap::new(),
         };
         let st = AgentState::new(cfg);
         let now = 1_797_340_000i64; // fixed epoch
-        assert_eq!(st.begin_attempt(now, "t", "miner", 2.5), 1);
+        assert_eq!(st.begin_attempt(now, "t", "miner", 2.5).0, 1);
         assert!(st.refund_attempt(now));
         assert_eq!(st.attempts(now).count, 0);
         assert!(!st.refund_attempt(now), "never below zero / no double refund");
-        assert_eq!(st.begin_attempt(now, "t", "miner", 2.5), 1);
+        assert_eq!(st.begin_attempt(now, "t", "miner", 2.5).0, 1);
         assert!(!st.refund_attempt(now + 86_400), "other UTC day never refunds");
         assert_eq!(st.attempts(now).count, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn known_channel_upsert_and_ledgers() {
+        let root = std::env::temp_dir().join(format!("flop-state-test2-{}", crate::util::rand_u64()));
+        let cfg = AgentConfig {
+            num: 2,
+            base_dir: root.clone(),
+            address: String::new(),
+            did: String::new(),
+            keystore: PathBuf::new(),
+            password_file: PathBuf::new(),
+            low_balance_enabled: false,
+            escrow_cap: 2.5,
+            sdk_fee_max: 1.0,
+            sdk_ceiling_mult: 85.0,
+            funded_sdk_approved: false,
+            max_parallel: 1,
+            env: BTreeMap::new(),
+        };
+        let st = AgentState::new(cfg);
+        let now = 1_797_340_000i64;
+        let id = format!("0x{}", "a".repeat(64));
+        assert_eq!(st.upsert_known_channel(&id, "miner1", now), Ok(true));
+        assert_eq!(st.upsert_known_channel(&id, "miner1", now), Ok(false), "dedup");
+        assert_eq!(st.upsert_known_channel("0x1234", "m", now), Ok(false), "invalid id");
+        assert_eq!(st.upsert_known_channel("", "m", now), Ok(false));
+        let known = st.known_channels();
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0]["recovered_from"], "rust-engine:last_session");
+        // counted attempt persists spacing time; refund clears it
+        st.put("mintfleet_vouchers", "8.470000");
+        st.put("mintfleet_updated", &(now - 301).to_string());
+        st.begin_attempt(now, "t", "miner", 2.5);
+        assert_eq!(st.last_counted_attempt_at(), now);
+        let snap = st.get_json("spend_snapshot.json").unwrap();
+        assert_eq!(snap["mintfleet_vouchers_before"], "", "stale MF before rejected");
+        assert!(st.refund_attempt(now));
+        assert_eq!(st.last_counted_attempt_at(), 0, "refunded attempt imposes no spacing");
+        st.put("mintfleet_updated", &(now - 10).to_string());
+        st.begin_attempt(now + 60, "t", "miner", 2.5);
+        let snap = st.get_json("spend_snapshot.json").unwrap();
+        assert_eq!(snap["mintfleet_vouchers_before"], "8.470000", "fresh MF before kept");
+        // fee-loss ledger: accumulates, rolls over next UTC day
+        st.add_nonsettled_fee(now, 0.5);
+        st.add_nonsettled_fee(now, 0.25);
+        st.add_nonsettled_fee(now, -1.0);
+        assert_eq!(st.nonsettled_fee_today(now), 0.75);
+        assert_eq!(st.nonsettled_fee_today(now + 86_400), 0.0);
+        // negative balance state clamps to unknown
+        st.put("balance", "-1.500000");
+        assert_eq!(st.balance(), None);
+        st.put("balance", "-0.000000");
+        assert_eq!(st.balance(), Some(0.0));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
