@@ -209,6 +209,11 @@ impl AgentState {
             "dry_run": if dry_run { "1" } else { "0" },
             "explorer": format!("https://testnet.flopscan.io/account/{}", self.cfg.address),
             "escrow_cap_flop": self.cfg.escrow_cap,
+            "sdk_fee_max_flop": self.cfg.sdk_fee_max,
+            "sdk_ceiling_mult": self.cfg.sdk_ceiling_mult,
+            "fee_max_cli_flop": 1.0,
+            "reclaim_known_channels": self.known_channels().len(),
+            "reclaim_queue": self.get_json("reclaim_queue.json").unwrap_or(json!({})),
             "engine": "rust-fleetd",
         });
         let path = self.cfg.dash_dir().join("status.json");
@@ -245,6 +250,8 @@ mod tests {
             password_file: PathBuf::new(),
             low_balance_enabled: false,
             escrow_cap: 2.5,
+            sdk_fee_max: 1.0,
+            sdk_ceiling_mult: 85.0,
             env: BTreeMap::new(),
         };
         let st = AgentState::new(cfg);

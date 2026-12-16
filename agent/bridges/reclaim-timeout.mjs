@@ -126,7 +126,17 @@ async function feeOk(tx) {
     if (!Number.isFinite(feeFlop) || feeFlop <= 0) return null;
     if (!LIVE) return feeFlop; // dry-run quotes only, submits nothing
     if (freeBal === null) return null;
-    const budget = Math.min(1.0, freeBal * 0.85);
+    // Budget cap (16 Dec 2026, MISTAKES #69, mirrors Rust
+    // reclaim_native::budget_cap): below-3 min(1.0, 0.85*free)
+    // unchanged (below-1 wallets reclaim only at an affordable
+    // dip, own fee, no subsidy); funded free>=3 timeout-scaled
+    // reserve cap min(0.85*free, max(1.2, 0.015016*mult)) so an
+    // automatic refund at 100x (quoted ~1.35) is not blocked by
+    // the old flat 1.0 cap the reserve already covers.
+    const multNum = Number(mult);
+    const budget = freeBal >= 3
+      ? Math.min(freeBal * 0.85, Math.max(1.2, 0.015016 * (Number.isFinite(multNum) ? multNum : 0)))
+      : Math.min(1.0, freeBal * 0.85);
     if (feesSpent + feeFlop > budget) return null;
     return feeFlop;
   } catch { return null; }
@@ -263,7 +273,7 @@ for (const entry of known) {
     const tx = api.tx.computeChannel.timeout(id);
     const feeFlop = await feeOk(tx);
     if (feeFlop === null) {
-      logLine({ channel: id, action: 'skip', reason: `waiting for fee dip or balance unknown: cumulative fee budget min(1, 0.85 x free=${freeBal ?? 'unknown'}) multiplier=${mult}x` });
+      logLine({ channel: id, action: 'skip', reason: `waiting for fee dip or balance unknown: cumulative reclaim fee budget (below-3 min(1,0.85xfree); funded timeout-scaled reserve cap) free=${freeBal ?? 'unknown'} multiplier=${mult}x` });
       kept.push(entry); continue;
     }
     if (!await submitReclaim(tx, id, 'timeout', feeFlop)) kept.push(entry);

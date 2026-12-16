@@ -46,8 +46,9 @@ AGENT="${AGENT:-PLACE_YOUR_AGENT_SS58_HERE}"
 VIA="${VIA:-offer}"
 # Session-open mode (15 Dec 2026): cli = official @flop-labs/cli
 # (SDK 50x default ceiling, daemon gates >=49x); sdk = funded-only
-# SDK-direct bridge run-session-sdk.mjs with maxFeeMultiplierRaw=85x
-# (user max, daemon gates >85x, bridge re-reads chain multiplier
+# SDK-direct bridge run-session-sdk.mjs with maxFeeMultiplierRaw=
+# per-agent SDK_MAX_MULT (default 85x, hard cap 100x funded SDK
+# only, user 16 Dec; daemon gates above it, bridge re-reads chain
 # fail-closed pre-open, exit 75 = proven pre-open/no tx). The daemon
 # sets this per agent from state/session_open_mode; default cli.
 SESSION_OPEN_MODE="${SESSION_OPEN_MODE:-cli}"
@@ -87,7 +88,7 @@ MAX_TOKENS="1536"
 DRY_RUN="${DRY_RUN:-0}"
 # Chain RPC for the CLI's channel open/settle reads. The network's own
 # wss://testnet.flop.network 429s ("Too many connections") from wowo's
-# shared Altare egress IP 23.109.214.191 — verified 10 Dec 2026, and the
+# shared Altare egress IP PLACE_YOUR_EGRESS_IP_HERE — verified 10 Dec 2026, and the
 # SDK retries a 429 forever, so the call hangs instead of failing.
 # PublicNode's public testnet RPC works from wowo (WS open 0.11s,
 # 27 peers). Callers (flop-loop.sh) pass RPC= explicitly; this default
@@ -116,16 +117,24 @@ case "$VIA" in
   offer|force) ;;
   *) fail "VIA must be offer or force, got: $VIA" ;;
 esac
-# Escrow cap: per-agent (daemon passes ESCROW_CAP_FLOP). Above the
-# fleet default 2.5 is honoured ONLY in sdk mode (funded agent-01/06,
-# user-approved 16 Dec 2026, cap 5); cli mode hard-caps at 2.5 so a
-# friend can never spend 5 by config copy-paste.
-python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" <<'PY'   || fail "invalid escrow/fee/duration (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, duration 600-1200, mode $SESSION_OPEN_MODE)"
+# Escrow/fee caps: per-agent (daemon passes ESCROW_CAP_FLOP /
+# FEE_MAX_FLOP / SDK_MAX_MULT). Above fleet defaults (escrow 2.5,
+# fee 1.0) is honoured ONLY in sdk mode (funded agent-01/06,
+# user-approved 16 Dec 2026: escrow cap 5, fee gate 1.25, ceiling
+# 100x); cli mode hard-caps escrow 2.5 / fee 1.0 so a friend can
+# never inherit funded caps by config copy-paste.
+python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-85}" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, duration 600-1200, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-85})"
 import sys
 esc, fee, fee_max, cap, duration = map(float, sys.argv[1:6])
-hard_cap = 5.0 if sys.argv[6] == "sdk" else 2.5
-ok = (0.5 <= esc <= cap <= hard_cap and 0 < fee <= fee_max <= 1.0
-      and 600 <= duration <= 1200)
+sdk = sys.argv[6] == "sdk"
+hard_cap = 5.0 if sdk else 2.5
+hard_fee = 1.25 if sdk else 1.0
+try:
+    sdk_mult = float(sys.argv[7])
+except ValueError:
+    sdk_mult = -1
+ok = (0.5 <= esc <= cap <= hard_cap and 0 < fee <= fee_max <= hard_fee
+      and 600 <= duration <= 1200 and (not sdk or 0 < sdk_mult <= 100))
 sys.exit(0 if ok else 1)
 PY
 
@@ -454,7 +463,9 @@ cooperative = field("cooperative", "cooperativeClose", "cooperative_close")
 # 3-fail pause. Measured 13 Dec: CLI refuses opens above 50x fee
 # multiplier; indexer 503 and stale-offer/nonce errors also die here.
 err_l = (err + " " + text).lower()
-if "exceeds ceiling" in err_l or "fee multiplier" in err_l:
+# Only proven ceiling refusal; bridge success line "chain fee
+# multiplier 100.00x within 100x ceiling" must not match (16 Dec).
+if "exceeds ceiling" in err_l:
     error_class = "fee_ceiling"
 elif "offer discovery http 503" in err_l or "session offer discovery" in err_l:
     error_class = "discovery_503"

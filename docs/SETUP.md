@@ -23,7 +23,7 @@ bash setup.sh
 | `AGENT_NN_KEYSTORE_FILE` + `AGENT_NN_PASSWORD` | Import an existing wallet per agent, or leave empty to generate a fresh ed25519 wallet (random password, mode 600). |
 | `PROXIES` / `PROXIES_FILE` | Optional, faucet-claim only, `user:pass@host:port` per line, no scheme. |
 | `FLOP_RPC_URL` | Default PublicNode testnet RPC. |
-| Guards | `MAX_SPENDS_PER_DAY=24`, `SPEND_MAX_ESCROW_FLOP=2.5` default, `AGENT_NN_ESCROW_CAP_FLOP` per-agent override (<=5, effective only on funded SDK path), `MIN_FREE_RESERVE_FLOP=1.2`, `FEE_MAX_FLOP=1.0` — hard-bounded in code. Escrow sizing is adaptive: identified compute value (catalog paid-rate x token Gn) +2.5%, bounded by cap/affordability/live-min buffer; a regime detector from own settled voucher deltas collapses sizing to measured value if vouchers stop equalling escrow. Chosen escrow + reason logged per session (`sizing=adaptive[...]`). |
+| Guards | `MAX_SPENDS_PER_DAY=24`, `SPEND_MAX_ESCROW_FLOP=2.5` default, `AGENT_NN_ESCROW_CAP_FLOP` per-agent override (<=5, effective only on funded SDK path), `MIN_FREE_RESERVE_FLOP=1.2`, `FEE_MAX_FLOP=1.0` (CLI), optional per-agent `AGENT_NN_SDK_FEE_MAX_FLOP` (<=1.25) + `AGENT_NN_SDK_MAX_MULT` (<=100) for funded SDK agents — defaults conservative 1.0/85, hard-bounded in code. Escrow sizing is adaptive: identified compute value (catalog paid-rate x token Gn) +2.5%, bounded by cap/affordability/live-min buffer; a regime detector from own settled voucher deltas collapses sizing to measured value if vouchers stop equalling escrow. Chosen escrow + reason logged per session (`sizing=adaptive[...]`). |
 
 `.env` is gitignored. Never commit it.
 
@@ -56,17 +56,29 @@ Dry test without touching a live system:
   first settled session (miner receives >=0.425, escrow >=0.5)
   unlocks refill `max(10, 2x settled)`, cap 1000/day, 24h cooldown.
   Queue-busy/429 responses are normal; nonce rules are handled.
-- Fees: spends refuse at >=49x multiplier (CLI path) / >85x
-  (funded SDK-direct path) / fee >1.0 without burning attempts;
-  missing multiplier data refuses fail-closed. Low-balance wallets
-  wake at fee <=0.24 and always stay on the CLI path.
+- Fees: spends refuse at >=49x multiplier / fee >1.0 (CLI path)
+  or above the per-agent SDK ceiling / fee gate (funded SDK
+  path; defaults 85x/1.0, live funded 100x/1.25) without burning
+  attempts; missing multiplier data refuses fail-closed.
+  Low-balance wallets wake at fee <=0.24 and always stay CLI.
 - Session-open mode: default `cli`. Funded agents (balance >=3)
-  may use the SDK-direct 85x bridge:
+  may use the SDK-direct bridge:
   `echo sdk > /opt/flop-agent/state/session_open_mode` (per agent;
-  env `FLOP_SESSION_MODE` is the fallback, flag wins). Instant
-  rollback: `echo cli > .../state/session_open_mode`. At 83-85x
-  the planning fee estimate exceeds the 1.0 fee cap, so opens then
-  require a fresh live fee quote <=1.0 — by design, no fudging.
+  env `FLOP_SESSION_MODE` is the fallback, flag wins), plus
+  per-agent `SDK_MAX_MULT` / `SDK_FEE_MAX_FLOP` in that agent's
+  `run-loop.sh` (setup: `AGENT_NN_SDK_MAX_MULT` /
+  `AGENT_NN_SDK_FEE_MAX_FLOP`). Instant rollback:
+  `echo cli > .../state/session_open_mode`.
+- Automatic refund/reclaim (all 10): per-cycle + hourly scan.
+  Funded budget cap = `min(0.85*free, max(1.2, 0.015016*mult))`;
+  below-1 dip queue auto-submits at/below
+  `min(5.5, 0.85*bal/0.015016)`x when the quoted fee fits
+  `0.85*balance` (sniper wake; queue in
+  `state/reclaim_queue.json`, authoritative list
+  `known_channels.json`). Own fee only, no subsidy. Native
+  reclaim stays `shadow` (Node bridge submits) until a locked
+  below-1 friend canaries live submit at a dip; mode flag
+  `state/reclaim_native_mode` = node/shadow/native per agent.
 - Backup: copy each agent's `keys/` somewhere safe. Generated
   passwords are never shown; lose the box, lose the wallets.
 - Multi-wallet warning: >1 wallet only for distinct real people.

@@ -614,6 +614,8 @@ mod tests {
             password_file: dir.join("keys/.password"),
             low_balance_enabled: false,
             escrow_cap: 2.5,
+            sdk_fee_max: 1.0,
+            sdk_ceiling_mult: 85.0,
             env: BTreeMap::new(),
         }
     }

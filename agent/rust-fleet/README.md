@@ -99,7 +99,7 @@ shell and Rust can read each other's state during A/B.
 ## Architecture
 
 - `src/guards.rs` — pure guard math: 24 attempts/day, per-agent escrow cap, adaptive sizing,
-  reserve 1.2 (effective 0.05 while balance <3), fee gate 1.0, fee ≤50%
+  reserve 1.2 timeout-scaled (effective 0.05 while balance <3), fee gate 1.0 CLI / per-agent ≤1.25 funded SDK, fee ≤50%
   escrow, ≥49x ceiling refuse pre-attempt, funded target
   `min(cap, balance−fee−reserve)`, low floor 0.5/prefer 0.6/#58 variable
   escrow, 3-fail 30-min pause, blacklist ≥3 fails/0 settled/<24h,
@@ -362,7 +362,9 @@ agent == ours, state branch (Open past opened_at+max_duration ->
 timeout; PendingAck past ack_deadline -> expire_force_open; Settling
 past challenge_end -> finalize; Closed -> drop), fee quoted on the
 exact signed bytes via payment_queryInfo, cumulative budget
-min(1.0, 0.85*free) incl. dispatch-error fees, balance unknown
+(below-3 min(1.0, 0.85*free); funded timeout-scaled reserve cap
+min(0.85*free, max(1.2, 0.015016*mult)), 16 Dec #69) incl.
+dispatch-error fees, balance unknown
 refuses, max 3/run, dedup vs reclaimed_channels, merge-on-write.
 submitted_unknown (+tx hash, nonce, era expiry, pre-state) recorded
 BEFORE author_submitExtrinsic; unknown outcomes never blind-retried,
@@ -448,3 +450,32 @@ Preopen classification.
 - Tests: 83 unit + 5 integration pass; bridge `--dry-run` prints
   constructed options (maxFeeMultiplierRaw=85000000000000000000)
   and refuses escrow>cap (5 funded SDK / 2.5 cli) / fee>1.0 / mult>85 / ratio violations.
+
+## Funded cap raise 100x/1.25 + automatic refund fix (16 Dec 2026)
+
+User-approved: funded SDK path ONLY (agent-01/06 live) ceiling
+85x -> 100x and fee gate 1.0 -> 1.25, per-agent via run-loop.sh
+`SDK_MAX_MULT=100` / `SDK_FEE_MAX_FLOP=1.25` (defaults stay
+conservative 85/1.0; hard bounds 100/1.25 in daemon validate,
+wrapper mode-aware validation, bridge HARD_MAX_MULT=100).
+Effective only balance>=3 + not low-balance + sdk mode; CLI,
+friends and low-balance keep escrow<=2.5, fee<=1.0, >=49x
+refusal (proven by cap-matrix tests + self-test readback).
+Planning-fee snapshot and fresh-fee recheck are path-aware:
+funded SDK filters fee sources at 1.25 (live 1.18 / planning
+1.2036 at 100x passes), every other path at 1.0. Reserve at
+100x = 1.5016 (existing timeout-scaled formula).
+
+Automatic refund (all 10): reclaim budget cap fixed — funded
+`min(0.85*free, max(1.2, 0.015016*mult))` in BOTH native Rust
+and Node bridge (old flat 1.0 blocked agent-06's stranded
+channel at 100x, quoted timeout fee 1.35); below-3/below-1
+unchanged `min(1.0, 0.85*free)`. Below-1 dip queue: persistent
+known_channels + `state/reclaim_queue.json` (class/threshold/
+budget/mode, dashboard-visible), sniper reclaim wake extended
+to all below-1 agents, auto-submit when quoted fee <=
+0.85*balance at/below `min(5.5, 0.85*bal/0.015016)`x. Hourly
+stranded scan no longer 6h-gated above 45x. Own fee only, no
+subsidy. Native reclaim live submit stays `shadow` (Node bridge
+submits, proven) until a locked below-1 friend canaries at a
+dip — funded-last canary order preserved.

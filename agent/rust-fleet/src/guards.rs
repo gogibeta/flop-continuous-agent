@@ -27,7 +27,8 @@ pub fn fee_too_high(g: &Guards, escrow: f64, fee: Option<f64>) -> bool {
 /// (default, all low-balance agents): refuse at >=49x (CLI 0.12.1 has
 /// no override for the SDK 50x default). SDK-direct path (funded
 /// agents only, state/session_open_mode=sdk): refuse above the user
-/// max 85x; exactly 85x is allowed by the gate (fee_max/ratio still
+/// per-agent cap (default 85x; live funded agent-01/06 100x, user
+/// 16 Dec 2026); exactly at cap is allowed (fee_max/ratio still
 /// bind, and the bridge re-reads the chain multiplier fail-closed
 /// immediately before open).
 pub fn ceiling_refuse(g: &Guards, mult: Option<f64>) -> bool {
@@ -586,11 +587,29 @@ mod tests {
         // fail-closed: missing/stale multiplier refuses (race fix)
         assert!(ceiling_refuse(&g(), None));
         assert!(ceiling_refuse_path(&g(), None, true));
-        // SDK path: user max 85x, exactly 85 allowed, above refused
+        // SDK path default: 85x, exactly 85 allowed, above refused
         assert!(!ceiling_refuse_path(&g(), Some(49.0), true));
         assert!(!ceiling_refuse_path(&g(), Some(85.0), true));
         assert!(ceiling_refuse_path(&g(), Some(85.01), true));
         assert!(ceiling_refuse_path(&g(), Some(99.9), true));
+        // Funded SDK raise (16 Dec): 100x/fee 1.25 ok, 101x/1.26 refused;
+        // CLI path unchanged at >=49x / fee 1.0 even with raised SDK caps.
+        let mut raised = g();
+        raised.sdk_ceiling_mult_refuse = 100.0;
+        raised.sdk_fee_max = 1.25;
+        assert!(!ceiling_refuse_path(&raised, Some(100.0), true));
+        assert!(ceiling_refuse_path(&raised, Some(101.0), true));
+        assert!(ceiling_refuse_path(&raised, Some(49.0), false), "cli unchanged");
+        assert!(!ceiling_refuse_path(&raised, Some(48.99), false));
+        let mut sdk_fee = raised.clone();
+        sdk_fee.fee_max = sdk_fee.sdk_fee_max; // agent_guards(sdk) effective
+        assert!(!fee_too_high(&sdk_fee, 5.0, Some(1.25)));
+        assert!(fee_too_high(&sdk_fee, 5.0, Some(1.26)));
+        assert!(fee_too_high(&sdk_fee, 2.5, Some(1.26)), "ratio+cap");
+        assert!(fee_too_high(&raised, 5.0, Some(1.01)), "cli fee cap 1.0 unchanged");
+        assert!(!fee_too_high(&raised, 5.0, Some(1.0)));
+        // Reserve at 100x = timeout-scaled 1.5016 (existing formula).
+        assert!((funded_reserve(&raised, 74.58, Some(100.0)) - 1.5016).abs() < 1e-9);
         // timeout-reserve awareness (funded only)
         assert_eq!(funded_reserve(&g(), 74.58, Some(49.0)), 1.2);
         assert!((funded_reserve(&g(), 74.58, Some(85.0)) - 1.27636).abs() < 1e-9);
