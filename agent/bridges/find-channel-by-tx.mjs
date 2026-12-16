@@ -46,15 +46,34 @@ const { ApiPromise, WsProvider } = await import(modPath + '/@polkadot/api/index.
 // testnet RPC works from wowo (WS open 0.11s, 27 peers).
 // Override with FLOP_RPC_URL.
 const RPC_URL = process.env.FLOP_RPC_URL || 'wss://flop-testnet-rpc.publicnode.com';
-let api;
-try {
-  api = await Promise.race([
-    ApiPromise.create({ provider: new WsProvider(RPC_URL) }),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('WS connect timeout after 60s')), 60000)),
-  ]);
-} catch (e) {
-  console.error('ERROR: cannot connect to ' + RPC_URL + ':', e.message, '— retry later, the RPC/WS endpoint is stalling.');
-  process.exit(1);
+let api = null;
+for (let attempt = 0; attempt < 3 && !api; attempt++) {
+  try {
+    api = await Promise.race([
+      ApiPromise.create({ provider: new WsProvider(RPC_URL) }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('WS connect timeout after 60s')), 60000)),
+    ]);
+  } catch (e) {
+    const msg = String(e?.message || e);
+    if (/genesis|runtime.*incompat|spec.?version/i.test(msg)) {
+      console.error('RUNTIME_INCOMPATIBLE/GENESIS_MISMATCH:', msg);
+      process.exit(1);
+    }
+    if (attempt === 2) {
+      console.error('ERROR: cannot connect to ' + RPC_URL + ' after 3 attempts:', msg);
+      process.exit(1);
+    }
+    await new Promise((r) => setTimeout(r, [2000, 5000][attempt]));
+  }
+}
+{
+  const genesis = api.genesisHash?.toString()?.toLowerCase();
+  const expected = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
+  if (genesis && genesis !== expected) {
+    console.error(`GENESIS_MISMATCH ${genesis} != expected`);
+    await api.disconnect().catch(() => {});
+    process.exit(1);
+  }
 }
 
 function channelIdFromEvents(events, addr) {

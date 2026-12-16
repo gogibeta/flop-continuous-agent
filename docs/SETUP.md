@@ -30,8 +30,10 @@ bash setup.sh
 ## What setup does
 
 1. Builds `flop-fleetd` (musl static) to `$FLEET_ROOT/flop-rust/`.
-2. Installs official `@flop-labs/cli@0.12.1` + polkadot claim-deps
-   into agent-01, symlinked to the other agents.
+2. Installs/upgrades official `@flop-labs/cli@0.12.2` (SDK 0.17.2,
+   required for runtime 1014057) + polkadot claim-deps into
+   agent-01, symlinked to the other agents. Pin-checked after
+   install; a version mismatch aborts setup.
 3. Creates each agent dir: `keys/` (700; keystore/password/identity
    600), `state/`, `logs/`, `sessions/`, `dashboard/`, bridge
    scripts, `frontend/dashboard.py`, per-agent `run-loop.sh` env,
@@ -52,7 +54,7 @@ Dry test without touching a live system:
   Watchdog revives dead services every minute.
 - Logs: `flop-agent/logs/flop-rust-<date>.log`,
   per-agent `logs/flop-loop-<date>.jsonl`.
-- Faucet: claims are automatic. Fresh wallet = 1 FLOP starter;
+- Faucet: claims are automatic. Fresh wallet = 5 FLOP starter (live 17 Dec, was 1; locked existing wallets unproven, never probed with test claims);
   first settled session (miner receives >=0.425, escrow >=0.5)
   unlocks refill `max(10, 2x settled)`, cap 1000/day, 24h cooldown.
   Queue-busy/429 responses are normal; nonce rules are handled.

@@ -26,7 +26,7 @@ nonces. Written for a human or an AI agent following step by step.
 
 Linux x86_64 box where the shell fleet runs, with `tmux`, `node` 22
 + `npm`, `python3`, `curl`, and the official CLI already installed
-at `/opt/flop-agent/cli` (`@flop-labs/cli@0.12.1`). Rust is
+at `/opt/flop-agent/cli` (`@flop-labs/cli@0.12.2`). Rust is
 installed by setup via rustup if cargo is missing.
 
 ## Step 1 — Backup everything first (all means all)

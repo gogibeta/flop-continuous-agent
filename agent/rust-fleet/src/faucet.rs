@@ -17,6 +17,35 @@ pub const IP_LOCK_REASONS: [&str; 4] = [
     "ip_rate_limit",
 ];
 pub const STATUS_URL: &str = "https://faucet.flop.network/v1/testnet/agent-claims/status";
+/// Per-IP faucet budget (verified live 17 Dec 2026): 3 grants/day per
+/// IP, 20/day per IP range, 10s cooldown between grants. Exhausting
+/// it (`ip_daily_budget` / `ip_range_daily_budget`) is NOT an ip-lock:
+/// the agent parks on the SAME nonce + SAME egress until a slot frees
+/// (nextFreeAt/nextEligibleAt/retry-after). Proxy rotation to evade
+/// the cap is prohibited — proxies stay claim-only egress for a
+/// genuinely ip-locked direct route (ip_cooldown class above).
+pub const IP_GRANTS_PER_DAY: u32 = 3;
+pub const IP_RANGE_GRANTS_PER_DAY: u32 = 20;
+pub const IP_GRANT_COOLDOWN_SECS: i64 = 10;
+pub fn is_ip_daily_budget(reason: &str) -> bool {
+    matches!(reason, "ip_daily_budget" | "ip_range_daily_budget")
+}
+/// Park duration for an exhausted IP budget: honour the server's
+/// next-free/next-eligible instant when present, else retry-after,
+/// floored at the 10s grant cooldown and capped at 24h (a daily
+/// budget always frees within a day). Pure; `now` is epoch secs.
+pub fn ip_budget_park_secs(o: &Outcome, now: i64) -> i64 {
+    let next = [o.next_free_at.as_deref(), o.next_eligible_at.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(parse_iso)
+        .map(|t| t - now)
+        .filter(|d| *d > 0)
+        .max()
+        .unwrap_or(0);
+    next.max(o.retry_after_secs)
+        .clamp(IP_GRANT_COOLDOWN_SECS, 86_400)
+}
 
 /// Per-agent faucet execution mode (Phase 2 feature flag).
 /// Resolution: state/faucet_native_mode file (per agent, read every
@@ -368,9 +397,12 @@ pub fn parse_outcome(
         || reason_code == "agent_daily_cap"
         || http_status == 429
         || ["ip_cooldown", "ip_range_cooldown", "ip_funded", "addr_rate_limit"]
-            .contains(&reason_code.as_str());
+            .contains(&reason_code.as_str())
+        || is_ip_daily_budget(&reason_code);
     let terminal_reasons = [
         "agent_spend_missing",
+        "ip_daily_budget",
+        "ip_range_daily_budget",
         "daily_cap",
         "agent_daily_cap",
         "nonce_reused",
@@ -403,6 +435,16 @@ pub fn parse_outcome(
                         30
                     } else {
                         300
+                    }
+                }
+                // IP budget exhausted: park until the slot frees;
+                // nextAt (nextFree/nextEligible) carries the instant,
+                // retry is only the wake cadence floor.
+                "ip_daily_budget" | "ip_range_daily_budget" => {
+                    if next_free_at.is_some() || next_eligible_at.is_some() {
+                        30
+                    } else {
+                        3600
                     }
                 }
                 _ if http_status == 401 => 3600,
@@ -597,6 +639,7 @@ pub struct PostShot {
     pub needs_spend: bool,
     pub release_sticky: bool,
     pub grant: bool,
+    pub ip_daily_budget: bool, // park same nonce+egress; never rotate
 }
 pub fn post_shot(o: &Outcome, via_proxy: bool) -> PostShot {
     let mut p = PostShot {
@@ -607,6 +650,7 @@ pub fn post_shot(o: &Outcome, via_proxy: bool) -> PostShot {
         needs_spend: false,
         release_sticky: false,
         grant: false,
+        ip_daily_budget: false,
     };
     if o.kind == ClaimKind::Granted && o.http_status == 200 {
         p.grant = true;
@@ -626,6 +670,17 @@ pub fn post_shot(o: &Outcome, via_proxy: bool) -> PostShot {
         return p;
     }
     let retry = if o.retry_after_secs > 0 { o.retry_after_secs } else { 30 };
+    if is_ip_daily_budget(&o.reason_code) {
+        // Distinct from ip_cooldown: budget exhaustion must NOT cool
+        // the egress, block direct, or release sticky (all three would
+        // rotate to a proxy = evading the per-IP cap). Park this
+        // agent on same nonce + same egress until a slot frees;
+        // engine sets blocked_until from ip_budget_park_secs.
+        p.ip_daily_budget = true;
+        p.release_sticky = false;
+        p.wait_secs = retry.clamp(30, 300);
+        return p;
+    }
     if o.http_status == 429 {
         if is_ip_lock(&o.reason_code) {
             let cd = retry.clamp(30, 86_400);
@@ -911,4 +966,35 @@ mod tests {
         assert_eq!(p.blocked_until_delta, Some(3600));
         assert!(p.release_sticky);
     }
+    #[test]
+    fn ip_daily_budget_parks_same_nonce_egress_no_rotation() {
+        // 429 budget shape: reusable (same nonce), NOT an ip-lock.
+        let o = outcome(429, json!({"reasonCode":"ip_daily_budget","retryAfterSeconds":7200,
+            "nextFreeAt":"2026-12-18T00:00:00Z"}));
+        assert!(o.reusable, "same nonce kept");
+        assert!(!is_ip_lock(&o.reason_code), "budget is not ip-lock rotation class");
+        for via_proxy in [false, true] {
+            let p = post_shot(&o, via_proxy);
+            assert!(p.ip_daily_budget);
+            assert_eq!(p.cool_egress_secs, None, "never cool egress (would rotate)");
+            assert_eq!(p.block_direct_secs, None, "never block direct (would rotate)");
+            assert!(!p.release_sticky, "sticky egress kept");
+            assert_eq!(p.wait_secs, 300, "wake cadence capped, park is blocked_until");
+        }
+        // Park honours nextFreeAt over retry-after, capped 24h, floored 10s.
+        let now = parse_iso("2026-12-17T12:00:00Z").unwrap();
+        assert_eq!(ip_budget_park_secs(&o, now), 43_200);
+        let o2 = outcome(403, json!({"reasonCode":"ip_range_daily_budget","retryAfterSeconds":900}));
+        assert!(o2.reusable && post_shot(&o2, false).ip_daily_budget);
+        assert_eq!(ip_budget_park_secs(&o2, now), 900);
+        let o3 = outcome(429, json!({"reasonCode":"ip_daily_budget"}));
+        assert_eq!(o3.retry_after_secs, 3600, "no instant given: hourly recheck");
+        assert_eq!(IP_GRANTS_PER_DAY, 3);
+        assert_eq!(IP_RANGE_GRANTS_PER_DAY, 20);
+        // Claim queue stays <=3/egress/day: exactly 3 priority agents.
+        for day in 0..8i64 {
+            assert_eq!((1..=10).filter(|n| faucet_priority(*n, day)).count(), 3);
+        }
+    }
 }
+

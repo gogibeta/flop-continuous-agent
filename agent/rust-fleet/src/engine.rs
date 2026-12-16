@@ -404,7 +404,7 @@ impl Engine {
                 let ver_line = ver.stdout.lines().next().unwrap_or("unknown").trim();
                 st.log(
                     "INFO",
-                    &format!("identity: CLI version={} (want 0.12.1)", ver_line),
+                    &format!("identity: CLI version={} (want 0.12.2, SDK 0.17.2, runtime 1014057)", ver_line),
                     now,
                 );
                 let insp = session::run_with_timeout(
@@ -1325,6 +1325,12 @@ impl Engine {
                 st.cool_miner(miner, 10.0, now);
                 false
             }
+            MinerGate::NeverAck => {
+                // PendingAck >=15min: persistent 6h cooldown.
+                st.log("WARN", &format!("spend: {} miner {} never-ack (PendingAck>=15m) — cooling 360m", label, miner), now);
+                st.cool_miner(miner, NEVER_ACK_COOLDOWN_MINS, now);
+                false
+            }
         }
     }
     fn probe_ok_cool(&self, st: &AgentState, endpoint: &str, model: &str, miner: &str, now: i64, label: &str) -> bool {
@@ -1863,11 +1869,21 @@ impl Engine {
                 st.save_fail_tracker(&t, true);
             }
             Outcome::Failed => {
-                st.record_miner_outcome(&req.miner, false, now2);
+                let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
+                // >60s engaged reply (255s text turn) is not a
+                // blacklist failure for slowness; never-ack counts.
+                if counts_toward_blacklist(now2 - now, ec) {
+                    st.record_miner_outcome(&req.miner, false, now2);
+                }
                 let mut t = st.fail_tracker();
                 t.note(g, outcome, now2);
                 st.save_fail_tracker(&t, false);
-                st.cool_miner(&req.miner, g.miner_cool_mins, now2);
+                if is_never_ack_error(ec) {
+                    st.log("WARN", &format!("spend: miner {} never-ack ({}) — cooling 360m", req.miner, ec), now2);
+                    st.cool_miner(&req.miner, NEVER_ACK_COOLDOWN_MINS, now2);
+                } else {
+                    st.cool_miner(&req.miner, g.miner_cool_mins, now2);
+                }
             }
             Outcome::Preopen => {
                 let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
@@ -1878,25 +1894,35 @@ impl Engine {
                 // tx): the multiplier moved between recheck and open.
                 // Refund the counted attempt — 24/day binds real
                 // attempts, not ceiling races.
-                if ec == "fee_ceiling"
+                if ["fee_ceiling", "runtime_incompatible", "genesis_mismatch"].contains(&ec)
                     && last.get("channel").and_then(|v| v.as_str()).unwrap_or("").is_empty()
                     && st.refund_attempt(now)
                 {
                     st.log(
                         "INFO",
-                        "spend: fee-ceiling pre-open refusal proven (no channel) — attempt refunded",
+                        &format!("spend: {} pre-open refusal proven (no channel) — attempt refunded", ec),
                         now2,
                     );
                 }
             }
             Outcome::Unknown => {
                 // Unknown counts as a non-settle for the regime
-                // breaker + miner history (16 Dec audit burn).
-                st.record_miner_outcome(&req.miner, false, now2);
+                // breaker (16 Dec audit burn); miner history only
+                // when it counts toward blacklist (slow >60s engaged
+                // replies exempt, never-ack always counts + 6h cool).
+                let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
+                if counts_toward_blacklist(now2 - now, ec) {
+                    st.record_miner_outcome(&req.miner, false, now2);
+                }
                 let mut t = st.fail_tracker();
                 t.note(g, outcome, now2);
                 st.save_fail_tracker(&t, false);
-                st.cool_miner(&req.miner, g.miner_cool_mins, now2);
+                if is_never_ack_error(ec) {
+                    st.log("WARN", &format!("spend: miner {} never-ack ({}) — cooling 360m", req.miner, ec), now2);
+                    st.cool_miner(&req.miner, NEVER_ACK_COOLDOWN_MINS, now2);
+                } else {
+                    st.cool_miner(&req.miner, g.miner_cool_mins, now2);
+                }
             }
         }
         st.append_session_record(&json!({
@@ -2553,6 +2579,14 @@ impl Engine {
         }
         if let Some(delta) = post.blocked_until_delta {
             st.put("faucet_blocked_until", &(now + delta).to_string());
+        }
+        if post.ip_daily_budget {
+            // Park same nonce + same egress until an IP-budget slot
+            // frees (3/day/IP, 20/day/range). Never rotate proxies
+            // to evade the cap; sticky egress was kept by post_shot.
+            let park = faucet::ip_budget_park_secs(&outcome, now);
+            st.put("faucet_blocked_until", &(now + park).to_string());
+            note = format!("{} ip_daily_budget park={}s same-nonce same-egress (no rotation)", note, park);
         }
         if post.needs_spend {
             st.put("faucet_needs_spend", &now.to_string());

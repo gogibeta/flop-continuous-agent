@@ -92,7 +92,35 @@ if (!Array.isArray(known) || known.length === 0) { console.log('reclaim: no know
 // reclaim for hours). PublicNode's public testnet RPC works from wowo
 // (WS open 0.11s, 27 peers). Override with FLOP_RPC_URL.
 const RPC_URL = process.env.FLOP_RPC_URL || 'wss://flop-testnet-rpc.publicnode.com';
-const api = await ApiPromise.create({ provider: new WsProvider(RPC_URL) });
+// RPC connect retry with backoff (17 Dec); genesis/runtime
+// incompatibility fails fast — never submit on the wrong chain.
+const EXPECTED_GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
+let api = null;
+for (let attempt = 0; attempt < 3 && !api; attempt++) {
+  try {
+    api = await Promise.race([
+      ApiPromise.create({ provider: new WsProvider(RPC_URL) }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('WS connect timeout 60s')), 60000)),
+    ]);
+  } catch (e) {
+    const msg = String(e?.message || e);
+    if (/genesis|runtime.*incompat|spec.?version/i.test(msg)) {
+      console.log(`reclaim: RUNTIME_INCOMPATIBLE/GENESIS_MISMATCH ${msg} — no submit`);
+      process.exit(2);
+    }
+    if (attempt === 2) { console.log(`reclaim: RPC connect failed after 3 attempts: ${msg}`); process.exit(2); }
+    await new Promise((r) => setTimeout(r, [2000, 5000][attempt]));
+  }
+}
+{
+  const genesis = api.genesisHash?.toString()?.toLowerCase();
+  if (genesis && genesis !== EXPECTED_GENESIS) {
+    console.log(`reclaim: GENESIS_MISMATCH ${genesis} != expected — no submit`);
+    await api.disconnect().catch(() => {});
+    process.exit(2);
+  }
+  try { console.log(`reclaim: runtime spec=${api.runtimeVersion?.specVersion?.toString()}`); } catch {}
+}
 const head = (await api.rpc.chain.getHeader()).number.toNumber();
 let multRaw = 'unknown'; let mult = 'unknown';
 try {

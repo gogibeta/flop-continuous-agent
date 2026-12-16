@@ -272,6 +272,18 @@ fn self_test(cfg: &FleetConfig) -> i32 {
         guards::RECLAIM_DEFER_MIN_BALANCE, guards::RECLAIM_DEFER_MULT,
         reclaim_native::SPEC_VERSION
     );
+    println!(
+        "  opt17dec: cli=0.12.2 sdk=0.17.2 runtime={} text_turn=255s wrapper={}s ip_budget={}/day range={}/day cooldown={}s never_ack_cool={}m pending_ack_stale={}s force<={}x starter=5",
+        reclaim_native::SPEC_VERSION, g.wrapper_timeout_secs,
+        faucet::IP_GRANTS_PER_DAY, faucet::IP_RANGE_GRANTS_PER_DAY,
+        faucet::IP_GRANT_COOLDOWN_SECS, guards::NEVER_ACK_COOLDOWN_MINS,
+        guards::PENDING_ACK_STALE_SECS, guards::FORCE_MAX_MULT
+    );
+    assert!(g.wrapper_timeout_secs >= 300, "outer timeout covers 255s text turn");
+    assert!(faucet::is_ip_daily_budget("ip_daily_budget"));
+    assert!(!faucet::is_ip_lock("ip_daily_budget"), "budget never rotates egress");
+    assert!(guards::is_never_ack_error("ack_timeout"));
+    assert!(!guards::counts_toward_blacklist(255, ""), "slow reply not blacklisted");
     assert!(!guards::catalog_allowed(Some(100.0), 2));
     assert!(!guards::force_allowed(Some(100.0)));
     assert!(guards::high_mult_budget_exhausted(Some(100.0), 8));

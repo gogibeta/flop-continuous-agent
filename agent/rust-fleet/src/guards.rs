@@ -24,7 +24,7 @@ pub fn fee_too_high(g: &Guards, escrow: f64, fee: Option<f64>) -> bool {
 /// Ceiling gate, FAIL-CLOSED (15 Dec 2026 race fix): a missing/stale
 /// multiplier refuses pre-attempt instead of proceeding blind into a
 /// CLI/SDK ceiling refusal that burns a counted attempt. CLI path
-/// (default, all low-balance agents): refuse at >=49x (CLI 0.12.1 has
+/// (default, all low-balance agents): refuse at >=49x (CLI 0.12.2 has
 /// no override for the SDK 50x default). SDK-direct path (funded
 /// agents only, state/session_open_mode=sdk): refuse above the user
 /// per-agent cap (default 85x; live funded agent-01/06 100x, user
@@ -322,6 +322,22 @@ pub const RECLAIM_DEFER_MULT: f64 = 70.0;
 pub const RECLAIM_DEFER_MIN_BALANCE: f64 = 15.0;
 pub const RECLAIM_DEFER_MAX_AGE_SECS: i64 = 12 * 3600;
 pub const MINER_DEMOTE_COOLDOWN_SECS: i64 = 2 * 3600;
+/// Never-ack miner (17 Dec): ACK_TIMEOUT / FORCE_OPEN_EXPIRED, or a
+/// channel stuck PendingAck >=15 min, means the miner never accepted
+/// — persistent 6h cooldown (cooled_miners.json survives restarts),
+/// on top of blacklist/demotion. Force path stays <=60x (above).
+pub const NEVER_ACK_COOLDOWN_MINS: f64 = 360.0;
+pub const PENDING_ACK_STALE_SECS: i64 = 15 * 60;
+pub fn is_never_ack_error(error_class: &str) -> bool {
+    matches!(error_class, "ack_timeout" | "force_open_expired")
+}
+/// Slow-reply blacklist exemption (17 Dec, SDK 0.17.2 text turn up to
+/// 255s): a miner that engaged for >60s is not counted as a blacklist/
+/// demotion failure for slowness alone. Never-ack still counts (and
+/// cools 6h); fast failures still count. Regime breaker unchanged.
+pub fn counts_toward_blacklist(duration_secs: i64, error_class: &str) -> bool {
+    is_never_ack_error(error_class) || duration_secs <= 60
+}
 
 /// Catalog path allowed only at <=60x, or within 2 catalog
 /// attempts/day above 60x. Unknown multiplier fails closed.
@@ -504,6 +520,7 @@ pub enum MinerGate {
     Ok,
     HardSkip,
     SoftSkip,
+    NeverAck, // PendingAck >=15min in recent sessions: cool 6h
 }
 pub fn miner_gate(g: &Guards, r: Option<&Value>, now_ms: i64) -> MinerGate {
     let r = match r {
@@ -579,6 +596,19 @@ pub fn miner_gate(g: &Guards, r: Option<&Value>, now_ms: i64) -> MinerGate {
             )
         })
         .collect();
+    // Never-ack: a PendingAck session untouched >=15 min (updatedAt
+    // is the last state change the indexer saw) = miner never
+    // accepted. Unknown/zero timestamps never trigger this.
+    let stale_ack = sess.iter().any(|x| {
+        matches!(
+            x.get("status").and_then(|v| v.as_str()).unwrap_or("").to_lowercase().as_str(),
+            "pendingack" | "pending_ack"
+        ) && ts(x) > 0.0
+            && now - ts(x) >= PENDING_ACK_STALE_SECS as f64 * 1000.0
+    });
+    if stale_ack {
+        return MinerGate::NeverAck;
+    }
     if open_sess.len() >= 50 {
         return MinerGate::SoftSkip;
     }
@@ -881,4 +911,30 @@ mod tests {
         assert!(!probe_ok(None, ""));
         assert!(!probe_ok(Some(&serde_json::json!({"ready":true,"genesisHash":"0xdead"})), ""));
     }
+    #[test]
+    fn never_ack_and_slow_reply_rules() {
+        assert!(is_never_ack_error("ack_timeout"));
+        assert!(is_never_ack_error("force_open_expired"));
+        assert!(!is_never_ack_error("fee_ceiling"));
+        assert_eq!(NEVER_ACK_COOLDOWN_MINS, 360.0);
+        assert!(!force_allowed(Some(60.1)), "force stays <=60x");
+        // >60s engaged reply: no blacklist count; fast fail counts;
+        // never-ack counts however long it hung.
+        assert!(!counts_toward_blacklist(255, ""));
+        assert!(!counts_toward_blacklist(61, "opened"));
+        assert!(counts_toward_blacklist(60, ""));
+        assert!(counts_toward_blacklist(900, "ack_timeout"));
+        // PendingAck stale >=15min -> NeverAck; fresh -> not.
+        let now_ms = 1_765_000_000_000i64;
+        let stale = serde_json::json!({"work":{"recentSessions":[
+            {"status":"PendingAck","updatedAt":now_ms - 16*60*1000}]}});
+        assert_eq!(miner_gate(&g(), Some(&stale), now_ms), MinerGate::NeverAck);
+        let fresh = serde_json::json!({"work":{"recentSessions":[
+            {"status":"PendingAck","updatedAt":now_ms - 5*60*1000}]}});
+        assert_eq!(miner_gate(&g(), Some(&fresh), now_ms), MinerGate::Ok);
+        let no_ts = serde_json::json!({"work":{"recentSessions":[
+            {"status":"PendingAck"}]}});
+        assert_eq!(miner_gate(&g(), Some(&no_ts), now_ms), MinerGate::Ok);
+    }
 }
+

@@ -14,6 +14,10 @@
 //   * faucet_busy without busy    -> wait retryAfterSeconds, higher nonce.
 //   * daily_cap / agent_daily_cap -> wait nextFreeAt/nextEligibleAt,
 //     keep the same nonce.
+//   * ip_daily_budget / ip_range_daily_budget (3 grants/day/IP,
+//     20/day/range, 10s cooldown, verified 17 Dec) -> park same
+//     nonce + same egress until nextFreeAt; NEVER rotate proxies to
+//     evade the cap (daemon post_shot keeps sticky egress).
 //   * 429                         -> wait Retry-After, keep the same nonce;
 //     only ip_* reasons justify changing egress (handled by faucet-loop).
 //   * nonce_reused                -> terminal; mint a higher nonce.
@@ -270,10 +274,12 @@ function parseOutcome(res, isPoll, savedReceipt) {
     reasonCode === "daily_cap" ||
     reasonCode === "agent_daily_cap" ||
     res.httpStatus === 429 ||
-    ["ip_cooldown", "ip_range_cooldown", "ip_funded", "addr_rate_limit"].includes(reasonCode);
+    ["ip_cooldown", "ip_range_cooldown", "ip_funded", "addr_rate_limit",
+     "ip_daily_budget", "ip_range_daily_budget"].includes(reasonCode);
 
   const terminalReasons = new Set([
-    "agent_spend_missing", "daily_cap", "agent_daily_cap", "nonce_reused",
+    "agent_spend_missing", "daily_cap", "agent_daily_cap",
+    "ip_daily_budget", "ip_range_daily_budget", "nonce_reused",
     "transfer_failed", "invalid_signature", "signature_invalid",
     "invalid_address", "address_invalid", "not_eligible", "ineligible",
   ]);
@@ -290,6 +296,8 @@ function parseOutcome(res, isPoll, savedReceipt) {
       if (reasonCode === "agent_spend_missing") retry = 300;
       else if (reasonCode === "agent_daily_cap") retry = nextEligibleAt ? 30 : 3600;
       else if (reasonCode === "daily_cap") retry = nextFreeAt ? 30 : 300;
+      else if (reasonCode === "ip_daily_budget" || reasonCode === "ip_range_daily_budget")
+        retry = (nextFreeAt || nextEligibleAt) ? 30 : 3600;
       else if (res.httpStatus === 401) retry = 3600;
       else if (res.httpStatus === 429) retry = 60;
       else retry = 30;
