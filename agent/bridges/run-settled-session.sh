@@ -42,7 +42,9 @@ if [ -z "${KEYSTORE:-}" ]; then
   KEYSTORE="${KEYSTORE:-$FLOP_DIR/keys/agent-01.json}"
 fi
 PASSWORD_FILE="${PASSWORD_FILE:-$FLOP_DIR/keys/.password}"
-AGENT="${AGENT:-PLACE_YOUR_AGENT_SS58_HERE}"
+AGENT="${AGENT:-}"
+if [ -z "$AGENT" ] && [ -f "$FLOP_DIR/keys/.identity" ]; then AGENT="$(head -n1 "$FLOP_DIR/keys/.identity" | awk '{print $1}')"; fi
+if [ -z "$AGENT" ]; then echo "ERROR: no agent address (AGENT env or keys/.identity)" >&2; exit 2; fi
 VIA="${VIA:-offer}"
 # Session-open mode (15 Dec 2026): cli = official @flop-labs/cli
 # (SDK 50x default ceiling, daemon gates >=49x); sdk = funded-only
@@ -88,11 +90,10 @@ TIMEOUT_SECS="1800"
 MAX_TOKENS="1536"
 DRY_RUN="${DRY_RUN:-0}"
 # Chain RPC for the CLI's channel open/settle reads. The network's own
-# wss://testnet.flop.network 429s ("Too many connections") from wowo's
-# shared Altare egress IP PLACE_YOUR_EGRESS_IP_HERE — verified 10 Dec 2026, and the
-# SDK retries a 429 forever, so the call hangs instead of failing.
-# PublicNode's public testnet RPC works from wowo (WS open 0.11s,
-# 27 peers). Callers (flop-loop.sh) pass RPC= explicitly; this default
+# wss://testnet.flop.network can 429 ("Too many connections") from a
+# shared egress IP, and the SDK retries a 429 forever, so the call
+# hangs instead of failing. PublicNode's public testnet RPC is the
+# default. Callers pass RPC= explicitly; this default
 # covers manual runs. The live-pick force path passes its own RPC.
 RPC="${RPC:-wss://flop-testnet-rpc.publicnode.com}"
 
@@ -266,6 +267,7 @@ PY
 }
 
 SESSION_STARTED_AT="$(date +%s)"
+export MAX_FLOP MAX_DURATION SESSION_STARTED_AT MINER
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_DIR="$FLOP_DIR/sessions/$STAMP-${MINER:0:8}-${SESSION_ATTEMPT_ID:-solo}"
 mkdir -p "$OUT_DIR"
@@ -333,6 +335,21 @@ BAL_AFTER="$(balance_flop "$OUT_DIR/flopscan-after.json" 2>/dev/null || echo unk
 # for the fallbacks, which read the authoritative open-tx event.
 flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/session.json" "$FLOP_DIR/state/known_channels.json" <<'PY' || echo "WARN: known_channels recorder (session.json) FAILED rc=$? — channel may be untracked, rust upsert is backup" >&2
 import json, re, sys, time, os
+
+def enrich(e):
+    try: e.setdefault("escrowFlop", float(os.environ.get("MAX_FLOP") or 0) or None)
+    except Exception: pass
+    if e.get("escrowFlop") is None: e.pop("escrowFlop", None)
+    opened = int(os.environ.get("SESSION_STARTED_AT") or 0)
+    dur = int(float(os.environ.get("MAX_DURATION") or 0))
+    if opened:
+        e.setdefault("opened_at", opened)
+        e.setdefault("opened_utc", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(opened)))
+    if opened and dur:
+        e.setdefault("duration_secs", dur)
+        e.setdefault("deadline_at", opened + dur)
+        e.setdefault("deadline_utc", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(opened + dur)))
+    return e
 src, dst = sys.argv[1], sys.argv[2]
 try: text = open(src, errors="ignore").read()
 except Exception: text = ""
@@ -350,7 +367,7 @@ except Exception: known = []
 have = {k.get("id") for k in known}
 for cid in ids:
     if cid not in have:
-        known.append({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", "")})
+        known.append(enrich({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", "")}))
 os.makedirs(os.path.dirname(dst), exist_ok=True)
 tmp=dst+".tmp."+str(os.getpid()); json.dump(known, open(tmp,"w"), indent=2); os.replace(tmp,dst)
 print(f"recorded {len(ids)} channel id(s) for reclaim tracking")
@@ -430,6 +447,21 @@ PY
     timeout 90 node "$FLOP_DIR/find-channel-by-tx.mjs" "$1" "$AGENT" "$2" > "$OUT_DIR/.events.tmp" 2> "$OUT_DIR/find-channel.stderr.log" || echo "WARN: find-channel-by-tx failed rc=$? (see find-channel.stderr.log)" >&2
     flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/.events.tmp" "$FLOP_DIR/state/known_channels.json" "$AGENT" <<'PY' || echo "WARN: known_channels recorder (open-tx fallback) FAILED rc=$? — channel may be untracked" >&2
 import json, re, sys, time, os
+
+def enrich(e):
+    try: e.setdefault("escrowFlop", float(os.environ.get("MAX_FLOP") or 0) or None)
+    except Exception: pass
+    if e.get("escrowFlop") is None: e.pop("escrowFlop", None)
+    opened = int(os.environ.get("SESSION_STARTED_AT") or 0)
+    dur = int(float(os.environ.get("MAX_DURATION") or 0))
+    if opened:
+        e.setdefault("opened_at", opened)
+        e.setdefault("opened_utc", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(opened)))
+    if opened and dur:
+        e.setdefault("duration_secs", dur)
+        e.setdefault("deadline_at", opened + dur)
+        e.setdefault("deadline_utc", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(opened + dur)))
+    return e
 events_file, dst, agent = sys.argv[1], sys.argv[2], sys.argv[3]
 try: text = open(events_file, errors="ignore").read()
 except Exception: raise SystemExit
@@ -440,7 +472,7 @@ known = []
 try: known = json.load(open(dst))
 except Exception: known = []
 if cid not in {k.get("id") for k in known}:
-    known.append({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", ""), "recovered_from": "wrapper-fallback:open-tx-event"})
+    known.append(enrich({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", ""), "recovered_from": "wrapper-fallback:open-tx-event"}))
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     tmp=dst+".tmp."+str(os.getpid()); json.dump(known, open(tmp,"w"), indent=2); os.replace(tmp,dst)
     print(f"fallback: recovered channel {cid} from open-tx event")
@@ -458,6 +490,21 @@ fi
 if [ "$(channel_recorded "$OUT_DIR/session.json" "$OUT_DIR/session.stderr.log")" = "0" ]; then
   flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/session.stderr.log" "$FLOP_DIR/state/known_channels.json" <<'PY' || echo "WARN: known_channels recorder (stderr fallback) FAILED rc=$? — channel may be untracked" >&2
 import json, re, sys, time, os
+
+def enrich(e):
+    try: e.setdefault("escrowFlop", float(os.environ.get("MAX_FLOP") or 0) or None)
+    except Exception: pass
+    if e.get("escrowFlop") is None: e.pop("escrowFlop", None)
+    opened = int(os.environ.get("SESSION_STARTED_AT") or 0)
+    dur = int(float(os.environ.get("MAX_DURATION") or 0))
+    if opened:
+        e.setdefault("opened_at", opened)
+        e.setdefault("opened_utc", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(opened)))
+    if opened and dur:
+        e.setdefault("duration_secs", dur)
+        e.setdefault("deadline_at", opened + dur)
+        e.setdefault("deadline_utc", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(opened + dur)))
+    return e
 src, dst = sys.argv[1], sys.argv[2]
 try: text = open(src, errors="ignore").read()
 except Exception: raise SystemExit
@@ -471,7 +518,7 @@ known = []
 try: known = json.load(open(dst))
 except Exception: known = []
 if cid not in {k.get("id") for k in known}:
-    known.append({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", ""), "recovered_from": "wrapper-fallback:stderr-channel-id"})
+    known.append(enrich({"id": cid, "first_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "miner": os.environ.get("MINER", ""), "recovered_from": "wrapper-fallback:stderr-channel-id"}))
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     tmp=dst+".tmp."+str(os.getpid()); json.dump(known, open(tmp,"w"), indent=2); os.replace(tmp,dst)
     print(f"fallback: recovered channel {cid} from session stderr")

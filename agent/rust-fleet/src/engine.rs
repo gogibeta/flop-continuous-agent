@@ -263,11 +263,45 @@ impl Engine {
     }
     /// Last-good per-agent snapshot fallback for fee sources (master
     /// reads state/live-pick.json + state/mintfleet-lookup.json by age).
-    fn agent01_state_json(&self, name: &str, now: i64) -> Option<(Value, i64)> {
-        let a = self.cfg.agents.first()?;
-        let path = a.state_dir().join(name);
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-        Some((v, file_age_secs(&path, now)))
+    /// Last-good fee-source snapshot fallback: freshest
+    /// state/<name> across ALL discovered agents (fee sources
+    /// were keyed to agent-01 only — if that wallet's lookup
+    /// timed out, every agent refused cycles despite fresh
+    /// mirrors on other agents; repo-owner report §4.5/§4.16).
+    fn fleet_state_json(&self, name: &str, now: i64) -> Option<(Value, i64)> {
+        let mut best: Option<(Value, i64)> = None;
+        for a in &self.cfg.agents {
+            let path = a.state_dir().join(name);
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    let age = file_age_secs(&path, now);
+                    if best.as_ref().map(|(_, ba)| age < *ba).unwrap_or(true) {
+                        best = Some((v, age));
+                    }
+                }
+            }
+        }
+        best
+    }
+    /// MintFleet fee source: try discovered agents in order
+    /// until one lookup carries a feeMultiplier (global field;
+    /// per-address lookup timeouts must not stale the fleet).
+    fn fleet_mintfleet_fee(&self, now: i64) -> Option<(Value, i64)> {
+        for a in &self.cfg.agents {
+            if a.address.is_empty() {
+                continue;
+            }
+            if let Some(v) = self.mintfleet(&a.address) {
+                if v.get("feeMultiplier").is_some() {
+                    let age = self
+                        .cache
+                        .age_secs(&format!("mintfleet:{}", a.address))
+                        .unwrap_or(999_999);
+                    return Some((v, age));
+                }
+            }
+        }
+        self.fleet_state_json("mintfleet-lookup.json", now)
     }
     /// Planning fee snapshot (master live_fee_estimate ages, with the
     /// fresher fee-sniper state preferred when ok).
@@ -315,15 +349,8 @@ impl Engine {
     ) -> Result<fee::FeeSnapshot, fee::FeeRefusal> {
         let live = self
             .live_pick_snapshot()
-            .or_else(|| self.agent01_state_json("live-pick.json", now));
-        let agent01 = self.cfg.agents.first().map(|a| a.address.clone()).unwrap_or_default();
-        let mf = self.mintfleet(&agent01).map(|v| {
-            let age = self
-                .cache
-                .age_secs(&format!("mintfleet:{}", agent01))
-                .unwrap_or(999_999);
-            (v, age)
-        }).or_else(|| self.agent01_state_json("mintfleet-lookup.json", now));
+            .or_else(|| self.fleet_state_json("live-pick.json", now));
+        let mf = self.fleet_mintfleet_fee(now);
         let fee_state = self.fee_state_file();
         let fresh = fee::fresh_fee_recheck_diagnosed(
             fee_state.as_ref(),
@@ -357,14 +384,7 @@ impl Engine {
     }
     pub fn fee_multiplier(&self, now: i64) -> Option<f64> {
         let fee_state = self.fee_state_file();
-        let agent01 = self.cfg.agents.first().map(|a| a.address.clone()).unwrap_or_default();
-        let mf = self.mintfleet(&agent01).map(|v| {
-            let age = self
-                .cache
-                .age_secs(&format!("mintfleet:{}", agent01))
-                .unwrap_or(999_999);
-            (v, age)
-        }).or_else(|| self.agent01_state_json("mintfleet-lookup.json", now));
+        let mf = self.fleet_mintfleet_fee(now);
         fee::fresh_fee_multiplier(
             fee_state.as_ref(),
             mf.as_ref().map(|(v, age)| (v, *age)),
@@ -392,9 +412,23 @@ impl Engine {
     /// blocks the cycle — master continues read-only steps and spend
     /// guards still bind). Rust adds hard timeouts the shell lacked so
     /// a wedged CLI cannot stall the daemon (MISTAKES #52 cost).
+    /// Identity warning backoff: log a given identity warning
+    /// at most once per 6h per agent (872 repeat warnings in
+    /// the audit window buried real signal). State file holds
+    /// last-logged epoch per warning kind.
+    fn identity_warn_due(&self, st: &AgentState, kind: &str, now: i64) -> bool {
+        let key = format!("identity_warn_last_{}", kind);
+        let last: i64 = st.get(&key).parse().unwrap_or(0);
+        if now - last >= 21_600 {
+            st.put(&key, &now.to_string());
+            true
+        } else {
+            false
+        }
+    }
     pub fn verify_identity(&self, st: &AgentState, now: i64) {
         if !st.cfg.keystore.exists() {
-            if !self.cfg.staging {
+            if !self.cfg.staging && self.identity_warn_due(st, "keystore_missing", now) {
                 st.log(
                     "ERROR",
                     &format!(
@@ -414,15 +448,7 @@ impl Engine {
             .unwrap_or(self.cfg.guards.identity_cache_ttl_secs);
         let verified_at: i64 = st.get("identity_verified_at").parse().unwrap_or(0);
         if identity_cache_fresh(verified_at, now, ttl) {
-            st.log(
-                "INFO",
-                &format!(
-                    "identity: CLI/keys verification cached ({}s old, TTL {}s) — skipping CLI calls this cycle",
-                    now - verified_at,
-                    ttl
-                ),
-                now,
-            );
+            // cached verification: silent (was per-cycle log spam)
         } else if self.cfg.staging {
             st.log("INFO", "identity: staging — CLI keys inspect skipped", now);
         } else {
@@ -457,7 +483,7 @@ impl Engine {
                 if !st.cfg.address.is_empty() && head.contains(&st.cfg.address) {
                     st.log("INFO", "identity: keys inspect matches agent address", now);
                     st.put("identity_verified_at", &now.to_string());
-                } else {
+                } else if self.identity_warn_due(st, "keys_inspect", now) {
                     let snippet: String = head.replace('\n', " ").chars().take(200).collect();
                     st.log(
                         "WARN",
@@ -468,7 +494,7 @@ impl Engine {
                         now,
                     );
                 }
-            } else {
+            } else if self.identity_warn_due(st, "cli_missing", now) {
                 st.log("WARN", &format!("identity: CLI not found at {}", cli), now);
             }
         }
@@ -486,10 +512,10 @@ impl Engine {
                         "identity: spending wallet verified on-chain (createWallet in tx history)",
                         now,
                     );
-                } else {
+                } else if self.identity_warn_due(st, "spending_wallet", now) {
                     st.log(
                         "WARN",
-                        "identity: spending wallet NOT confirmed via flopscan tx list (explorer may be flaky) — NOT recreating",
+                        "identity: spending wallet NOT confirmed via flopscan tx list (explorer may be flaky) — NOT recreating (warning repeats at most every 6h)",
                         now,
                     );
                 }
@@ -522,6 +548,7 @@ impl Engine {
                     "mintfleet_refill_unlocked",
                     if r.as_bool() == Some(true) { "true" } else { "false" },
                 );
+                st.put("mintfleet_refill_updated", &now.to_string());
             }
             if let Some(n) = mf.get("nextAction").and_then(|v| v.as_str()) {
                 st.put("mintfleet_next_action", n);
@@ -899,11 +926,24 @@ impl Engine {
     /// source every later decision this cycle reads. Mode balance =
     /// free + known locked escrow; unknown locked amounts freeze
     /// downgrades (funded-sdk hard-off below 3.0 always fires).
+    /// refillUnlocked age-gated at 300s: a stale mirror (lookup
+    /// failing) is unknown, never a permanent true/false that
+    /// disables bootstrap sizing or suppresses wakes.
+    pub fn refill_unlocked_fresh(&self, st: &AgentState, now: i64) -> bool {
+        if st.get("mintfleet_refill_unlocked") != "true" {
+            return false;
+        }
+        let updated: i64 = st
+            .get("mintfleet_refill_updated")
+            .parse()
+            .unwrap_or_else(|_| st.get("mintfleet_updated").parse().unwrap_or(0));
+        updated > 0 && now - updated <= 300
+    }
     pub fn resolve_balance_mode(&self, st: &AgentState, now: i64) -> ModeResolution {
         let prev = st.get_json("balance_mode.json")
             .and_then(|v| v.get("mode").and_then(|m| m.as_str()).and_then(BalanceMode::parse));
         let (locked_known, locked_unknown) = balance_mode::locked_escrow(&st.known_channels());
-        let refill = st.get("mintfleet_refill_unlocked") == "true";
+        let refill = self.refill_unlocked_fresh(st, now);
         let r = balance_mode::resolve(
             prev,
             st.balance(),
@@ -946,9 +986,9 @@ impl Engine {
     /// Starter onboarding forces bootstrap sizing (0.5 floor /
     /// 0.6 prefer, CLI) for the first session whatever the starter
     /// grant balance is, until first settle.
-    fn low_sizing(&self, st: &AgentState, balance: f64) -> (bool, bool) {
+    fn low_sizing(&self, st: &AgentState, balance: f64, now: i64) -> (bool, bool) {
         let starter = self.onboarding_stage(st) == "starter";
-        let refill_unlocked_graduated = st.get("mintfleet_refill_unlocked") == "true";
+        let refill_unlocked_graduated = self.refill_unlocked_fresh(st, now);
         let low = starter
             || low_balance_eligible(st.cfg.low_balance_enabled, refill_unlocked_graduated, balance);
         (low, starter)
@@ -1034,12 +1074,25 @@ impl Engine {
             _ => {}
         }
     }
+    /// Reclaim-fee reserve for this agent right now: >0 only
+    /// when escrow is parked in known channels (all modes).
+    fn reclaim_reserve(&self, st: &AgentState, mult: Option<f64>) -> f64 {
+        crate::guards::reclaim_fee_reserve(st.known_channels().len(), mult)
+    }
     fn spend_precheck_blocked(&self, st: &AgentState, now: i64) -> bool {
         if self.cfg.staging || self.cfg.dry_run || self.cfg.no_spend || !self.cfg.confirm_spend {
             return false;
         }
+        // Fee-aware pause: a dip cycle must scan (spend_plan
+        // clears the pause on dip); only block when not dipping.
         if st.fail_tracker().paused(now) {
-            return true;
+            let dip = self
+                .fee_snapshot_for(now, self.cfg.guards.fee_max)
+                .map(|f| f.fee <= fee::DIP_FEE)
+                .unwrap_or(false);
+            if !dip {
+                return true;
+            }
         }
         if st.attempts(now).exhausted(&self.cfg.guards) {
             return true;
@@ -1048,7 +1101,7 @@ impl Engine {
             Some(b) => b,
             None => return true,
         };
-        let (low, starter) = self.low_sizing(st, balance);
+        let (low, starter) = self.low_sizing(st, balance, now);
         let sdk_path = !starter && balance >= balance_mode::FUNDED_ENTER_AT
             && self.current_mode(st).map(|m| m.is_sdk()).unwrap_or(false);
         let g = self.agent_guards(&st.cfg, sdk_path);
@@ -1070,11 +1123,16 @@ impl Engine {
             return true;
         }
         let floor = escrow_floor(&self.cfg.guards, low);
-        let reserve = if starter {
+        let base_reserve = if starter {
             self.cfg.guards.bootstrap_reserve
         } else {
             effective_reserve(&self.cfg.guards, Some(balance))
         };
+        let reserve = crate::guards::spend_reserve(
+            base_reserve,
+            st.known_channels().len(),
+            mult,
+        );
         balance - fee - reserve < floor
     }
 
@@ -1086,7 +1144,7 @@ impl Engine {
         // read by precheck/scan/spend/sniper/dashboard this cycle.
         self.resolve_balance_mode(&st, now);
         self.resolve_sizing_pending(&st, now);
-        let low_scan = st.balance().map(|b| self.low_sizing(&st, b).0).unwrap_or(false);
+        let low_scan = st.balance().map(|b| self.low_sizing(&st, b, now).0).unwrap_or(false);
         let (inputs, cheapest) = if self.spend_precheck_blocked(&st, now) {
             // Spend impossible this cycle: keep last cheapest snapshot
             // for status/dashboard, spend_plan still logs the refusal.
@@ -1187,11 +1245,12 @@ impl Engine {
             &st.cfg.log_dir().join(format!("status-{}.md", date_utc(now))),
             &daily,
         );
-        // Only agent-01's dashboard dir is ever served (8080/27117);
-        // spawning python3 dashboard.py for all 10 agents every cycle
-        // was 9 wasted startups per cycle. Daily status above is
-        // still written for every agent.
-        if st.cfg.num != 1 {
+        // Only the first discovered agent's dashboard dir is
+        // served; spawning python3 dashboard.py for every agent
+        // every cycle was wasted startups. Daily status above
+        // is still written for every agent. Fleet-agnostic:
+        // first discovered, not hardcoded agent-01.
+        if self.cfg.agents.first().map(|a| a.num) != Some(st.cfg.num) {
             return;
         }
         let script = st.cfg.base_dir.join("dashboard.py");
@@ -1241,11 +1300,6 @@ impl Engine {
         if self.cfg.no_spend || self.cfg.staging {
             return refuse(st, "staging/no-spend gate");
         }
-        let tracker = st.fail_tracker();
-        if tracker.paused(now) {
-            st.put("last_spend_decision", "paused: consecutive failures");
-            return "paused: consecutive failures".into();
-        }
         let attempts = st.attempts(now);
         if attempts.exhausted(g) {
             return refuse(st, &format!("{} attempts today", attempts.count));
@@ -1254,7 +1308,7 @@ impl Engine {
             Some(b) => b,
             None => return refuse(st, "balance unread"),
         };
-        let (low, starter) = self.low_sizing(st, balance);
+        let (low, starter) = self.low_sizing(st, balance, now);
         let mult = self.fee_multiplier(now);
         // Funded-sdk only via resolved mode (approved own run-loop +
         // session_open_mode=sdk + mode-balance>=3), hard-off below
@@ -1273,15 +1327,47 @@ impl Engine {
             Err(r) => return refuse(st, &r.label()),
         };
         let fee = fee_snap.fee;
-        // Funded reserve also covers a timeout reclaim at the current
-        // multiplier (kvzuobai); identical to plain reserve <=79.9x.
-        let reserve = if starter {
+        // Fee-aware pause: clear on a fee dip instead of sleeping
+        // through the cheap window (report §4.6).
+        {
+            let mut tracker = st.fail_tracker();
+            if tracker.paused(now) {
+                if tracker.clear_pause_on_dip(Some(fee), now) {
+                    st.save_fail_tracker(&tracker, false);
+                    st.put("spend_paused_until", "0");
+                    st.log("INFO", &format!(
+                        "spend: consecutive-failure pause cleared by fee dip (fee_est={:.6} <= {})",
+                        fee, fee::DIP_FEE
+                    ), now);
+                } else {
+                    st.put("last_spend_decision", "paused: consecutive failures");
+                    return "paused: consecutive failures".into();
+                }
+            }
+        }
+        // Reserve: base mode reserve (funded timeout-scaled),
+        // raised in EVERY mode to cover one reclaim at a
+        // conservative multiplier when escrow is parked, so a
+        // spend can never strand parked escrow behind an
+        // unaffordable reclaim fee (report §2.1). Bootstrap
+        // exempt only when nothing is parked.
+        let base_reserve = if starter {
             g.bootstrap_reserve
         } else if low {
             effective_reserve(g, Some(balance))
         } else {
             funded_reserve(g, balance, mult)
         };
+        let known_count = st.known_channels().len();
+        let reserve = crate::guards::spend_reserve(base_reserve, known_count, mult);
+        if known_count > 0 && reserve > base_reserve {
+            let (parked_count, parked_total, parked_unknown, _) = st.parked_summary();
+            st.log("INFO", &format!(
+                "spend: reclaim-fee reserve {:.6} (parked {} channel(s) {:.6} FLOP{}; post-spend free must stay >= reserve)",
+                reserve, parked_count, parked_total,
+                if parked_unknown { " +unknown amount" } else { "" }
+            ), now);
+        }
         let floor = escrow_floor(g, low);
         let ratio = ratio_floor(g, floor, fee);
         let target = spend_target(g, balance, fee, reserve, ratio, low);
@@ -1296,7 +1382,7 @@ impl Engine {
         st.log(
             "INFO",
             &format!(
-                "spend: balance={} reserve={:.6} live_fee~{} source={} escrow_floor={} ratio_floor={:.6} low_balance={} mode={} starter={} attempts_today={}/{} escrow_cap={} spend_target={:.6} mult={} open_mode={} fee_max={} sdk_ceiling={}x parallel={}",
+                "spend: balance={} reserve={:.6} live_fee_est={} source={} escrow_floor={} ratio_floor={:.6} low_balance={} mode={} starter={} attempts_today={}/{} escrow_cap={} spend_target={:.6} mult={} open_mode={} fee_max={} sdk_ceiling={}x parallel={}",
                 balance, reserve, esc6(fee), fee_snap.source, floor, ratio, low as u8,
                 mode.label(), starter as u8,
                 attempts.count, g.max_attempts_per_day, g.escrow_cap, target,
@@ -1316,6 +1402,13 @@ impl Engine {
                     "fee multiplier >= CLI ceiling".to_string()
                 },
             );
+        }
+        if known_count > 0 && balance - fee - reserve < escrow_floor(g, low) {
+            let (_, parked_total, _, _) = st.parked_summary();
+            return refuse(st, &format!(
+                "reclaim-fee reserve: parked {:.6} FLOP in {} channel(s); post-spend free must stay >= {:.6} for reclaim (balance={:.6} fee_est={:.6}) — reclaim/refund first",
+                parked_total, known_count, reserve, balance, fee
+            ));
         }
         let ctx = SpendCtx {
             balance,
@@ -1546,7 +1639,7 @@ impl Engine {
             if !ctx.affordable(g, escrow) {
                 st.log(
                     "INFO",
-                    &format!("spend: catalog miner {} skipped before gates — escrow={:.6} fee~{} reserve={} balance={}", miner, escrow, esc6(ctx.fee), ctx.reserve, ctx.balance),
+                    &format!("spend: catalog miner {} skipped before gates — escrow={:.6} fee_est={} reserve={} balance={}", miner, escrow, esc6(ctx.fee), ctx.reserve, ctx.balance),
                     ctx.now,
                 );
                 continue;
@@ -1589,7 +1682,7 @@ impl Engine {
             if !ctx.affordable(g, escrow) {
                 st.log(
                     "INFO",
-                    &format!("spend: catalog miner {} live terms unaffordable — live_min={} escrow={:.6} fee~{} balance={} reserve={}", miner, live_min, escrow, esc6(ctx.fee), ctx.balance, ctx.reserve),
+                    &format!("spend: catalog miner {} live terms unaffordable — live_min={} escrow={:.6} fee_est={} balance={} reserve={}", miner, live_min, escrow, esc6(ctx.fee), ctx.balance, ctx.reserve),
                     ctx.now,
                 );
                 continue;
@@ -1653,7 +1746,7 @@ impl Engine {
         if !ctx.affordable(g, escrow) {
             st.log(
                 "INFO",
-                &format!("spend: live-pick skipped — escrow={:.6} fee~{} balance={} reserve={}", escrow, esc6(ctx.fee), ctx.balance, ctx.reserve),
+                &format!("spend: live-pick skipped — escrow={:.6} fee_est={} balance={} reserve={}", escrow, esc6(ctx.fee), ctx.balance, ctx.reserve),
                 ctx.now,
             );
             return None;
@@ -1757,7 +1850,7 @@ impl Engine {
                     st.log(
                         "INFO",
                         &format!(
-                            "spend: offer miner {} skipped before gates — model={} min={} escrow={:.6} fee~{} balance={} reserve={}",
+                            "spend: offer miner {} skipped before gates — model={} min={} escrow={:.6} fee_est={} balance={} reserve={}",
                             cand.miner, cand.model_slug, cand.min_escrow, escrow, esc6(ctx.fee), ctx.balance, ctx.reserve
                         ),
                         ctx.now,
@@ -1796,7 +1889,7 @@ impl Engine {
                 st.log(
                     "INFO",
                     &format!(
-                        "spend: offer miner {} live terms unaffordable — live_min={} escrow={:.6} fee~{} balance={} reserve={}",
+                        "spend: offer miner {} live terms unaffordable — live_min={} escrow={:.6} fee_est={} balance={} reserve={}",
                         cand.miner, live_min, escrow, esc6(ctx.fee), ctx.balance, ctx.reserve
                     ),
                     ctx.now,
@@ -1850,8 +1943,16 @@ impl Engine {
             mult_now, st.last_counted_attempt_at(), now_epoch()).is_some()
             || fee_loss_budget_exhausted(
                 st.nonsettled_fee_today(now_epoch()), Some(ctx.balance));
+        // Recheck reserve recomputed at current multiplier in
+        // every mode: parked escrow => post-spend free must
+        // still cover one reclaim (conservative mult).
+        let recheck_reserve = crate::guards::spend_reserve(
+            ctx.reserve,
+            st.known_channels().len(),
+            mult_now,
+        );
         let abort = spacing_abort || if ctx.low {
-            low_recheck_abort(g, recheck.as_ref().map(|r| r.fee), req.escrow, ctx.balance, ctx.reserve)
+            low_recheck_abort(g, recheck.as_ref().map(|r| r.fee), req.escrow, ctx.balance, recheck_reserve)
                 || ceiling_refuse_path(g, mult_now, false)
         } else {
             match &recheck {
@@ -1859,7 +1960,8 @@ impl Engine {
                 Some(r) => {
                     fee_too_high(g, req.escrow, Some(r.fee))
                         || ceiling_refuse_path(g, mult_now, ctx.sdk_path)
-                        || ctx.balance - req.escrow - r.fee < funded_reserve(g, ctx.balance, mult_now)
+                        || ctx.balance - req.escrow - r.fee
+                            < funded_reserve(g, ctx.balance, mult_now).max(recheck_reserve)
                 }
             }
         };
@@ -1966,7 +2068,7 @@ impl Engine {
         st.log(
             "INFO",
             &format!(
-                "spend: CONFIRMED {} escrow={:.6} fee~{:.6} miner={} model={} duration={} via={} open_mode={} sizing={}",
+                "spend: CONFIRMED {} escrow={:.6} fee_est={:.6} (estimate, not paid fee) miner={} model={} duration={} via={} open_mode={} sizing={}",
                 req.label, req.escrow, req.fee_estimate, req.miner, req.model, req.duration, req.via,
                 if req.sdk_path { "sdk" } else { "cli49" }, req.sizing_reason
             ),
@@ -2077,7 +2179,13 @@ impl Engine {
         // Record the channel for reclaim in Rust too (wrapper
         // recorder failures were silent and stranded escrow).
         if let Some(channel) = last.get("channel").and_then(|v| v.as_str()) {
-            match st.upsert_known_channel(channel, &req.miner, now_epoch()) {
+            match st.upsert_known_channel_full(
+                channel,
+                &req.miner,
+                now,
+                Some(req.escrow),
+                Some(req.duration as i64),
+            ) {
                 Ok(true) => st.log("INFO", &format!(
                     "spend: channel {} recorded in known_channels (rust upsert)", channel
                 ), now_epoch()),
@@ -2098,7 +2206,35 @@ impl Engine {
             }
         }
         st.put("last_escrow_sizing", &req.sizing_reason);
-        let outcome = session::classify_outcome(&snap, &last, res.rc, mf_v);
+        let mut outcome = session::classify_outcome(&snap, &last, res.rc, mf_v);
+        let coop_only = session::coop_only_unproven(&snap, &last, mf_v);
+        if coop_only {
+            st.log("WARN", "spend: cooperative close without proven voucher delta — outcome Unknown for breaker/sizing (coop-only downgrade)", now_epoch());
+            // Mint may lag: pending sizing probe resolves later.
+            if let Some(b) = snap.get("mintfleet_vouchers_before")
+                .and_then(crate::util::json_f64)
+                .and_then(crate::util::nonnegative_amount)
+            {
+                st.put_json(&format!("escrow_sizing_pending-{}.json", attempt_id), &json!({
+                    "escrow": req.escrow,
+                    "mintfleet_vouchers_before": b,
+                    "ts": now,
+                }));
+            }
+        }
+        // Proven zero-cost Unknown (no channel, balance identical)
+        // debited nothing: do not count toward pause/demotion/
+        // fee-loss (report §4.6). Classified Preopen for ledgers.
+        let zero_cost = outcome == Outcome::Unknown
+            && session::zero_cost_unknown(
+                last.get("channel").and_then(|v| v.as_str()).unwrap_or(""),
+                balance_before,
+                balance_after,
+            );
+        if zero_cost {
+            st.log("INFO", "spend: Unknown with zero cost proven (no channel, balance unchanged) — not counted toward pause/fee-loss", now_epoch());
+            outcome = Outcome::Preopen;
+        }
         if outcome == Outcome::Settled && self.onboarding_stage(st) == "starter" {
             // First settle graduates onboarding: auto mode by balance
             // from next cycle (starter bootstrap sizing ends).
@@ -2216,6 +2352,8 @@ impl Engine {
             "channel": last.get("channel").and_then(|v| v.as_str()).unwrap_or(""),
             "settle_tx": last.get("settle_tx").and_then(|v| v.as_str()).unwrap_or(""),
             "cooperative": last.get("cooperative").cloned().unwrap_or(json!(null)),
+            "coop_only_unproven": coop_only,
+            "zero_cost_unknown": zero_cost,
             "balance_before": balance_before,
             "balance_after": balance_after.or_else(|| last.get("balance_after")
                 .and_then(crate::util::json_f64)
@@ -2282,17 +2420,81 @@ impl Engine {
             Some(_) => "below3",
             None => "unknown-balance",
         };
+        let (parked_count, parked_total, parked_unknown, earliest_deadline) =
+            st.parked_summary();
+        let fee_est = mult.map(|m| crate::guards::TIMEOUT_FEE_COEFF * m);
+        let budget_cap = bal.map(|b| {
+            reclaim_native::budget_cap_parked(
+                b,
+                mult,
+                if parked_unknown && parked_total <= 0.0 {
+                    None
+                } else {
+                    Some(parked_total)
+                },
+            )
+        });
+        // Recovery state first-class (report §2.3/§5.2): exactly
+        // why recovery is waiting, in operator language.
+        let recovery_state = if parked_count == 0 {
+            "no parked escrow".to_string()
+        } else if let (Some(b), Some(f)) = (bal, fee_est) {
+            if f <= 0.99 * b {
+                format!(
+                    "reclaim affordable: fee_est {:.6} <= 0.99*free {:.6}; auto-submit per cycle/hourly",
+                    f, b
+                )
+            } else {
+                format!(
+                    "reclaim blocked: fee_est {:.6} > free {:.6} (needs mult <= {:.2}x); parked {:.6} FLOP in {} channel(s){}",
+                    f,
+                    b,
+                    crate::guards::reclaim_mult_needed(bal).unwrap_or(0.0),
+                    parked_total,
+                    parked_count,
+                    earliest_deadline
+                        .map(|d| format!("; earliest channel deadline {}", crate::util::iso_utc(d)))
+                        .unwrap_or_default()
+                )
+            }
+        } else {
+            format!(
+                "parked {:.6} FLOP in {} channel(s); balance/fee unknown — waiting for fresh reads",
+                parked_total, parked_count
+            )
+        };
         let q = json!({
             "agent": st.cfg.label(),
+            "agent_name": st.cfg.display_name(),
             "class": class,
             "balance_flop": bal,
             "known_channels": known.len(),
             "channel_ids": known.iter().filter_map(|e| e.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())).collect::<Vec<_>>(),
+            "channels": known.iter().map(|e| json!({
+                "id": e.get("id").cloned().unwrap_or(json!(null)),
+                "escrow_flop": e.get("escrowFlop").cloned().unwrap_or(json!(null)),
+                "opened_at": e.get("opened_at").cloned().unwrap_or(json!(null)),
+                "deadline_at": e.get("deadline_at").cloned().unwrap_or(json!(null)),
+                "deadline_block": e.get("deadline_block").cloned().unwrap_or(json!(null)),
+                "channel_state": e.get("channel_state").cloned().unwrap_or(json!(null)),
+                "miner": e.get("miner").cloned().unwrap_or(json!(null)),
+            })).collect::<Vec<_>>(),
+            "parked_escrow_flop": parked_total,
+            "parked_unknown": parked_unknown,
+            "earliest_deadline_at": earliest_deadline,
+            "earliest_deadline_utc": earliest_deadline.map(crate::util::iso_utc),
             "reclaim_mode": self.reclaim_mode(&st.cfg).label(),
             "fee_multiplier": mult,
-            "budget_cap_flop": bal.map(|b| reclaim_native::budget_cap(b, mult)),
+            "fee_est_flop": fee_est,
+            "budget_cap_flop": budget_cap,
+            "fee_vs_balance": match (fee_est, bal) {
+                (Some(f), Some(b)) if b > 0.0 => json!(f / b),
+                _ => json!(null),
+            },
+            "mult_needed": crate::guards::reclaim_mult_needed(bal),
             "dip_threshold_mult": bal.filter(|b| *b < 1.0).map(fee::reclaim_threshold),
-            "auto_submit": "per-cycle known-channel reclaim + hourly scan (all 10); below-1 submits when quoted fee <= 0.85*balance at/below dip threshold (sniper wake)",
+            "recovery_state": recovery_state,
+            "auto_submit": "per-cycle known-channel reclaim + hourly scan (every discovered agent); relief budget fee <= 0.99*free when parked >> fee, cumulative fees <= 50% of parked; below-3 extreme-mult deferral",
             "updated_utc": iso_utc(now),
         });
         let _ = crate::util::atomic_write_str_fast_if_changed(
@@ -2374,10 +2576,13 @@ impl Engine {
                     .into()
             }
         };
-        // Reclaim deferral (16 Dec opt): ample balance + mult>70x
-        // + young channel => wait for a dip instead of paying
-        // ~1.35 FLOP timeout fees at 100x (audit x12). Below-1 /
-        // below-3 / old-channel / unknown-age never defer.
+        // Reclaim deferral: ample balance + mult>70x + young
+        // channel => wait for a dip instead of paying ~1.35
+        // timeout fees at 100x. Below-3 extreme-mult deferral
+        // (17 Dec repo-owner): fee >25% of parked (or parked
+        // unknown) at >70x defers instead of burning a small
+        // wallet on dispatch-error-prone submits; parked >> fee
+        // still proceeds under the relief budget.
         {
             let st = AgentState::new(agent.clone());
             let now = now_epoch();
@@ -2399,6 +2604,20 @@ impl Engine {
                     bal.unwrap_or(0.0),
                     mult.unwrap_or(0.0),
                     oldest_age.unwrap_or(0)
+                );
+            }
+            let (_, parked_total, parked_unknown, _) = st.parked_summary();
+            let parked = if parked_unknown && parked_total <= 0.0 {
+                None
+            } else {
+                Some(parked_total)
+            };
+            if crate::guards::reclaim_defer_below3(bal, mult, parked) {
+                return format!(
+                    "reclaim: deferred below-3 extreme mult balance={:.3} mult={:.2}x parked={} (fee_est would exceed 25% of recovered; submit at <=70x or when parked >> fee)",
+                    bal.unwrap_or(0.0),
+                    mult.unwrap_or(0.0),
+                    parked.map(|p| format!("{:.6}", p)).unwrap_or_else(|| "unknown".into())
                 );
             }
         }
@@ -2605,6 +2824,14 @@ impl Engine {
                     );
                 }
                 let day = now.div_euclid(86_400);
+                let all_nums: Vec<u32> = self.cfg.agents.iter().map(|a| a.num).collect();
+                let approved_nums: Vec<u32> = self
+                    .cfg
+                    .agents
+                    .iter()
+                    .filter(|a| a.funded_sdk_approved)
+                    .map(|a| a.num)
+                    .collect();
                 let flip_age = {
                     let state = self.faucet_funded_state.lock().unwrap();
                     match *state {
@@ -2612,14 +2839,13 @@ impl Engine {
                         _ => None,
                     }
                 };
-                let flip_delay = if agent.num == 1 {
-                    0
-                } else if agent.num == 6 {
-                    60
-                } else if faucet::faucet_priority(agent.num, day) {
-                    120
-                } else {
-                    600
+                let flip_delay = match faucet::faucet_priority_rank(
+                    agent.num, day, &approved_nums, &all_nums,
+                ) {
+                    Some(0) => 0,
+                    Some(1) => 60,
+                    Some(_) => 120,
+                    None => 600,
                 };
                 if let Some(age) = flip_age {
                     if age < flip_delay {
@@ -2632,7 +2858,7 @@ impl Engine {
                         );
                     }
                 }
-                let min_interval = faucet::faucet_min_interval_secs(agent.num, day);
+                let min_interval = faucet::faucet_min_interval_secs(agent.num, day, &approved_nums, &all_nums);
                 let last_shot: i64 = st.get("last_faucet_shot_at").parse().unwrap_or(0);
                 if last_shot > 0 && now - last_shot < min_interval {
                     let wait = (min_interval - (now - last_shot)).min(300);
@@ -2640,7 +2866,7 @@ impl Engine {
                         format!(
                             "faucet: priority pacing min_interval={}s priority={} — waiting {}s",
                             min_interval,
-                            faucet::faucet_priority(agent.num, day),
+                            faucet::faucet_priority(agent.num, day, &approved_nums, &all_nums),
                             wait
                         ),
                         wait,

@@ -5,11 +5,11 @@ automatically: faucet claims (native Rust signing), fee-dip sniper,
 voucher sessions via the official `@flop-labs/cli`, reclaim, watchdog
 revival, and a password-protected dashboard with a tab per agent.
 This is the exact system running live since 14 Dec 2026
-(CPU ~0.3-0.5 vCPU, RAM ~200 MB for all 10 agents).
+(CPU ~0.3-0.5 vCPU, RAM ~200 MB for a 10-agent fleet; any fleet size works — existing agent dirs are discovered, non-contiguous included, capped by AGENT_COUNT).
 
 ## Quickstart — only add your keys in env
 
-> Live fleet note (17 Dec 2026): operator fleet reduced 10 -> 5 agents (01/06/07/08/10); locked 02/03/04/05/09 archived privately and removed, no replacements. Discovery is existing-dir based, so AGENT_COUNT template installs work at any count.
+> Fleet size is generic: setup creates AGENT_COUNT agents; the daemon discovers existing dirs only. Dashboard names come from `state/agent_name` (`AGENT_NN_NAME` in .env), totals are the real discovered count.
 
 Prerequisites: Linux x86_64, `tmux`, `node` 22 + `npm`, `python3`,
 `curl`. (Rust is installed automatically by setup if missing.)
@@ -65,7 +65,7 @@ watchdog in tmux. From then on everything is automatic:
   refusal refunds the counted attempt.
 - **Fee-dip sniper** wakes low-balance wallets when the open fee
   falls to <=0.24 so fresh wallets can afford their first settle.
-- **Reclaim / automatic refund** (all 10 agents): per-cycle
+- **Reclaim / automatic refund** (every discovered agent): per-cycle
   known-channel reclaim + hourly stranded scan auto-submit
   `computeChannel.timeout`/`expire_force_open`/`finalize` for
   lost/expired channels. Funded budget = timeout-scaled reserve
@@ -155,3 +155,21 @@ zero-balance only, and common-control grouping makes rotation a
 rules risk. Replacement is archive-only (old wallet kept,
 read-only) and requires **written FLOP Labs OK + the wallet
 owner's consent** first. No transfers between fleet wallets.
+
+## Dashboard login + recovery state
+
+`GET /login` is a real in-page form (username `flop`, show/hide
+password, inline error, httpOnly SameSite session cookie, logout
+button, per-IP rate limit 5 failures/10 min). Unauthenticated
+`/` returns **401 with the login page and no dashboard data**
+(health checks still see 401); `/api/*` returns 401 JSON.
+HTTP Basic Auth remains as fallback for scripts. Parked escrow
+is visible per agent: amount, channel count, earliest deadline,
+fee-vs-balance and the multiplier needed to reclaim. Spends keep
+a reclaim-fee reserve whenever channels are parked (all modes),
+and reclaim fees use the relief budget
+`min(0.99 x free, 0.5 x parked)` so a low-free wallet can pay
+to recover escrow much larger than the fee without ever paying
+more than half the recovered amount. Guards: escrow ceiling 27
+funded-SDK only (adaptive sizing, normally far below), parallel
+max 3 funded only, friends/CLI escrow cap 2.5.

@@ -123,7 +123,7 @@ pub fn watchdog_scan(cfg: &FleetConfig, execute: bool) -> Vec<ServiceCheck> {
         now,
         i64::MAX,
     ));
-    for n in 2..=10u32 {
+    for n in cfg.agents.iter().map(|a| a.num).filter(|n| *n != 1) {
         let dir = FleetConfig::agent_dir(root, n);
         checks.push(watchdog_decide(
             &format!("flop-loop-{:02}", n),
@@ -170,6 +170,13 @@ fn finish_watchdog(cfg: &FleetConfig, execute: bool, mut checks: Vec<ServiceChec
     }
     checks
 }
+fn dashboard_port_env(key: &str, default: u16) -> u16 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(default)
+}
 fn service_command(root: &std::path::Path, name: &str) -> (PathBuf, String) {
     let agent01 = FleetConfig::agent_dir(root, 1);
     let bin = std::env::var("FLOP_FLEETD_BIN")
@@ -187,24 +194,26 @@ fn service_command(root: &std::path::Path, name: &str) -> (PathBuf, String) {
                     root.display()
                 ),
             ),
-            "flop-dash" => (
-                agent01.clone(),
-                format!(
-                    "cd {} && {} dashboard --root {} --port 8080 --bind 127.0.0.1 >> logs/dashboard-8080.log 2>&1",
-                    agent01.display(),
-                    bin,
-                    root.display()
-                ),
-            ),
-            "flop-dash-pub" => (
-                agent01.clone(),
-                format!(
-                    "cd {} && {} dashboard --root {} --port 27117 --bind 0.0.0.0 >> logs/dashboard-27117.log 2>&1",
-                    agent01.display(),
-                    bin,
-                    root.display()
-                ),
-            ),
+            "flop-dash" => {
+                let port = dashboard_port_env("DASHBOARD_PORT", 8080);
+                (
+                    agent01.clone(),
+                    format!(
+                        "cd {} && {} dashboard --root {} --port {} --bind 127.0.0.1 >> logs/dashboard-{}.log 2>&1",
+                        agent01.display(), bin, root.display(), port, port
+                    ),
+                )
+            }
+            "flop-dash-pub" => {
+                let port = dashboard_port_env("DASHBOARD_PUBLIC_PORT", 27117);
+                (
+                    agent01.clone(),
+                    format!(
+                        "cd {} && {} dashboard --root {} --port {} --bind 0.0.0.0 >> logs/dashboard-{}.log 2>&1",
+                        agent01.display(), bin, root.display(), port, port
+                    ),
+                )
+            }
             _ => (agent01.clone(), "true".to_string()),
         };
     }
@@ -230,20 +239,29 @@ fn service_command(root: &std::path::Path, name: &str) -> (PathBuf, String) {
                 agent01.display()
             ),
         ),
-        "flop-dash" => (
-            agent01.clone(),
-            format!(
-                "cd {} && python3 serve-dashboard-auth.py 8080 127.0.0.1 dashboard",
-                agent01.display()
-            ),
-        ),
-        "flop-dash-pub" => (
-            agent01.clone(),
-            format!(
-                "cd {} && python3 serve-dashboard-auth.py 27117 0.0.0.0 dashboard",
-                agent01.display()
-            ),
-        ),
+        // Dashboard always the Rust server (in-page login +
+        // Basic fallback); the old python serve-dashboard-auth
+        // (hardcoded operator SS58) is gone.
+        "flop-dash" => {
+            let port = dashboard_port_env("DASHBOARD_PORT", 8080);
+            (
+                agent01.clone(),
+                format!(
+                    "cd {} && {} dashboard --root {} --port {} --bind 127.0.0.1 >> logs/dashboard-{}.log 2>&1",
+                    agent01.display(), bin, root.display(), port, port
+                ),
+            )
+        }
+        "flop-dash-pub" => {
+            let port = dashboard_port_env("DASHBOARD_PUBLIC_PORT", 27117);
+            (
+                agent01.clone(),
+                format!(
+                    "cd {} && {} dashboard --root {} --port {} --bind 0.0.0.0 >> logs/dashboard-{}.log 2>&1",
+                    agent01.display(), bin, root.display(), port, port
+                ),
+            )
+        }
         other => {
             // flop-loop-NN / flop-faucet-NN
             let num: u32 = other.rsplit('-').next().and_then(|s| s.parse().ok()).unwrap_or(1);
@@ -427,8 +445,8 @@ pub fn sniper_poll(engine: &Engine, state: &mut SniperState, write_triggers: boo
         && reg_agents.as_ref().map(|s| s.len() < 5).unwrap_or(false)
     {
         if let Some(mult) = eval.mult {
-            for n in fee::RECLAIM_ORDER {
-                let num: u32 = n.parse().unwrap_or(0);
+            for num in reclaim_wake_order(cfg) {
+                let n = format!("{:02}", num);
                 let dir = FleetConfig::agent_dir(&cfg.root, num);
                 let bal: f64 = read_trim(&dir.join("state/balance")).parse().unwrap_or(99.0);
                 if bal >= 1.0 {
@@ -477,7 +495,15 @@ fn dip_queue_eligible_dir(dir: &std::path::Path, fee_now: f64, now: i64) -> bool
             }
         }
     }
-    if read_trim(&dir.join("state/mintfleet_refill_unlocked")) == "true" {
+    // refillUnlocked age-gated (<=300s mirror): stale true must
+    // not suppress a dip wake forever.
+    let refill_updated: i64 = read_trim(&dir.join("state/mintfleet_refill_updated"))
+        .parse()
+        .unwrap_or_else(|_| read_trim(&dir.join("state/mintfleet_updated")).parse().unwrap_or(0));
+    if read_trim(&dir.join("state/mintfleet_refill_unlocked")) == "true"
+        && refill_updated > 0
+        && now - refill_updated <= 300
+    {
         return false;
     }
     let bal: f64 = match read_trim(&dir.join("state/balance")).parse() {
@@ -488,8 +514,8 @@ fn dip_queue_eligible_dir(dir: &std::path::Path, fee_now: f64, now: i64) -> bool
         return false;
     }
     let paused: i64 = read_trim(&dir.join("state/spend_paused_until")).parse().unwrap_or(0);
-    if paused > now {
-        return false;
+    if paused > now && fee_now > fee::DIP_FEE {
+        return false; // pause holds, but a fee dip wakes (fee-aware pause)
     }
     let today = crate::util::date_utc(now);
     if read_trim(&dir.join("state/last_spend_date")) == today {
@@ -518,9 +544,39 @@ fn touch_trigger(dir: &std::path::Path, kind: &str, fee_now: f64, mult: f64, now
         &format!("kind={} fee={:.6} mult={:.4} ts={} test=0\n", kind, fee_now, mult, now),
     );
 }
+/// Generic reclaim-wake order from the discovered fleet:
+/// below-1 agents with parked known channels first (lowest
+/// free balance first — most deadlocked), then other below-1,
+/// then the rest by number. No hardcoded agent list.
+pub fn reclaim_wake_order(cfg: &FleetConfig) -> Vec<u32> {
+    let mut rows: Vec<(u8, i64, u32)> = cfg
+        .agents
+        .iter()
+        .map(|a| {
+            let bal: f64 = read_trim(&a.state_dir().join("balance"))
+                .parse()
+                .unwrap_or(99.0);
+            let known = std::fs::read_to_string(a.state_dir().join("known_channels.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.as_array().map(|arr| !arr.is_empty()))
+                .unwrap_or(false);
+            let class = if bal < 1.0 && known {
+                0
+            } else if bal < 1.0 {
+                1
+            } else {
+                2
+            };
+            (class, (bal * 1e6) as i64, a.num)
+        })
+        .collect();
+    rows.sort();
+    rows.into_iter().map(|(_, _, n)| n).collect()
+}
 fn any_trigger_outstanding(cfg: &FleetConfig, now: i64) -> String {
-    for n in fee::RECLAIM_ORDER.iter() {
-        let num: u32 = n.parse().unwrap_or(0);
+    for num in cfg.agents.iter().map(|a| a.num) {
+        let n = format!("{:02}", num);
         let path = FleetConfig::agent_dir(&cfg.root, num).join("state/fee_dip_trigger");
         if let Ok(text) = std::fs::read_to_string(&path) {
             let ts = text
@@ -531,7 +587,7 @@ fn any_trigger_outstanding(cfg: &FleetConfig, now: i64) -> String {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
-            return n.to_string();
+            return n;
         }
     }
     String::new()
@@ -543,7 +599,7 @@ fn any_trigger_outstanding(cfg: &FleetConfig, now: i64) -> String {
 /// gate assumed reclaim was unaffordable for everyone above 45x;
 /// since the 16 Dec funded budget fix a funded agent CAN refund
 /// at 100x, so stranded-channel discovery must stay hourly at
-/// any multiplier (user: automatic refund, all 10 agents).
+/// any multiplier (automatic refund, every discovered agent).
 /// Below-1 agents in the scan simply refuse on budget until
 /// their dip; that refusal is free (quote only, no tx).
 pub fn hourly_scan_due(_mult: Option<f64>, _last_full_scan: i64, _now: i64) -> bool {

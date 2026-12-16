@@ -23,13 +23,13 @@
 //   3. channel.state has "open" (closed/settled/disputed -> skip).
 //   4. finalized head > openedAt + sla.maxDuration (read per-channel,
 //      never assumed: 1200 per mattdreams, 3600 per qlue).
-//   5. quoted timeout fee (paymentInfo) <= 0.85 x free balance (Hayes
-//      maxMult pattern: timeout fee ~= 0.015016 x NextFeeMultiplier FLOP;
-//      spikes run 252-1475x, so a bare "fee <= balance" check could drain
-//      the whole balance on one timeout. 0.85 leaves a margin. If the fee
-//      is too high the run logs "waiting for fee dip" and retries next
-//      cycle — never submit into a spike; a failed submit still burns
-//      the dispatch weight fee).
+//   5. quoted timeout fee (paymentInfo) within the relief budget:
+//      when parked escrow is known, cumulative fees <=
+//      min(0.99 x free, 0.5 x parked) — a wallet with 4.374 parked
+//      and 0.16 free may pay a 0.15 fee to recover it (the old
+//      0.85 x free cap deadlocked exactly that case), while fees
+//      can never exceed half the recovered escrow. Unknown parked
+//      keeps the base budget. Never submit into a spike.
 //   6. at most 3 timeouts per run.
 // On success the channel is recorded in state/reclaimed_channels.json and
 // removed from known_channels.json. Every decision is logged as one JSON
@@ -46,7 +46,8 @@ import path from 'node:path';
 // and logs. The keystore is found by globbing keys/agent-*.json
 // (exactly one per agent dir) and the address is derived from it.
 const BASE = process.env.FLOP_BASE || path.dirname(fileURLToPath(import.meta.url));
-let ADDR = process.env.FLOP_ADDR || 'YOUR_WALLET_ADDRESS';
+let ADDR = process.env.FLOP_ADDR || process.env.AGENT || '';
+try { ADDR = fs.readFileSync(`${BASE}/keys/.identity`, 'utf8').trim().split(/\s+/)[0] || ADDR; } catch {}
 const LIVE = process.argv.includes('--live');
 const MAX_PER_RUN = 3;
 
@@ -124,12 +125,10 @@ function clearDispatchError(id) {
 }
 if (!Array.isArray(known) || known.length === 0) { console.log('reclaim: no known channels tracked'); process.exit(0); }
 
-// Chain RPC: the network's own wss://testnet.flop.network 429s
-// ("Too many connections") from wowo's shared Altare egress IP
-// PLACE_YOUR_EGRESS_IP_HERE — verified 10 Dec 2026, and the SDK retries a 429
-// forever, so the call hangs instead of failing (that is what wedged
-// reclaim for hours). PublicNode's public testnet RPC works from wowo
-// (WS open 0.11s, 27 peers). Override with FLOP_RPC_URL.
+// Chain RPC: the network's own wss://testnet.flop.network can 429
+// ("Too many connections") from a shared egress IP, and the SDK
+// retries a 429 forever, so the call hangs instead of failing.
+// PublicNode's public testnet RPC is the default. Override FLOP_RPC_URL.
 const RPC_URL = process.env.FLOP_RPC_URL || 'wss://flop-testnet-rpc.publicnode.com';
 // RPC connect retry with backoff (17 Dec); genesis/runtime
 // incompatibility fails fast — never submit on the wrong chain.
@@ -193,17 +192,19 @@ async function feeOk(tx) {
     if (!Number.isFinite(feeFlop) || feeFlop <= 0) return null;
     if (!LIVE) return feeFlop; // dry-run quotes only, submits nothing
     if (freeBal === null) return null;
-    // Budget cap (16 Dec 2026, MISTAKES #69, mirrors Rust
-    // reclaim_native::budget_cap): below-3 min(1.0, 0.85*free)
-    // unchanged (below-1 wallets reclaim only at an affordable
-    // dip, own fee, no subsidy); funded free>=3 timeout-scaled
-    // reserve cap min(0.85*free, max(1.2, 0.015016*mult)) so an
-    // automatic refund at 100x (quoted ~1.35) is not blocked by
-    // the old flat 1.0 cap the reserve already covers.
+    // Relief budget (17 Dec 2026, mirrors Rust
+    // reclaim_native::budget_cap_parked): known parked escrow
+    // -> cumulative fees <= min(0.99*free, 0.5*parked), so a
+    // low-free wallet can pay to recover escrow >> fee (old
+    // 0.85*free deadlocked it) but never >50% of recovered.
+    // Unknown parked keeps the base budget.
     const multNum = Number(mult);
-    const budget = freeBal >= 3
-      ? Math.min(freeBal * 0.85, Math.max(1.2, 0.015016 * (Number.isFinite(multNum) ? multNum : 0)))
-      : Math.min(1.0, freeBal * 0.85);
+    const parkedKnown = known.reduce((t, e) => t + (typeof e === 'object' && Number(e.escrowFlop) > 0 ? Number(e.escrowFlop) : 0), 0);
+    const budget = parkedKnown > 0
+      ? Math.min(freeBal * 0.99, parkedKnown * 0.5)
+      : (freeBal >= 3
+        ? Math.min(freeBal * 0.85, Math.max(1.2, 0.015016 * (Number.isFinite(multNum) ? multNum : 0)))
+        : Math.min(1.0, freeBal * 0.85));
     if (feesSpent + feeFlop > budget) return null;
     return feeFlop;
   } catch { return null; }
@@ -301,6 +302,13 @@ for (const entry of known) {
   try { ch = await api.query.computeChannel.channels(id); } catch (e) { logLine({ channel: id, action: 'skip', reason: 'chain query failed: ' + String(e).slice(0, 120) }); kept.push(entry); continue; }
   if (ch.isEmpty) { logLine({ channel: id, action: 'drop', reason: 'not a channel on-chain (stale id, e.g. a tx hash)' }); continue; }
   const j = ch.toJSON();
+  // Enrich tracked entry from chain (escrow/deadline visibility).
+  if (typeof entry === 'object') {
+    if (j.escrow != null) entry.escrowFlop = Number(j.escrow) / 1e18;
+    if (j.openedAt != null) entry.opened_block = j.openedAt;
+    if (j.sla?.maxDuration != null) { entry.max_duration = j.sla.maxDuration; entry.deadline_block = (j.openedAt || 0) + j.sla.maxDuration; }
+    entry.channel_state = Object.keys(j.state || {})[0] || 'unknown';
+  }
   if (j.agent !== ADDR) { logLine({ channel: id, action: 'skip', reason: 'agent is not ours: ' + j.agent }); kept.push(entry); continue; }
   // kriptolia/flop-agent recovery model (adopted 2026-12-12, commit 2e12029cd1):
   // pendingAck past ackDeadline -> expireForceOpen (refund), challenge
@@ -320,7 +328,7 @@ for (const entry of known) {
     try {
       const tx = api.tx.computeChannel.expireForceOpen(id);
       const feeFlop = await feeOk(tx);
-      if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: expireForceOpen fee > 0.85 x free balance' }); kept.push(entry); continue; }
+      if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: expireForceOpen fee outside relief budget (min(0.99xfree, 0.5xparked))' }); kept.push(entry); continue; }
       if (!await submitReclaim(tx, id, 'expireForceOpen', feeFlop, stateLabel)) kept.push(entry);
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'expireForceOpen failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
     continue;
@@ -332,7 +340,7 @@ for (const entry of known) {
     try {
       const tx = api.tx.computeChannel.finalize(id);
       const feeFlop = await feeOk(tx);
-      if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: finalize fee > 0.85 x free balance' }); kept.push(entry); continue; }
+      if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: finalize fee outside relief budget (min(0.99xfree, 0.5xparked))' }); kept.push(entry); continue; }
       if (!await submitReclaim(tx, id, 'finalize', feeFlop, stateLabel)) kept.push(entry);
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'finalize failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
     continue;
@@ -346,7 +354,7 @@ for (const entry of known) {
     const tx = api.tx.computeChannel.timeout(id);
     const feeFlop = await feeOk(tx);
     if (feeFlop === null) {
-      logLine({ channel: id, action: 'skip', reason: `waiting for fee dip or balance unknown: cumulative reclaim fee budget (below-3 min(1,0.85xfree); funded timeout-scaled reserve cap) free=${freeBal ?? 'unknown'} multiplier=${mult}x` });
+      logLine({ channel: id, action: 'skip', reason: `waiting for fee dip or balance unknown: cumulative reclaim fee budget (relief min(0.99xfree,0.5xparked) when parked known; base budget otherwise) free=${freeBal ?? 'unknown'} multiplier=${mult}x` });
       kept.push(entry); continue;
     }
     if (!await submitReclaim(tx, id, 'timeout', feeFlop, stateLabel)) kept.push(entry);

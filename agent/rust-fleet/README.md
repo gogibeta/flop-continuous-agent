@@ -1,8 +1,8 @@
-# flop-fleetd — Rust fleet daemon (LIVE on wowo since 14 Dec 2026)
+# flop-fleetd — Rust fleet daemon
 
 Single-binary Rust port of the shell master fleet (`flop-loop.sh` +
 `faucet-loop.sh` + `fee-sniper.sh` + `watchdog.sh` + dashboard), built
-14 Dec 2026. **Scope: live fleet daemon on wowo** (user-authorised
+14 Dec 2026. **Scope: fleet daemon** (operator-authorised
 14 Dec 13:56 IST, conditional on perfect Instabox retest — passed
 16/16, simulate 50/50 refusals). Layout: tmux `flop-rust`
 (`run --root /opt --confirm-spend`, CONFIRM_SPEND=yes), `flop-dash`
@@ -71,7 +71,7 @@ Binary: musl build is `static-pie linked`, `ldd` = "statically linked",
 ```bash
 BIN=target/x86_64-unknown-linux-musl/release/flop-fleetd
 $BIN self-test --staging --root /path/to/staging-root
-$BIN simulate --cycles 3                 # 10 agents vs fixtures, no network/spend
+$BIN simulate --cycles 3                 # AGENT_COUNT agents (default 10) vs fixtures, no network/spend
 $BIN once --agent 4 --staging --root /path/to/staging-root --dry-run
 $BIN dashboard --staging --root /path/to/staging-root --port 18080
 $BIN fee-sniper --once --staging --root /path/to/staging-root
@@ -466,7 +466,7 @@ funded SDK filters fee sources at 1.25 (live 1.18 / planning
 1.2036 at 100x passes), every other path at 1.0. Reserve at
 100x = 1.5016 (existing timeout-scaled formula).
 
-Automatic refund (all 10): reclaim budget cap fixed — funded
+Automatic refund (every discovered agent): reclaim budget cap fixed — funded
 `min(0.85*free, max(1.2, 0.015016*mult))` in BOTH native Rust
 and Node bridge (old flat 1.0 blocked agent-06's stranded
 channel at 100x, quoted timeout fee 1.35); below-3/below-1
@@ -479,3 +479,5 @@ stranded scan no longer 6h-gated above 45x. Own fee only, no
 subsidy. Native reclaim live submit stays `shadow` (Node bridge
 submits, proven) until a locked below-1 friend canaries at a
 dip — funded-last canary order preserved.
+
+Dashboard: in-page `/login` form (httpOnly SameSite cookie, logout, per-IP rate limit), Basic Auth fallback; unauthenticated `/` = 401 login page with no data, `/api/*` = 401 JSON. Names from `state/agent_name`, real discovered total, parked-escrow recovery warnings. Reclaim-fee reserve applies in all modes while channels are parked; reclaim relief budget `min(0.99xfree, 0.5xparked)`.

@@ -64,6 +64,46 @@ pub fn funded_reserve(g: &Guards, balance: f64, mult: Option<f64>) -> f64 {
 /// path (agent-01/06, user-approved 16 Dec 2026). CLI/low-balance
 /// paths stay capped at 2.5 even if run-loop.sh says 5, so a friend
 /// can never inherit the funded cap by config copy-paste.
+/// Reclaim-fee reserve (17 Dec 2026 repo-owner bug report §2.1):
+/// when escrow is already parked in known channels, a new spend
+/// must leave enough FREE balance to pay one reclaim at a
+/// conservative multiplier, in EVERY mode. The old below-3
+/// reserve dropped to 0.05, so a wallet could spend itself to
+/// 0.05 free with 4.374 parked and then never afford the ~0.15
+/// reclaim fee at 12x (deadlock until passive timeout / <=3x).
+/// Conservative multiplier = max(25x, 1.5x current), capped at
+/// the 100x funded ceiling: fees can rise between open and
+/// reclaim, so reserving only today's fee recreates the trap.
+/// Bootstrap/starter sizing is exempt ONLY when nothing is
+/// parked (known_count == 0 -> 0.0 here; caller keeps base
+/// reserve). Unknown multiplier fails conservative (49x).
+pub fn reclaim_conservative_mult(mult: Option<f64>) -> f64 {
+    match mult {
+        Some(m) if m.is_finite() && m > 0.0 => (m * 1.5).clamp(25.0, 100.0),
+        _ => 49.0,
+    }
+}
+pub fn reclaim_fee_reserve(known_count: usize, mult: Option<f64>) -> f64 {
+    if known_count == 0 {
+        0.0
+    } else {
+        TIMEOUT_FEE_COEFF * reclaim_conservative_mult(mult)
+    }
+}
+/// Reserve for a spend: base mode reserve, raised to cover one
+/// reclaim whenever escrow is parked. Post-spend free balance
+/// (balance - escrow - fee) must stay >= this value; every
+/// affordable/target computation already subtracts `reserve`.
+pub fn spend_reserve(base: f64, known_count: usize, mult: Option<f64>) -> f64 {
+    base.max(reclaim_fee_reserve(known_count, mult))
+}
+/// Multiplier at/below which a reclaim fee fits `free` under the
+/// relief budget (fee <= 0.99*free): mult_needed for dashboards.
+/// None when free is unknown/non-positive.
+pub fn reclaim_mult_needed(free: Option<f64>) -> Option<f64> {
+    free.filter(|b| b.is_finite() && *b > 0.0)
+        .map(|b| 0.99 * b / TIMEOUT_FEE_COEFF)
+}
 pub fn effective_escrow_cap(configured: f64, sdk_path: bool) -> f64 {
     if sdk_path { configured.min(27.0) } else { configured.min(2.5) }
 }
@@ -431,6 +471,31 @@ pub fn reclaim_defer(balance: Option<f64>, mult: Option<f64>, oldest_age_secs: O
         _ => false,
     }
 }
+/// Extreme-multiplier reclaim deferral for below-3 wallets
+/// (repo-owner report §2.2: two reclaim submits at ~0.88 each
+/// burned a low wallet). Below 3.0 free, defer while the
+/// multiplier is extreme (>70x) AND the estimated fee would
+/// exceed 25% of the parked escrow it recovers (fee cap vs
+/// recovered). Unknown parked amount at extreme mult also
+/// defers below-3: never burn most of a small wallet blind.
+/// At/below 70x, or when parked >> fee, reclaim proceeds under
+/// the relief budget (fee <= 0.99*free, see reclaim_native).
+pub fn reclaim_defer_below3(
+    balance: Option<f64>,
+    mult: Option<f64>,
+    parked_known: Option<f64>,
+) -> bool {
+    match (balance, mult) {
+        (Some(b), Some(m)) if b < 3.0 && m > RECLAIM_DEFER_MULT => {
+            let fee_est = TIMEOUT_FEE_COEFF * m;
+            match parked_known {
+                Some(p) if p > 0.0 => fee_est > 0.25 * p,
+                _ => true,
+            }
+        }
+        _ => false,
+    }
+}
 /// Busy thresholds on every path (in_progress>=5 / waiting>=10).
 pub fn miner_busy(in_progress: Option<i64>, waiting: Option<i64>, g: &Guards) -> bool {
     in_progress.map(|v| v >= g.live_pick_max_in_progress).unwrap_or(false)
@@ -486,6 +551,24 @@ impl FailTracker {
     }
     pub fn paused(&self, now: i64) -> bool {
         now < self.paused_until
+    }
+    /// Fee-aware pause (repo-owner report §4.6): a consecutive-
+    /// failure pause must not sleep through a fee dip — the dip
+    /// is exactly the cheap window the pause was waiting for.
+    /// When the fresh fee is at/below the dip threshold, clear
+    /// the pause (and probe state) so this cycle may spend.
+    /// Returns true when a live pause was cleared.
+    pub fn clear_pause_on_dip(&mut self, fee: Option<f64>, now: i64) -> bool {
+        if self.paused(now)
+            && fee.map(|f| f.is_finite() && f > 0.0 && f <= crate::fee::DIP_FEE).unwrap_or(false)
+        {
+            self.paused_until = 0;
+            self.consec = 0;
+            self.probe_pending = false;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -933,6 +1016,40 @@ mod tests {
         t.note(&g(), Outcome::Settled, 1000 + 7200);
         assert_eq!(t.consec, 0);
         assert!(!t.probe_pending);
+    }
+    #[test]
+    #[test]
+    fn reclaim_reserve_all_modes_and_dip_clear() {
+        // nothing parked: bootstrap exempt (reserve 0 from reclaim)
+        assert_eq!(reclaim_fee_reserve(0, Some(100.0)), 0.0);
+        assert_eq!(spend_reserve(0.05, 0, Some(100.0)), 0.05);
+        // parked at 12x: conservative 25x floor -> 0.3754, beats 0.05
+        assert!((reclaim_fee_reserve(2, Some(12.0)) - 0.3754).abs() < 1e-9);
+        assert!((spend_reserve(0.05, 2, Some(12.0)) - 0.3754).abs() < 1e-9);
+        // parked at 33x: 49.5x conservative
+        assert!((reclaim_conservative_mult(Some(33.0)) - 49.5).abs() < 1e-9);
+        // cap at 100x; unknown mult conservative 49x
+        assert_eq!(reclaim_conservative_mult(Some(500.0)), 100.0);
+        assert_eq!(reclaim_conservative_mult(None), 49.0);
+        assert!((spend_reserve(1.2, 1, Some(100.0)) - 1.5016).abs() < 1e-9);
+        // mult needed: 0.0526 free fits fee only below ~3.47x
+        assert!((reclaim_mult_needed(Some(0.0526)).unwrap() - 3.468).abs() < 0.01);
+        assert_eq!(reclaim_mult_needed(Some(0.0)), None);
+        assert_eq!(reclaim_mult_needed(None), None);
+        // below-3 extreme-mult deferral vs recovered
+        assert!(reclaim_defer_below3(Some(1.0), Some(100.0), Some(2.5)), "fee 1.50 > 25% of 2.5");
+        assert!(!reclaim_defer_below3(Some(1.0), Some(100.0), Some(10.0)), "parked >> fee proceeds");
+        assert!(!reclaim_defer_below3(Some(1.0), Some(50.0), Some(0.5)), "not extreme");
+        assert!(!reclaim_defer_below3(Some(5.0), Some(100.0), Some(0.5)), "funded uses reclaim_defer");
+        assert!(reclaim_defer_below3(Some(0.5), Some(100.0), None), "unknown parked, extreme: defer");
+        // pause clears on dip only
+        let mut t = FailTracker { consec: 0, paused_until: 5000, probe_pending: true };
+        assert!(!t.clear_pause_on_dip(Some(0.50), 1000), "no dip, pause holds");
+        assert!(t.paused(1000));
+        assert!(t.clear_pause_on_dip(Some(0.24), 1000), "dip clears");
+        assert!(!t.paused(1000) && !t.probe_pending);
+        let mut t2 = FailTracker { consec: 0, paused_until: 5000, probe_pending: false };
+        assert!(!t2.clear_pause_on_dip(None, 1000), "unknown fee never clears");
     }
     #[test]
     fn path_gating_budgets_and_deferral() {

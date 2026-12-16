@@ -146,29 +146,67 @@ pub fn limits_unreadable_backoff(consecutive_failures: u32) -> Option<i64> {
     }
 }
 /// Per-IP grant cap is 3/day (perClient.ipGrantsPerDay): grant
-/// priority is funded 01/06 + one rotating friend per UTC day;
-/// everyone else shoots slower instead of racing the same IP cap.
-/// Proxy rotation is NOT used to multiply grants — only when the
+/// priority is the funded-sdk-approved agents (own run-loop
+/// FUNDED_SDK_APPROVED=1, discovered — never hardcoded agent
+/// numbers) plus ONE rotating non-approved agent per UTC day,
+/// chosen from the discovered fleet. Fleet-agnostic: works
+/// for 1..N agents, contiguous or not; total priority slots
+/// never exceed the 3/day IP cap (approved list is truncated
+/// to 2 when a rotating slot exists, else 3). Everyone else
+/// shoots slower instead of racing the same IP cap. Proxy
+/// rotation is NOT used to multiply grants — only when the
 /// direct egress is ip-locked (existing decide() rule).
-pub fn priority_friend(day_number: i64) -> u32 {
-    const FRIENDS: [u32; 3] = [7, 8, 10]; // 02/03/04/05/09 removed 17 Dec 2026
-    FRIENDS[day_number.rem_euclid(3) as usize]
+pub fn priority_agents(day_number: i64, approved: &[u32], all: &[u32]) -> Vec<u32> {
+    let mut approved_sorted: Vec<u32> = approved
+        .iter()
+        .copied()
+        .filter(|n| all.contains(n))
+        .collect();
+    approved_sorted.sort_unstable();
+    approved_sorted.dedup();
+    let others: Vec<u32> = all
+        .iter()
+        .copied()
+        .filter(|n| !approved_sorted.contains(n))
+        .collect();
+    let mut out: Vec<u32> = approved_sorted.iter().take(2).copied().collect();
+    if !others.is_empty() {
+        let idx = day_number.rem_euclid(others.len() as i64) as usize;
+        out.push(others[idx]);
+    } else {
+        out.extend(approved_sorted.iter().skip(2).take(1).copied());
+    }
+    out.truncate(3);
+    out
 }
-pub fn faucet_priority(agent_num: u32, day_number: i64) -> bool {
-    agent_num == 1 || agent_num == 6 || agent_num == priority_friend(day_number)
+pub fn faucet_priority(agent_num: u32, day_number: i64, approved: &[u32], all: &[u32]) -> bool {
+    priority_agents(day_number, approved, all).contains(&agent_num)
+}
+/// Priority rank (0-based) for stagger/pacing, None = not priority.
+pub fn faucet_priority_rank(
+    agent_num: u32,
+    day_number: i64,
+    approved: &[u32],
+    all: &[u32],
+) -> Option<usize> {
+    priority_agents(day_number, approved, all)
+        .iter()
+        .position(|n| *n == agent_num)
 }
 /// Minimum seconds between shots per agent when funded: priority
-/// staggered (01 first, then 06, then the day's friend), others
-/// 30 min. When funded:false the caller backs off 5 min fleet-wide.
-pub fn faucet_min_interval_secs(agent_num: u32, day_number: i64) -> i64 {
-    if agent_num == 1 {
-        30
-    } else if agent_num == 6 {
-        45
-    } else if agent_num == priority_friend(day_number) {
-        60
-    } else {
-        1800
+/// staggered by rank (30/45/60s), others 30 min. When
+/// funded:false the caller backs off 5 min fleet-wide.
+pub fn faucet_min_interval_secs(
+    agent_num: u32,
+    day_number: i64,
+    approved: &[u32],
+    all: &[u32],
+) -> i64 {
+    match faucet_priority_rank(agent_num, day_number, approved, all) {
+        Some(0) => 30,
+        Some(1) => 45,
+        Some(_) => 60,
+        None => 1800,
     }
 }
 
@@ -966,18 +1004,28 @@ mod tests {
         assert_eq!(limits_unreadable_backoff(2), None);
         assert_eq!(limits_unreadable_backoff(3), Some(300));
         assert_eq!(limits_unreadable_backoff(9), Some(300));
-        // exactly 3 priority agents/day (per-IP cap): 01, 06, 1 friend
+        // exactly 3 priority agents/day (per-IP cap): approved
+        // agents + 1 rotating other, fleet-agnostic (no hardcodes)
+        let all10: Vec<u32> = (1..=10).collect();
+        let approved = vec![1, 6];
         for day in 0..16i64 {
-            let pri: Vec<u32> = (1..=10).filter(|n| faucet_priority(*n, day)).collect();
+            let pri = priority_agents(day, &approved, &all10);
             assert_eq!(pri.len(), 3, "day {day}");
             assert!(pri.contains(&1) && pri.contains(&6));
         }
-        assert_ne!(priority_friend(0), priority_friend(1), "friend rotates");
-        assert_eq!(faucet_min_interval_secs(1, 0), 30);
-        assert_eq!(faucet_min_interval_secs(6, 0), 45);
-        assert_eq!(faucet_min_interval_secs(priority_friend(0), 0), 60);
-        let other = (2..=10).find(|n| !faucet_priority(*n, 0)).unwrap();
-        assert_eq!(faucet_min_interval_secs(other, 0), 1800);
+        assert_ne!(priority_agents(0, &approved, &all10)[2], priority_agents(1, &approved, &all10)[2], "rotating slot rotates");
+        assert_eq!(faucet_min_interval_secs(1, 0, &approved, &all10), 30);
+        assert_eq!(faucet_min_interval_secs(6, 0, &approved, &all10), 45);
+        assert_eq!(faucet_min_interval_secs(priority_agents(0, &approved, &all10)[2], 0, &approved, &all10), 60);
+        let other = (1..=10).find(|n| !faucet_priority(*n, 0, &approved, &all10)).unwrap();
+        assert_eq!(faucet_min_interval_secs(other, 0, &approved, &all10), 1800);
+        // 5-agent and 7-agent fleets: same rule, no phantom numbers
+        let all5 = vec![1, 6, 7, 8, 10];
+        assert_eq!(priority_agents(0, &approved, &all5).len(), 3);
+        let all7: Vec<u32> = (1..=7).collect();
+        assert_eq!(priority_agents(0, &[1], &all7).len(), 2, "1 approved + 1 rotating");
+        assert_eq!(priority_agents(0, &[], &all7).len(), 1, "no approved: rotating only");
+        assert_eq!(priority_agents(0, &[1, 2, 3, 4], &all7).len(), 3, "IP cap truncates");
         // terminal 403 hard backoff; reusable 403 keeps retry pace
         let o = outcome(403, json!({"reason":"forbidden_terminal","retryAfterSeconds":60}));
         assert!(!o.reusable);
@@ -1011,8 +1059,9 @@ mod tests {
         assert_eq!(IP_GRANTS_PER_DAY, 3);
         assert_eq!(IP_RANGE_GRANTS_PER_DAY, 20);
         // Claim queue stays <=3/egress/day: exactly 3 priority agents.
+        let all10: Vec<u32> = (1..=10).collect();
         for day in 0..8i64 {
-            assert_eq!((1..=10).filter(|n| faucet_priority(*n, day)).count(), 3);
+            assert_eq!(priority_agents(day, &[1, 6], &all10).len(), 3);
         }
     }
 }

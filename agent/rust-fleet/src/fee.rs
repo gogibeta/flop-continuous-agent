@@ -213,10 +213,10 @@ pub const TRIGGER_COOLDOWN: i64 = 1800;
 // LOW_ORDER removed 17 Dec 2026 (wallet lifecycle modes): the
 // sniper wakes EVERY dip-queue agent (balance_mode.json), not a
 // fixed 04/08/07/10 list that excluded escrow-locked friends.
-/// Reclaim-wake order: escrow-locked below-1 agents first, then
-/// the rest of the below-1 class, funded last (bal<1 gate in the
-/// sniper excludes funded anyway). All 10 covered (16 Dec 2026).
-pub const RECLAIM_ORDER: [&str; 5] = ["07", "08", "10", "01", "06"];
+/// Reclaim-wake order is computed from the discovered fleet
+/// in ops::reclaim_wake_order (below-1 escrow-locked first,
+/// lowest balance first) — no hardcoded agent numbers
+/// (repo-owner report: operator lists must not upstream).
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SniperEval {
@@ -291,12 +291,13 @@ pub fn sustained_2of3(hist: &[Option<f64>], pred: impl Fn(f64) -> bool) -> bool 
         .count()
         >= 2
 }
-/// Reclaim wake threshold: min(0.85*balance/0.015016, 5.5). No lower
-/// clamp (15 Dec fix): the old 3.5 floor woke agents whose timeout
-/// fee at 3.5x already exceeded the 0.85*balance reclaim budget —
-/// a wasted wake that could only refuse.
+/// Reclaim wake threshold: min(0.99*balance/0.015016, 5.5),
+/// matching the relief budget fee <= 0.99*free when parked
+/// escrow >> fee (17 Dec repo-owner fixes). No lower clamp
+/// (15 Dec fix): a floor would wake agents whose timeout fee
+/// already exceeds the reclaim budget — a wasted wake.
 pub fn reclaim_threshold(balance: f64) -> f64 {
-    (0.85 * balance / 0.015016).min(5.5)
+    (0.99 * balance / 0.015016).min(5.5)
 }
 
 #[cfg(test)]
@@ -402,8 +403,8 @@ mod tests {
         assert!(!sniper_evaluate(Some(&mf3), Some(0.085), 10).ok);
         assert!(sustained_2of3(&[Some(0.2), None, Some(0.24)], |f| f <= DIP_FEE));
         assert!(!sustained_2of3(&[Some(0.2), None, Some(0.3)], |f| f <= DIP_FEE));
-        assert!((reclaim_threshold(0.08) - 4.5285).abs() < 0.001);
+        assert!((reclaim_threshold(0.08) - 5.274).abs() < 0.001);
         assert_eq!(reclaim_threshold(10.0), 5.5);
-        assert!((reclaim_threshold(0.01) - 0.566).abs() < 0.001); // no floor clamp
+        assert!((reclaim_threshold(0.01) - 0.659).abs() < 0.001); // no floor clamp
     }
 }

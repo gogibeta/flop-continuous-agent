@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# ONE-COMMAND ROLLBACK: stop Rust fleet, restart shell tmux fleet.
+# ONE-COMMAND ROLLBACK (legacy shell loops; dashboard stays the
+# Rust login server — the old serve-dashboard-auth.py is retired):
+# stop Rust fleet, restart shell tmux fleet for EXISTING agent dirs.
 # State files are format-compatible; shell resumes from Rust-written state.
 # Never run while a session is settling if avoidable (check fee/logs first).
 set -u
@@ -18,11 +20,13 @@ ensure() { tmux has-session -t "=$1" 2>/dev/null || tmux new-session -d -s "$1" 
 ensure flop-fee-sniper "cd /opt/flop-agent && bash fee-sniper.sh >> logs/fee-sniper-\$(date -u +%F).log 2>&1"
 ensure flop-loop "cd /opt/flop-agent && bash run-loop.sh --daemon >> logs/loop-\$(date -u +%F).log 2>&1"
 ensure flop-faucet "cd /opt/flop-agent && bash faucet-loop.sh >> logs/faucet-loop-\$(date -u +%F).log 2>&1"
-ensure flop-dash "cd /opt/flop-agent && python3 serve-dashboard-auth.py 8080 127.0.0.1 dashboard"
-ensure flop-dash-pub "cd /opt/flop-agent && python3 serve-dashboard-auth.py 27117 0.0.0.0 dashboard"
-for N in 02 03 04 05 06 07 08 09 10; do
-  ensure "flop-loop-$N" "cd /opt/flop-agent-$N && bash run-loop.sh --daemon >> logs/loop-\$(date -u +%F).log 2>&1"
-  ensure "flop-faucet-$N" "cd /opt/flop-agent-$N && bash faucet-loop.sh >> logs/faucet-loop-\$(date -u +%F).log 2>&1"
+ensure flop-dash "cd /opt/flop-agent && /opt/flop-rust/flop-fleetd dashboard --root /opt --port ${DASHBOARD_PORT:-8080} --bind 127.0.0.1 >> logs/dashboard.log 2>&1"
+ensure flop-dash-pub "cd /opt/flop-agent && /opt/flop-rust/flop-fleetd dashboard --root /opt --port ${DASHBOARD_PUBLIC_PORT:-27117} --bind 0.0.0.0 >> logs/dashboard-pub.log 2>&1"
+for D in /opt/flop-agent-*; do
+  [ -d "$D" ] || continue
+  N="${D##*-}"
+  ensure "flop-loop-$N" "cd $D && bash run-loop.sh --daemon >> logs/loop-\$(date -u +%F).log 2>&1"
+  ensure "flop-faucet-$N" "cd $D && bash faucet-loop.sh >> logs/faucet-loop-\$(date -u +%F).log 2>&1"
 done
 ensure flop-watchdog "bash /opt/flop-agent/watchdog.sh 2>&1 | tee -a /opt/flop-agent/logs/watchdog.log"
 sleep 3

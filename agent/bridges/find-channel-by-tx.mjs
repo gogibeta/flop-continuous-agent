@@ -31,8 +31,8 @@ function identityAddress() {
     return fs.readFileSync(BASE + '/keys/.identity', 'utf8').split(/\r?\n/)[0].trim();
   } catch { return ''; }
 }
-const ADDR = process.argv[3] || process.env.FLOP_ADDR || identityAddress() ||
-  'YOUR_WALLET_ADDRESS';
+const ADDR = process.argv[3] || process.env.FLOP_ADDR || process.env.AGENT || identityAddress() || '';
+if (!ADDR) { console.log('ERROR: no agent address (argv, FLOP_ADDR/AGENT env, or keys/.identity)'); process.exit(2); }
 const modPath = BASE + '/claim-deps/node_modules';
 const { ApiPromise, WsProvider } = await import(modPath + '/@polkadot/api/index.js');
 // WS connect can stall indefinitely (same class of stall that wedged the
@@ -40,10 +40,10 @@ const { ApiPromise, WsProvider } = await import(modPath + '/@polkadot/api/index.
 // instead of hanging with no output. The loop wraps its reclaim call in
 // `timeout 180` for the same reason; this tool has no caller timeout.
 // Chain RPC: the network's own wss://testnet.flop.network 429s
-// ("Too many connections") from wowo's shared Altare egress IP
-// PLACE_YOUR_EGRESS_IP_HERE — verified 10 Dec 2026, and the SDK retries a 429
+// ("Too many connections") from a shared egress IP
+// and the SDK retries a 429
 // forever, so the call hangs instead of failing. PublicNode's public
-// testnet RPC works from wowo (WS open 0.11s, 27 peers).
+// testnet RPC is the default (WS open 0.11s, 27 peers).
 // Override with FLOP_RPC_URL.
 const RPC_URL = process.env.FLOP_RPC_URL || 'wss://flop-testnet-rpc.publicnode.com';
 let api = null;
