@@ -113,3 +113,43 @@ the refill-unlock gate), 3-fail 30-min pause, miner blacklist,
 capacity gate, max 5 concurrent sessions fleet-wide, faucet pace
 >=30s. The daemon hard-refuses attempts >24, per-agent escrow
 cap >5, CLI fee cap >1.0, SDK fee cap >1.25, SDK ceiling >100x.
+
+## Wallet lifecycle threshold modes (17 Dec 2026)
+
+`BalanceMode` is resolved **once per agent cycle** from the mode
+balance (free balance + known locked escrow) and persisted to
+`state/balance_mode.json`; spend, scan, sniper and dashboard all
+read that one resolution. Unknown locked-escrow amounts freeze
+downgrades (the true balance may be higher); the funded-sdk
+hard-off below 3.0 always fires. `refill_unlocked` keeps its
+current graduated behaviour, named explicitly in the mode logic:
+low-balance bootstrap sizing turns off and the faucet refill is
+claimable.
+
+| Mode | Enter | Exit | Effective caps |
+|---|---|---|---|
+| `dip-queue` | mode balance < 0.90 | >= 1.10 | escrow <=2.5, fee <=1.0, refuse >=49x; fee-dip sniper wakes **all** dip-queue agents |
+| `bootstrap` | 0.90-3.0 | <0.90 or >=3.0 | 0.5 floor / 0.6 prefer sizing, CLI, cap 2.5, fee 1.0, refuse >=49x |
+| `funded-cli` | >= 3.0 | < 2.60 | cap 2.5, fee 1.0, refuse >=49x |
+| `funded-sdk` | >= 3.0 **and** `FUNDED_SDK_APPROVED=1` in the agent's own `run-loop.sh` **and** `state/session_open_mode=sdk` | hard-off below 3.0 exactly | cap <=5, fee <=1.25, ceiling <=100x — only in this mode |
+
+Balance alone never grants funded-sdk: a friend at 50 FLOP with
+approved=0 stays `funded-cli` forever until a human approves.
+Approval defaults to 0 (`AGENT_NN_FUNDED_SDK_APPROVED` in `.env`);
+the live fleet sets it only for agent-01/06. A daemon-process
+`FLOP_SESSION_MODE`/`FUNDED_SDK_APPROVED` can no longer leak into
+every agent — both are read from each agent's own `run-loop.sh`
+only. Dashboard/status show mode, effective caps and next
+threshold per agent.
+
+Onboarding: a fresh **generated** wallet gets
+`onboarding_stage=starter`; its first session is bootstrap-sized
+(0.5/0.6, CLI) until first settle, then auto mode by balance.
+Imported/existing wallets are `graduated`.
+
+**Rule verdict — keep stuck wallets.** Never delete or replace a
+wallet/keystore: the starter grant (5 FLOP) is first-time
+zero-balance only, and common-control grouping makes rotation a
+rules risk. Replacement is archive-only (old wallet kept,
+read-only) and requires **written FLOP Labs OK + the wallet
+owner's consent** first. No transfers between fleet wallets.

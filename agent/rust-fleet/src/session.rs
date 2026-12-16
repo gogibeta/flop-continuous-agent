@@ -28,16 +28,29 @@ pub struct SessionRequest {
 /// flag file wins over env FLOP_SESSION_MODE, default cli — same
 /// flag-flip rollback pattern as faucet_native_mode. Only the exact
 /// value "sdk" enables the SDK-direct bridge; anything else is CLI.
+/// Since 17 Dec 2026 agent.env FLOP_SESSION_MODE can only come from
+/// the agent's own run-loop.sh (config.rs strips the daemon process
+/// env value — it previously leaked to all 10 agents), and sdk mode
+/// alone is not enough: funded-sdk also needs FUNDED_SDK_APPROVED=1
+/// in the same run-loop.sh (balance_mode::resolve).
 pub fn resolve_session_sdk(flag: Option<&str>, env: Option<&str>) -> bool {
     let v = flag.map(|s| s.trim()).filter(|s| !s.is_empty())
         .or_else(|| env.map(|s| s.trim()).filter(|s| !s.is_empty()));
     v == Some("sdk")
 }
-/// SDK path eligibility: funded only. Balance >= bootstrap threshold
-/// (3.0) and not low-balance-eligible; below-2/bootstrap agents always
-/// stay on the CLI path with the 49x gate, whatever the flag says.
-pub fn sdk_path_eligible(sdk_mode: bool, balance: f64, low: bool, bootstrap_below: f64) -> bool {
-    sdk_mode && !low && balance >= bootstrap_below
+/// SDK path eligibility (defense-in-depth mirror of
+/// balance_mode::resolve funded-sdk): approved in own run-loop.sh
+/// AND session sdk mode AND balance >= 3.0 AND not low/starter.
+/// Balance alone never grants SDK — a 50-FLOP friend with
+/// approved=false stays CLI. Hard-off below 3.0 exactly.
+pub fn sdk_path_eligible(
+    approved: bool,
+    sdk_mode: bool,
+    balance: f64,
+    low: bool,
+    bootstrap_below: f64,
+) -> bool {
+    approved && sdk_mode && !low && balance >= bootstrap_below
 }
 
 pub fn classify_error(stderr: &str, channel: &str) -> &'static str {
@@ -371,11 +384,12 @@ mod tests {
         assert!(resolve_session_sdk(None, Some("sdk")));
         assert!(!resolve_session_sdk(None, None), "default cli");
         assert!(!resolve_session_sdk(Some("SDK"), None), "exact value only");
-        assert!(sdk_path_eligible(true, 74.58, false, 3.0));
-        assert!(sdk_path_eligible(true, 3.0, false, 3.0));
-        assert!(!sdk_path_eligible(true, 2.99, false, 3.0), "below-2/bootstrap never SDK");
-        assert!(!sdk_path_eligible(true, 0.85, true, 3.0), "low-balance never SDK");
-        assert!(!sdk_path_eligible(false, 74.58, false, 3.0));
+        assert!(sdk_path_eligible(true, true, 74.58, false, 3.0));
+        assert!(sdk_path_eligible(true, true, 3.0, false, 3.0));
+        assert!(!sdk_path_eligible(true, true, 2.999999, false, 3.0), "hard-off below 3.0 exactly");
+        assert!(!sdk_path_eligible(true, true, 0.85, true, 3.0), "low-balance never SDK");
+        assert!(!sdk_path_eligible(true, false, 74.58, false, 3.0));
+        assert!(!sdk_path_eligible(false, true, 50.0, false, 3.0), "friend bal50 approved=0 never SDK");
         assert_eq!(
             classify_error("direct session open refused: chain fee multiplier 99.9x exceeds ceiling 85x", ""),
             "fee_ceiling"

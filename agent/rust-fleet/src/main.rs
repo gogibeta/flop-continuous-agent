@@ -2,6 +2,7 @@
 //! Default-safe: staging/dry-run/no-spend unless explicitly confirmed.
 //! Live spend requires --confirm-spend AND env CONFIRM_SPEND=yes AND a
 //! non-staging root. Never in tests.
+mod balance_mode;
 mod candidates;
 mod config;
 mod dashboard;
@@ -38,6 +39,7 @@ fn usage() -> &'static str {
        reclaim --agent N   reclaim scan (--dry-run default; --live per state/reclaim_native_mode node|shadow|native)\n\
        reclaim --hourly    hourly scan+reclaim all agents once (watchdog parity)\n\
        self-test           config/guard check, no network, no spend\n\
+       mode-check          pure BalanceMode resolve (no writes): --balance X [--locked Y|--locked-unknown] [--prev MODE] [--approved] [--session-sdk]\n\
        simulate            staging simulation: 10 agents vs fixtures, latency/CPU/RSS\n\
        cpu-bench           guard/candidate hot-loop benchmark\n\
      Options:\n\
@@ -66,6 +68,12 @@ struct Args {
     interval: Option<u64>,
     cycles: Option<u64>,
     once: bool,
+    balance: Option<f64>,
+    locked: f64,
+    locked_unknown: bool,
+    prev_mode: Option<String>,
+    approved: bool,
+    session_sdk: bool,
     execute: bool,
     live: bool,
     hourly: bool,
@@ -81,6 +89,12 @@ fn parse_args() -> Args {
             "--no-spend" => a.no_spend = true,
             "--confirm-spend" => a.confirm_spend = true,
             "--once" => a.once = true,
+            "--balance" => { i += 1; a.balance = argv.get(i).and_then(|v| v.parse().ok()); }
+            "--locked" => { i += 1; a.locked = argv.get(i).and_then(|v| v.parse().ok()).unwrap_or(0.0); }
+            "--locked-unknown" => a.locked_unknown = true,
+            "--prev" => { i += 1; a.prev_mode = argv.get(i).cloned(); }
+            "--approved" => a.approved = true,
+            "--session-sdk" => a.session_sdk = true,
             "--execute" => a.execute = true,
             "--live" => a.live = true,
             "--hourly" => a.hourly = true,
@@ -212,13 +226,14 @@ fn self_test(cfg: &FleetConfig) -> i32 {
             a.low_balance_enabled
         );
         println!(
-            "    caps: escrow_cli={} escrow_sdk={} fee_cli={} fee_sdk={} ceiling_cli=>={}x ceiling_sdk=>{}x (per-agent run-loop; sdk caps effective funded-only)",
+            "    caps: escrow_cli={} escrow_sdk={} fee_cli={} fee_sdk={} ceiling_cli=>={}x ceiling_sdk=>{}x (per-agent own run-loop only; sdk caps effective funded-sdk mode only) funded_sdk_approved={}",
             guards::effective_escrow_cap(a.escrow_cap, false),
             guards::effective_escrow_cap(a.escrow_cap, true),
             g.fee_max.min(1.0),
             a.sdk_fee_max,
             g.ceiling_mult_refuse,
-            a.sdk_ceiling_mult
+            a.sdk_ceiling_mult,
+            a.funded_sdk_approved
         );
         for e in cfg.guards_for(a).validate() {
             println!("  GUARD ERROR {}: {}", a.label(), e);
@@ -287,6 +302,11 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     assert!(!guards::catalog_allowed(Some(100.0), 2));
     assert!(!guards::force_allowed(Some(100.0)));
     assert!(guards::high_mult_budget_exhausted(Some(100.0), 8));
+    // Wallet lifecycle modes (17 Dec 2026) spot checks.
+    assert_eq!(balance_mode::resolve(None, Some(50.0), 0.0, false, false, true).mode, balance_mode::BalanceMode::FundedCli, "friend bal50 approved=0 never SDK");
+    assert_eq!(balance_mode::resolve(Some(balance_mode::BalanceMode::FundedSdk), Some(2.999999), 0.0, false, true, true).mode, balance_mode::BalanceMode::Bootstrap, "sdk hard-off below 3.0");
+    assert_eq!(balance_mode::resolve(Some(balance_mode::BalanceMode::DipQueue), Some(1.10), 0.0, false, false, false).mode, balance_mode::BalanceMode::Bootstrap);
+    println!("  lifecycle17dec: dip-queue <0.90 enter / >=1.10 exit, bootstrap 0.90-3.0, funded-cli >=3.0 exit <2.60, funded-sdk >=3.0+approved(own run-loop)+session sdk hard-off <3.0; caps sdk-only escrow<=5 fee<=1.25 ceil<=100x else 2.5/1.0/49x; sniper wakes all dip-queue; starter onboarding bootstrap-sized until first settle; stuck wallets kept (no replacement)");
     println!("  guard math spot checks: ok");
     println!("self-test {}", if ok { "PASS" } else { "FAIL" });
     if ok {
@@ -504,6 +524,13 @@ fn main() {
     let args = parse_args();
     let code = match args.cmd.as_str() {
         "self-test" | "config-check" => self_test(&build_config(&args)),
+        "mode-check" => {
+            let prev = args.prev_mode.as_deref().and_then(balance_mode::BalanceMode::parse);
+            let r = balance_mode::resolve(prev, args.balance, args.locked, args.locked_unknown, args.approved, args.session_sdk);
+            let v = balance_mode::resolution_json(&r, args.approved, args.session_sdk, false, "graduated", 5.0, 1.25, 100.0, util::now_epoch());
+            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            0
+        }
         "simulate" => simulate(&args),
         "cpu-bench" => cpu_bench(),
         "once" => {

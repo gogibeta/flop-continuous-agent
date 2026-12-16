@@ -201,6 +201,12 @@ pub struct AgentConfig {
     /// friends and low-balance keep fee 1.0 / >=49x refusal.
     pub sdk_fee_max: f64,
     pub sdk_ceiling_mult: f64,
+    /// FUNDED_SDK_APPROVED=1 in this agent's OWN run-loop.sh only
+    /// (17 Dec 2026 wallet lifecycle modes). Default 0. Balance
+    /// alone never grants funded-sdk (cap<=5/fee<=1.25/<=100x);
+    /// a human sets this per agent (live: agent-01/06 only).
+    /// Process env can never set it (anti-leak, like the caps).
+    pub funded_sdk_approved: bool,
     pub env: BTreeMap<String, String>,
 }
 impl AgentConfig {
@@ -361,9 +367,38 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| *v > 0.0 && *v <= 100.0)
         .unwrap_or(85.0);
-    // Process env wins over run-loop exports, as in shell.
+    // Funded-SDK approval: own run-loop.sh only, exact "1".
+    let funded_sdk_approved = run_loop_env
+        .get("FUNDED_SDK_APPROVED")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    // Process env wins over run-loop exports, as in shell — EXCEPT
+    // the per-agent privilege keys, which are run-loop-only. Before
+    // 17 Dec 2026 a daemon-process FLOP_SESSION_MODE=sdk leaked
+    // into every agent's env (session_sdk_mode read agent.env), so
+    // one export could put all 10 wallets on the SDK bridge; the
+    // caps had the same shape and were already read pre-merge.
+    // Protected keys are restored from run-loop (or removed) after
+    // the merge so agent.env can never carry a leaked value.
+    const PROTECTED: [&str; 5] = [
+        "FLOP_SESSION_MODE",
+        "FUNDED_SDK_APPROVED",
+        "SPEND_MAX_ESCROW_FLOP",
+        "SDK_FEE_MAX_FLOP",
+        "SDK_MAX_MULT",
+    ];
     for (k, v) in process_env {
         env.insert(k.clone(), v.clone());
+    }
+    for k in PROTECTED {
+        match run_loop_env.get(k) {
+            Some(v) => {
+                env.insert(k.to_string(), v.clone());
+            }
+            None => {
+                env.remove(k);
+            }
+        }
     }
     let identity = crate::util::read_trim(&base_dir.join("keys/.identity"));
     let mut id_lines = identity.lines();
@@ -424,6 +459,7 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
         escrow_cap,
         sdk_fee_max,
         sdk_ceiling_mult,
+        funded_sdk_approved,
         env,
     }
 }
@@ -528,6 +564,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
+    fn funded_sdk_approved_and_session_mode_never_leak_from_process_env() {
+        let root = std::env::temp_dir().join(format!("flop-approved-test-{}", std::process::id()));
+        // agent-01 approved in own run-loop; agent-02 (friend) not.
+        for (num, extra) in [(1u32, "export FUNDED_SDK_APPROVED=1\nexport FLOP_SESSION_MODE=sdk\n"), (2, "")] {
+            let dir = FleetConfig::agent_dir(&root, num);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("run-loop.sh"), format!("export SPEND_MAX_ESCROW_FLOP=2.5\n{}", extra)).unwrap();
+        }
+        // Daemon process env trying to approve + sdk-mode everyone.
+        let mut proc = BTreeMap::new();
+        proc.insert("FUNDED_SDK_APPROVED".to_string(), "1".to_string());
+        proc.insert("FLOP_SESSION_MODE".to_string(), "sdk".to_string());
+        let a1 = discover_agent(&root, 1, &proc);
+        assert!(a1.funded_sdk_approved, "own run-loop approval honoured");
+        assert_eq!(a1.env.get("FLOP_SESSION_MODE").map(|s| s.as_str()), Some("sdk"));
+        let a2 = discover_agent(&root, 2, &proc);
+        assert!(!a2.funded_sdk_approved, "process env cannot approve a friend");
+        assert!(!a2.env.contains_key("FLOP_SESSION_MODE"), "process env session mode must not leak");
+        assert!(!a2.env.contains_key("FUNDED_SDK_APPROVED"), "process env approval must not leak");
+        let a3 = discover_agent(&root, 3, &proc);
+        assert!(!a3.funded_sdk_approved, "missing run-loop defaults approved=0");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
     fn fleet_address_excluded_as_miner() {
         let mk = |num: u32, address: &str| AgentConfig {
             num,
@@ -540,6 +600,7 @@ mod tests {
             escrow_cap: 2.5,
             sdk_fee_max: 1.0,
             sdk_ceiling_mult: 85.0,
+            funded_sdk_approved: false,
             env: BTreeMap::new(),
         };
         let c = FleetConfig {

@@ -78,6 +78,16 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
                 a["next_claim"] = json!(st.get("next_faucet_window_utc").and_then(|v| v.as_str()).unwrap_or(""));
                 a["last_spend"] = json!(truncate(st.get("last_spend_decision").and_then(|v| v.as_str()).unwrap_or(""), 140));
                 a["next_action"] = json!(st.get("mintfleet_next_action").and_then(|v| v.as_str()).unwrap_or(""));
+                // Wallet lifecycle mode + effective caps (17 Dec 2026)
+                a["balance_mode"] = json!(st.get("balance_mode").and_then(|v| v.as_str()).unwrap_or("unknown"));
+                a["mode_balance"] = st.get("mode_balance_flop").cloned().unwrap_or(json!(null));
+                a["funded_sdk_approved"] = st.get("funded_sdk_approved").cloned().unwrap_or(json!(false));
+                a["onboarding_stage"] = json!(st.get("onboarding_stage").and_then(|v| v.as_str()).unwrap_or("graduated"));
+                a["effective_escrow_cap"] = st.get("effective_escrow_cap_flop").cloned().unwrap_or(json!(null));
+                a["effective_fee_max"] = st.get("effective_fee_max_flop").cloned().unwrap_or(json!(null));
+                a["effective_ceiling_mult"] = st.get("effective_ceiling_mult").cloned().unwrap_or(json!(null));
+                a["next_threshold"] = json!(st.get("next_threshold").and_then(|v| v.as_str()).unwrap_or(""));
+                a["next_threshold_flop"] = st.get("next_threshold_flop").cloned().unwrap_or(json!(null));
                 a["generated_utc"] = json!(st.get("generated_utc").and_then(|v| v.as_str()).unwrap_or(""));
                 let age = crate::util::file_age_secs(&sp, now);
                 a["age_secs"] = json!(age);
@@ -282,18 +292,25 @@ pub fn render_index(cfg: &DashboardConfig, now: i64) -> String {
         let num = a["num"].as_str().unwrap_or("");
         tabs.push_str(&format!("<button data-tab=\"agent-{}\">Agent {}</button>", num, num));
         rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             esc(num),
             if a["up"].as_bool().unwrap_or(false) { "up" } else { "down" },
             a["balance"],
             a["vouchers"],
+            esc(a["balance_mode"].as_str().unwrap_or("unknown")),
             esc(a["last_spend"].as_str().unwrap_or(""))
         ));
         panels.push_str(&format!(
-            "<section id=\"tab-agent-{}\" hidden><h2>Agent {}</h2><p>Address: <code>{}</code></p><p>Balance: {} FLOP · Vouchers: {}</p><p>Faucet: {}</p><p>Last spend: {}</p><p>Next: {}</p></section>",
+            "<section id=\"tab-agent-{}\" hidden><h2>Agent {}</h2><p>Address: <code>{}</code></p><p>Balance: {} FLOP · Vouchers: {}</p><p>Mode: {} (mode balance {} FLOP, onboarding {}, funded-sdk approved {}) · effective caps escrow {} / fee {} / ceiling {}x · next threshold: {}</p><p>Faucet: {}</p><p>Last spend: {}</p><p>Next: {}</p></section>",
             num, num,
             esc(a["address"].as_str().unwrap_or("")),
             a["balance"], a["vouchers"],
+            esc(a["balance_mode"].as_str().unwrap_or("unknown")),
+            a["mode_balance"],
+            esc(a["onboarding_stage"].as_str().unwrap_or("graduated")),
+            a["funded_sdk_approved"],
+            a["effective_escrow_cap"], a["effective_fee_max"], a["effective_ceiling_mult"],
+            esc(a["next_threshold"].as_str().unwrap_or("")),
             esc(a["faucet"].as_str().unwrap_or("")),
             esc(a["last_spend"].as_str().unwrap_or("")),
             esc(a["next_action"].as_str().unwrap_or("")),
@@ -303,7 +320,7 @@ pub fn render_index(cfg: &DashboardConfig, now: i64) -> String {
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>FLOP fleet</title></head><body>\
 <h1>FLOP fleet (rust-fleetd)</h1><nav>{}</nav>\
 <section id=\"tab-fleet\"><p>{}/{} up · total balance {} FLOP · total vouchers {}</p>\
-<table><tr><th>Agent</th><th>State</th><th>Balance</th><th>Vouchers</th><th>Last spend</th></tr>{}</table></section>\
+<table><tr><th>Agent</th><th>State</th><th>Balance</th><th>Vouchers</th><th>Mode</th><th>Last spend</th></tr>{}</table></section>\
 {}<script>document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{{document.querySelectorAll('section').forEach(s=>s.hidden=true);document.getElementById('tab-'+b.dataset.tab).hidden=false;}});</script></body></html>",
         tabs, fleet["up"], fleet["total"], fleet["total_balance"], fleet["total_vouchers"], rows, panels
     )
