@@ -38,7 +38,8 @@
 //! timeout; PendingAck past ack_deadline -> expire_force_open;
 //! Settling past challenge_end -> finalize; Closed -> drop), fee
 //! quoted on the exact signed bytes via payment_queryInfo, cumulative
-//! budget min(1.0, 0.85*free) incl. dispatch-error fees, balance
+//! budget (below-3: min(1.0, 0.85*free); funded >=3: timeout-scaled
+//! reserve cap, see budget_cap) incl. dispatch-error fees, balance
 //! unknown refuses, max 3 submits/run, dedup vs reclaimed_channels,
 //! submitted_unknown <1h no-resubmit, merge-on-write state files.
 //! submitted_unknown (+tx hash, nonce, era expiry, pre-state) is
@@ -563,12 +564,40 @@ pub fn decide(ch: &Channel, our_pubkey: &[u8; 32], head: u64) -> Decision {
     }
 }
 
-/// Cumulative fee budget: min(1.0, 0.85*free), dispatch-error fees
-/// included by the caller in fees_spent. Unknown balance refuses.
+/// Cumulative reclaim fee budget cap (16 Dec 2026 fix, MISTAKES
+/// #69): the old flat min(1.0, 0.85*free) made automatic refund
+/// impossible for funded agents at high multiplier — agent-06 sat
+/// on a stranded channel at 100x with quoted timeout fee 1.35
+/// refused by the 1.0 cap, while the spend reserve already scaled
+/// to cover exactly this fee. Funded (free>=3): cap =
+/// min(0.85*free, max(1.2, 0.015016*mult)) — the same
+/// timeout-scaled reserve the open path holds back (1.5016 at
+/// 100x), never above it. Below-3 / below-1: unchanged
+/// min(1.0, 0.85*free), so a ~0.08 wallet still only reclaims at
+/// its affordable dip (fee <=0.85*balance, threshold
+/// 0.85*bal/0.015016 x). No subsidy: each agent pays its own fee.
+pub fn budget_cap(free: f64, mult: Option<f64>) -> f64 {
+    if free >= 3.0 {
+        let scaled = (0.015016 * mult.unwrap_or(0.0)).max(1.2);
+        scaled.min(free * 0.85)
+    } else {
+        1.0f64.min(free * 0.85)
+    }
+}
+/// Cumulative fee budget check, dispatch-error fees included by
+/// the caller in fees_spent. Unknown balance refuses.
 pub fn budget_ok(fees_spent: f64, fee_flop: f64, free_flop: Option<f64>) -> bool {
+    budget_ok_mult(fees_spent, fee_flop, free_flop, None)
+}
+pub fn budget_ok_mult(
+    fees_spent: f64,
+    fee_flop: f64,
+    free_flop: Option<f64>,
+    mult: Option<f64>,
+) -> bool {
     match free_flop {
         Some(free) if fee_flop > 0.0 && fee_flop.is_finite() => {
-            fees_spent + fee_flop <= 1.0f64.min(free * 0.85)
+            fees_spent + fee_flop <= budget_cap(free, mult)
         }
         _ => false,
     }
@@ -1324,7 +1353,7 @@ pub fn run_reclaim_native(
             }
         };
         constructions += 1;
-        let budget = fee_flop.map(|f| budget_ok(fees_spent, f, free_flop));
+        let budget = fee_flop.map(|f| budget_ok_mult(fees_spent, f, free_flop, chain.mult));
         if shadow {
             let row = json!({
                 "ts": iso_utc(now), "channel": id, "action": "shadow-construct",
@@ -1355,9 +1384,10 @@ pub fn run_reclaim_native(
             kept.push(entry.clone());
             continue;
         };
-        if !budget_ok(fees_spent, fee, free_flop) {
+        if !budget_ok_mult(fees_spent, fee, free_flop, chain.mult) {
             lines.push(format!(
-                "reclaim-native: skip {id} waiting for fee dip: fee={fee:.6} cumulative budget min(1, 0.85 x free={}) multiplier={}",
+                "reclaim-native: skip {id} waiting for fee dip: fee={fee:.6} cumulative budget cap={:.6} (free={}) multiplier={}",
+                free_flop.map(|f| budget_cap(f, chain.mult)).unwrap_or(0.0),
                 free_flop
                     .map(|f| format!("{f:.6}"))
                     .unwrap_or_else(|| "unknown".into()),
@@ -1782,14 +1812,27 @@ mod tests {
             decide(&synth_channel(ChannelState::Open, [8u8; 32]), &me, 9999),
             Decision::Skip(_)
         ));
-        // budget min(1, 0.85*free), cumulative incl dispatch errors
+        // below-3 budget min(1, 0.85*free), cumulative incl dispatch errors
         assert!(budget_ok(0.0, 0.068, Some(0.08)));
         assert!(!budget_ok(0.0, 0.069, Some(0.08)));
         assert!(!budget_ok(0.05, 0.02, Some(0.08)));
-        assert!(budget_ok(0.9, 0.1, Some(100.0)));
-        assert!(!budget_ok(0.9, 0.11, Some(100.0)));
         assert!(!budget_ok(0.0, 0.01, None));
         assert!(!budget_ok(0.0, 0.0, Some(1.0)));
+        // Funded budget (16 Dec): timeout-scaled reserve cap.
+        // agent-06 live case: free 44.05, 100x, quoted fee 1.35 -> ok.
+        assert!((budget_cap(44.055340, Some(100.0)) - 1.5016).abs() < 1e-9);
+        assert!(budget_ok_mult(0.0, 1.351568, Some(44.055340), Some(100.0)));
+        assert!(!budget_ok_mult(0.0, 1.51, Some(44.055340), Some(100.0)), "never above reserve");
+        assert!(!budget_ok_mult(1.4, 0.2, Some(44.055340), Some(100.0)), "cumulative");
+        // low multiplier funded: floor 1.2 (old 1.0 cap raised only to reserve floor)
+        assert_eq!(budget_cap(74.58, Some(10.0)), 1.2);
+        assert_eq!(budget_cap(74.58, None), 1.2);
+        // 0.85*free still binds for a just-funded wallet at extreme mult
+        assert!((budget_cap(3.0, Some(1000.0)) - 2.55).abs() < 1e-9);
+        // below-1 unchanged at any multiplier (dip queue, no subsidy)
+        assert!((budget_cap(0.086073, Some(100.0)) - 0.85 * 0.086073).abs() < 1e-12);
+        assert!((budget_cap(0.85, Some(100.0)) - 0.7225).abs() < 1e-9);
+        assert!(!budget_ok_mult(0.0, 1.35, Some(0.85), Some(100.0)));
     }
 
     #[test]
@@ -1894,6 +1937,8 @@ mod tests {
             password_file: base.join("keys/.password"),
             low_balance_enabled: false,
             escrow_cap: 2.5,
+            sdk_fee_max: 1.0,
+            sdk_ceiling_mult: 85.0,
             env: BTreeMap::new(),
         }
     }

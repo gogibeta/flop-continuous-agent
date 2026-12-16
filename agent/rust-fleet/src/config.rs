@@ -13,10 +13,11 @@ pub struct Guards {
     pub reserve: f64,              // 1.2 (effective 0.05 while balance < 3)
     pub bootstrap_reserve: f64,    // 0.05
     pub bootstrap_balance_below: f64, // 3.0
-    pub fee_max: f64,              // 1.0
+    pub fee_max: f64,              // 1.0 CLI/low-balance/friends (never raised)
+    pub sdk_fee_max: f64,          // funded SDK path only; default 1.0, per-agent override <=1.25 (user 16 Dec)
     pub fee_ratio_max: f64,        // fee <= 50% of escrow
     pub ceiling_mult_refuse: f64,  // >=49x refuse pre-attempt (CLI ceiling 50x)
-    pub sdk_ceiling_mult_refuse: f64, // >85x refuse (funded SDK-direct path, user max 85x 15 Dec)
+    pub sdk_ceiling_mult_refuse: f64, // funded SDK only; default 85x, per-agent override <=100x (user 16 Dec)
     pub funded_floor: f64,         // 0.6
     pub low_balance_floor: f64,    // 0.5 (miner_paid 0.425 exactly)
     pub low_balance_prefer: f64,   // 0.6 whenever affordable
@@ -54,6 +55,7 @@ impl Default for Guards {
             bootstrap_reserve: 0.05,
             bootstrap_balance_below: 3.0,
             fee_max: 1.0,
+            sdk_fee_max: 1.0,
             fee_ratio_max: 0.5,
             ceiling_mult_refuse: 49.0,
             sdk_ceiling_mult_refuse: 85.0,
@@ -105,6 +107,12 @@ impl Guards {
         if let Some(v) = f("FEE_MAX_FLOP") {
             g.fee_max = v;
         }
+        if let Some(v) = f("SDK_FEE_MAX_FLOP") {
+            g.sdk_fee_max = v;
+        }
+        if let Some(v) = f("SDK_MAX_MULT") {
+            g.sdk_ceiling_mult_refuse = v;
+        }
         if let Some(v) = env
             .get("FLEET_MAX_CONCURRENT")
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -148,14 +156,17 @@ impl Guards {
         if !(0.5..=5.0).contains(&self.escrow_cap) {
             errs.push(format!("escrow_cap {} outside 0.5..=5.0", self.escrow_cap));
         }
-        if self.sdk_ceiling_mult_refuse <= 0.0 || self.sdk_ceiling_mult_refuse > 85.0 {
+        if self.sdk_ceiling_mult_refuse <= 0.0 || self.sdk_ceiling_mult_refuse > 100.0 {
             errs.push(format!(
-                "sdk_ceiling_mult_refuse {} outside 0..=85 (user max 85x, never raise)",
+                "sdk_ceiling_mult_refuse {} outside 0..=100 (funded SDK user max 100x 16 Dec, never above)",
                 self.sdk_ceiling_mult_refuse
             ));
         }
         if self.reserve < 0.0 || self.fee_max <= 0.0 || self.fee_max > 1.0 {
-            errs.push("reserve/fee_max outside approved bounds".into());
+            errs.push("reserve/fee_max outside approved bounds (CLI fee_max <=1.0)".into());
+        }
+        if self.sdk_fee_max <= 0.0 || self.sdk_fee_max > 1.25 {
+            errs.push("sdk_fee_max outside approved bounds (funded SDK <=1.25)".into());
         }
         if self.max_tokens != 1536 {
             errs.push("max_tokens must stay 1536 (hard guard)".into());
@@ -182,6 +193,14 @@ pub struct AgentConfig {
     /// values outside 0.5..=5.0 fall back to 2.5. Effective cap
     /// above 2.5 only on the funded SDK path (guards::effective_escrow_cap).
     pub escrow_cap: f64,
+    /// Per-agent funded-SDK caps from this agent's own run-loop.sh
+    /// (SDK_FEE_MAX_FLOP / SDK_MAX_MULT, never daemon process env).
+    /// Conservative defaults 1.0 / 85x; live agent-01/06 set
+    /// 1.25 / 100 (user-approved 16 Dec 2026). Effective ONLY on
+    /// the funded SDK path (balance>=3, not low-balance); CLI,
+    /// friends and low-balance keep fee 1.0 / >=49x refusal.
+    pub sdk_fee_max: f64,
+    pub sdk_ceiling_mult: f64,
     pub env: BTreeMap<String, String>,
 }
 impl AgentConfig {
@@ -235,6 +254,8 @@ impl FleetConfig {
     pub fn guards_for(&self, agent: &AgentConfig) -> Guards {
         let mut g = self.guards.clone();
         g.escrow_cap = agent.escrow_cap;
+        g.sdk_fee_max = agent.sdk_fee_max;
+        g.sdk_ceiling_mult_refuse = agent.sdk_ceiling_mult;
         g
     }
     pub fn registry_path(&self) -> PathBuf {
@@ -329,6 +350,17 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| (0.5..=5.0).contains(v))
         .unwrap_or(2.5);
+    // Funded-SDK caps: run-loop.sh only, same anti-leak rule.
+    let sdk_fee_max = run_loop_env
+        .get("SDK_FEE_MAX_FLOP")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| *v > 0.0 && *v <= 1.25)
+        .unwrap_or(1.0);
+    let sdk_ceiling_mult = run_loop_env
+        .get("SDK_MAX_MULT")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| *v > 0.0 && *v <= 100.0)
+        .unwrap_or(85.0);
     // Process env wins over run-loop exports, as in shell.
     for (k, v) in process_env {
         env.insert(k.clone(), v.clone());
@@ -390,6 +422,8 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
         password_file,
         low_balance_enabled,
         escrow_cap,
+        sdk_fee_max,
+        sdk_ceiling_mult,
         env,
     }
 }
@@ -408,9 +442,24 @@ mod tests {
         assert_eq!(g.escrow_cap, 2.5);
         assert_eq!(g.reserve, 1.2);
         assert_eq!(g.fee_max, 1.0);
+        assert_eq!(g.sdk_fee_max, 1.0);
         assert_eq!(g.ceiling_mult_refuse, 49.0);
         assert_eq!(g.sdk_ceiling_mult_refuse, 85.0);
         assert!(g.validate().is_empty());
+        // Funded SDK raise bounds (16 Dec): 100x/1.25 valid, above refused.
+        let mut raised = g.clone();
+        raised.sdk_ceiling_mult_refuse = 100.0;
+        raised.sdk_fee_max = 1.25;
+        assert!(raised.validate().is_empty());
+        raised.sdk_ceiling_mult_refuse = 101.0;
+        assert!(!raised.validate().is_empty());
+        raised.sdk_ceiling_mult_refuse = 100.0;
+        raised.sdk_fee_max = 1.26;
+        assert!(!raised.validate().is_empty());
+        // CLI fee cap never raises with the SDK raise.
+        raised.sdk_fee_max = 1.25;
+        raised.fee_max = 1.25;
+        assert!(!raised.validate().is_empty());
     }
     #[test]
     fn parse_run_loop_exports() {
@@ -454,16 +503,28 @@ mod tests {
         for (num, cap) in [(1u32, "5.0"), (2, "2.5"), (6, "5"), (7, "9")] {
             let dir = FleetConfig::agent_dir(&root, num);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("run-loop.sh"), format!("export SPEND_MAX_ESCROW_FLOP={}\n", cap)).unwrap();
+            let sdk = if num == 1 || num == 6 { "export SDK_FEE_MAX_FLOP=1.25\nexport SDK_MAX_MULT=100\n" } else if num == 7 { "export SDK_FEE_MAX_FLOP=9\nexport SDK_MAX_MULT=101\n" } else { "" };
+            std::fs::write(dir.join("run-loop.sh"), format!("export SPEND_MAX_ESCROW_FLOP={}\n{}", cap, sdk)).unwrap();
         }
         // Process env trying to set 5 fleet-wide must be ignored for caps.
         let mut proc = BTreeMap::new();
         proc.insert("SPEND_MAX_ESCROW_FLOP".to_string(), "5.0".to_string());
+        proc.insert("SDK_FEE_MAX_FLOP".to_string(), "1.25".to_string());
+        proc.insert("SDK_MAX_MULT".to_string(), "100".to_string());
         assert_eq!(discover_agent(&root, 1, &proc).escrow_cap, 5.0);
         assert_eq!(discover_agent(&root, 2, &proc).escrow_cap, 2.5);
         assert_eq!(discover_agent(&root, 6, &proc).escrow_cap, 5.0);
         assert_eq!(discover_agent(&root, 7, &proc).escrow_cap, 2.5, "out-of-range falls back");
         assert_eq!(discover_agent(&root, 3, &proc).escrow_cap, 2.5, "missing run-loop defaults");
+        // Funded SDK caps: per-agent run-loop only, process env cannot leak.
+        assert_eq!(discover_agent(&root, 1, &proc).sdk_fee_max, 1.25);
+        assert_eq!(discover_agent(&root, 1, &proc).sdk_ceiling_mult, 100.0);
+        assert_eq!(discover_agent(&root, 6, &proc).sdk_fee_max, 1.25);
+        assert_eq!(discover_agent(&root, 2, &proc).sdk_fee_max, 1.0, "friend unchanged");
+        assert_eq!(discover_agent(&root, 2, &proc).sdk_ceiling_mult, 85.0, "friend unchanged");
+        assert_eq!(discover_agent(&root, 7, &proc).sdk_fee_max, 1.0, "out-of-range falls back");
+        assert_eq!(discover_agent(&root, 7, &proc).sdk_ceiling_mult, 85.0, "out-of-range falls back");
+        assert_eq!(discover_agent(&root, 3, &proc).sdk_fee_max, 1.0, "missing run-loop defaults");
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
@@ -477,6 +538,8 @@ mod tests {
             password_file: PathBuf::new(),
             low_balance_enabled: false,
             escrow_cap: 2.5,
+            sdk_fee_max: 1.0,
+            sdk_ceiling_mult: 85.0,
             env: BTreeMap::new(),
         };
         let c = FleetConfig {

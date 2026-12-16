@@ -20,7 +20,7 @@ pub struct SessionRequest {
     pub via: String, // offer | force (wrapper-validated)
     pub rpc: String, // live-pick may supply its own RPC for force
     pub prompt: String,
-    pub sdk_path: bool, // funded SDK-direct open (85x) vs official CLI (49x gate)
+    pub sdk_path: bool, // funded SDK-direct open (per-agent ceiling <=100x) vs official CLI (49x gate)
     pub sizing_reason: String, // adaptive escrow audit trail (guards::adaptive_escrow)
 }
 
@@ -42,7 +42,12 @@ pub fn sdk_path_eligible(sdk_mode: bool, balance: f64, low: bool, bootstrap_belo
 
 pub fn classify_error(stderr: &str, channel: &str) -> &'static str {
     let err = stderr.to_lowercase();
-    if err.contains("exceeds ceiling") || err.contains("fee ceiling") || err.contains("fee multiplier") || err.contains("50x") {
+    // Only a proven ceiling refusal: the bridge success line
+    // "chain fee multiplier 100.00x within 100x ceiling" must NOT
+    // classify fee_ceiling (16 Dec: agent-01 opened escrow 5,
+    // wrapper timed out, bogus fee_ceiling + empty channel =>
+    // Preopen attempt refund for a real spend).
+    if err.contains("exceeds ceiling") {
         "fee_ceiling"
     } else if err.contains("offer discovery http 503") || err.contains("session offer discovery") {
         "discovery_503"
@@ -359,6 +364,9 @@ mod tests {
     #[test]
     fn error_classes() {
         assert_eq!(classify_error("open exceeds ceiling 50x", ""), "fee_ceiling");
+        // Bridge success line must never classify as a refusal.
+        assert_eq!(classify_error("sdk bridge: chain fee multiplier 100.00x within 100x ceiling; opening via=offer escrow=5.000000", ""), "");
+        assert_eq!(classify_error("sdk bridge: chain fee multiplier 100.00x within 100x ceiling", "0xabc"), "opened");
         assert_eq!(classify_error("offer discovery HTTP 503", ""), "discovery_503");
         assert_eq!(classify_error("OfferNonceUsed", ""), "nonce_used");
         assert_eq!(classify_error("", "0xabc"), "opened");

@@ -155,6 +155,11 @@ fn build_config(args: &Args) -> FleetConfig {
     // value stays the 2.5 default so agent-01's funded 5.0 can
     // never become every agent's cap via guard_env.
     guards.escrow_cap = 2.5;
+    // Same anti-leak rule for funded-SDK caps: agent-01's run-loop
+    // SDK_FEE_MAX_FLOP=1.25 / SDK_MAX_MULT=100 must never become
+    // fleet-wide; per-agent values ride guards_for()/agent_guards().
+    guards.sdk_fee_max = 1.0;
+    guards.sdk_ceiling_mult_refuse = 85.0;
     let confirm_spend = args.confirm_spend
         && env.get("CONFIRM_SPEND").map(|v| v == "yes").unwrap_or(false);
     FleetConfig {
@@ -185,9 +190,9 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     );
     let g = &cfg.guards;
     println!(
-        "  guards: attempts/day={} fleet_default_escrow_cap={} reserve={} (bootstrap {} <{}) fee_max={} ratio<={} ceiling_refuse>={}x sdk_ceiling_refuse>{}x floor={}/{} max_tokens={} wrapper_timeout={}s fleet_concurrent={}",
+        "  guards: attempts/day={} fleet_default_escrow_cap={} reserve={} (bootstrap {} <{}) fee_max={} sdk_fee_max_default={} ratio<={} ceiling_refuse>={}x sdk_ceiling_default>{}x floor={}/{} max_tokens={} wrapper_timeout={}s fleet_concurrent={}",
         g.max_attempts_per_day, g.escrow_cap, g.reserve, g.bootstrap_reserve,
-        g.bootstrap_balance_below, g.fee_max, g.fee_ratio_max, g.ceiling_mult_refuse, g.sdk_ceiling_mult_refuse,
+        g.bootstrap_balance_below, g.fee_max, g.sdk_fee_max, g.fee_ratio_max, g.ceiling_mult_refuse, g.sdk_ceiling_mult_refuse,
         g.funded_floor, g.low_balance_floor, g.max_tokens, g.wrapper_timeout_secs,
         g.fleet_max_concurrent
     );
@@ -207,10 +212,13 @@ fn self_test(cfg: &FleetConfig) -> i32 {
             a.low_balance_enabled
         );
         println!(
-            "    escrow_cap={} (run-loop SPEND_MAX_ESCROW_FLOP; effective cli={} sdk={})",
-            a.escrow_cap,
+            "    caps: escrow_cli={} escrow_sdk={} fee_cli={} fee_sdk={} ceiling_cli=>={}x ceiling_sdk=>{}x (per-agent run-loop; sdk caps effective funded-only)",
             guards::effective_escrow_cap(a.escrow_cap, false),
-            guards::effective_escrow_cap(a.escrow_cap, true)
+            guards::effective_escrow_cap(a.escrow_cap, true),
+            g.fee_max.min(1.0),
+            a.sdk_fee_max,
+            g.ceiling_mult_refuse,
+            a.sdk_ceiling_mult
         );
         for e in cfg.guards_for(a).validate() {
             println!("  GUARD ERROR {}: {}", a.label(), e);
@@ -228,7 +236,7 @@ fn self_test(cfg: &FleetConfig) -> i32 {
         let flag = std::fs::read_to_string(a.state_dir().join("faucet_native_mode")).ok();
         let sflag = std::fs::read_to_string(a.state_dir().join("session_open_mode")).ok();
         println!(
-            "    session_open_mode={} (flag file state/session_open_mode, env FLOP_SESSION_MODE, default cli; sdk = funded-only 85x bridge)",
+            "    session_open_mode={} (flag file state/session_open_mode, env FLOP_SESSION_MODE, default cli; sdk = funded-only bridge, per-agent ceiling above)",
             if session::resolve_session_sdk(sflag.as_deref(), a.env.get("FLOP_SESSION_MODE").map(|s| s.as_str())) { "sdk" } else { "cli" }
         );
         println!(
@@ -246,6 +254,16 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     assert!(guards::ceiling_refuse(g, None), "fail-closed");
     assert!(!guards::ceiling_refuse_path(g, Some(85.0), true));
     assert!(guards::ceiling_refuse_path(g, Some(85.01), true));
+    // Funded SDK raise matrix (16 Dec): 100x/1.25 ok, 101x/1.26 refuse, cli unchanged.
+    let mut raised = g.clone();
+    raised.sdk_ceiling_mult_refuse = 100.0;
+    raised.sdk_fee_max = 1.25;
+    raised.fee_max = 1.25;
+    assert!(!guards::ceiling_refuse_path(&raised, Some(100.0), true));
+    assert!(guards::ceiling_refuse_path(&raised, Some(101.0), true));
+    assert!(!guards::fee_too_high(&raised, 5.0, Some(1.25)));
+    assert!(guards::fee_too_high(&raised, 5.0, Some(1.26)));
+    assert!(guards::ceiling_refuse_path(&raised, Some(49.0), false));
     println!("  guard math spot checks: ok");
     println!("self-test {}", if ok { "PASS" } else { "FAIL" });
     if ok {

@@ -147,7 +147,11 @@ pub const TRIGGER_SPACING: i64 = 240;
 pub const TRIGGER_TTL: i64 = 600;
 pub const TRIGGER_COOLDOWN: i64 = 1800;
 pub const LOW_ORDER: [&str; 4] = ["04", "08", "07", "10"];
-pub const RECLAIM_ORDER: [&str; 4] = ["02", "03", "05", "09"];
+/// Reclaim-wake order: escrow-locked below-1 agents first, then
+/// the rest of the below-1 class, funded last (bal<1 gate in the
+/// sniper excludes funded anyway). All 10 covered (16 Dec 2026).
+pub const RECLAIM_ORDER: [&str; 10] =
+    ["02", "03", "05", "09", "04", "07", "08", "10", "01", "06"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SniperEval {
@@ -241,6 +245,16 @@ mod tests {
         assert_eq!(normalize_mult(62e18), Some(62.0));
         assert_eq!(normalize_mult(0.0), None);
         assert_eq!(normalize_mult(2000.0), None);
+        // 100x planning fee 1.2036: refused at CLI fee cap 1.0,
+        // accepted only under funded-SDK fee cap 1.25 (16 Dec).
+        assert!((fee_from_mult(100.0) - 1.2036).abs() < 1e-9);
+        let mf100 = json!({"feeMultiplier": 100.0});
+        assert!(live_fee_estimate(None, Some((&mf100, 10)), 1.0, 180, 300, 1000).is_none());
+        let s = live_fee_estimate(None, Some((&mf100, 10)), 1.25, 180, 300, 1000).unwrap();
+        assert!((s.fee - 1.2036).abs() < 1e-9);
+        let pick118 = json!({"network_open_fee_flop_now": 1.18});
+        assert!(live_fee_estimate(Some((&pick118, 10)), None, 1.0, 180, 300, 1000).is_none());
+        assert_eq!(live_fee_estimate(Some((&pick118, 10)), None, 1.25, 180, 300, 1000).unwrap().fee, 1.18);
     }
     #[test]
     fn live_fee_sources_and_staleness() {

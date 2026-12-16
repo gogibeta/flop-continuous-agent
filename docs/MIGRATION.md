@@ -143,13 +143,18 @@ restore the step-1 backup archive. Re-migrate anytime with
 
 - Session open uses the official Node CLI by default; funded
   agents can opt into the SDK-direct bridge (`run-session-sdk.mjs`,
-  `maxFeeMultiplierRaw=85x`) via `state/session_open_mode` = `sdk`
+  `maxFeeMultiplierRaw` = per-agent `SDK_MAX_MULT`, default 85x,
+  max 100x, fee gate `SDK_FEE_MAX_FLOP` <=1.25 funded-only) via
+  `state/session_open_mode` = `sdk`
   (write `cli` for instant rollback). Faucet
   signing and reclaim construction are native Rust. Reclaim live
   submit stays `shadow` until a fee dip proves it — flip
   `state/reclaim_native_mode` to `native` per agent when ready,
   or write `node` to any mode flag for instant per-agent rollback.
 - Guards are identical and hard-bounded: attempts >24, escrow
-  per-agent cap >5 or fee cap >1.0 are refused by the daemon.
+  per-agent cap >5, CLI fee cap >1.0, SDK fee cap >1.25 or SDK
+  ceiling >100x are refused by the daemon. Automatic reclaim:
+  funded budget is the timeout-scaled reserve cap; below-1
+  agents queue and auto-submit at their affordable dip.
 - Multi-wallet: >1 wallet only for distinct real people;
   common-control wallets are scored as one participant.

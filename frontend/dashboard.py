@@ -255,7 +255,8 @@ Explorer: <a href="{esc(st.get('explorer', ''))}">{esc(st.get('explorer', ''))}<
 
 <div class="card"><h2>Spend / vouchers</h2>
 <p>Last spend decision: <b>{esc(spend)}</b></p>
-<p class="muted">Full-auto, max 24 voucher sessions per day. Catalog 14B pick first, then live-pick 4b force within the per-agent escrow cap (2.5 FLOP default; funded SDK agents may be configured to 5, adaptive sizing), else cheapest flopmesh offer within cap (preferring escrow ≥ 0.6, the refill-safe floor). Balance must cover escrow + fee + 1.2 FLOP reserve.</p></div>
+<p class="muted">Full-auto, max 24 voucher sessions per day. Catalog 14B pick first, then live-pick 4b force within the per-agent escrow cap (2.5 FLOP default; funded SDK agents may be configured to 5, adaptive sizing), else cheapest flopmesh offer within cap (preferring escrow ≥ 0.6, the refill-safe floor). Balance must cover escrow + fee + reserve (1.2, timeout-scaled at high multiplier). Funded SDK ceiling/fee gate per agent (default 85x/1.0, max 100x/1.25); CLI/friends/low-balance fee 1.0, ≥49x refused. Caps: escrow {esc(st.get('escrow_cap_flop',''))} · SDK fee ≤{esc(st.get('sdk_fee_max_flop',''))} · SDK ceiling {esc(st.get('sdk_ceiling_mult',''))}x.</p>
+<p>Automatic refund/reclaim queue: <b>{esc(st.get('reclaim_known_channels', 0))} known channel(s)</b> · class {esc((st.get('reclaim_queue') or {}).get('class',''))} · mode {esc((st.get('reclaim_queue') or {}).get('reclaim_mode',''))} · budget cap {esc((st.get('reclaim_queue') or {}).get('budget_cap_flop',''))} FLOP · dip threshold {esc((st.get('reclaim_queue') or {}).get('dip_threshold_mult','—'))}x (below-1 only). Per-cycle + hourly auto-submit; below-1 submits at its affordable dip, own fee, no subsidy.</p></div>
 </div>
 
 <div class="card"><h2>Cheapest offers at or under the cap</h2>

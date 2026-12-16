@@ -425,8 +425,8 @@ pub fn sniper_poll(engine: &Engine, state: &mut SniperState, write_triggers: boo
                 let num: u32 = n.parse().unwrap_or(0);
                 let dir = FleetConfig::agent_dir(&cfg.root, num);
                 let bal: f64 = read_trim(&dir.join("state/balance")).parse().unwrap_or(99.0);
-                if bal >= 0.3 {
-                    continue;
+                if bal >= 1.0 {
+                    continue; // below-1 dip queue; funded reclaim runs per-cycle/hourly at any mult
                 }
                 let known = std::fs::read_to_string(dir.join("state/known_channels.json"))
                     .ok()
@@ -519,17 +519,15 @@ fn any_trigger_outstanding(cfg: &FleetConfig, now: i64) -> String {
 
 /// Hourly scan+reclaim schedule (master watchdog): last=0 runs
 /// immediately at startup, then every 3600s.
-/// Hourly scan+reclaim spawns 20 Node bridges. At fee multiplier
-/// >45 the reclaim fee alone exceeds every agent's reclaim budget
-/// cap, so a full scan can only report submitted=0: run it at most
-/// every 6h in that regime (stranded-channel discovery delay only;
-/// per-cycle reclaim for known channels is unaffected, and the
-/// sniper reclaim-wake zone is <=5.5x). At <=45x hourly as before.
-pub fn hourly_scan_due(mult: Option<f64>, last_full_scan: i64, now: i64) -> bool {
-    match mult {
-        Some(m) if m > 45.0 => now - last_full_scan >= 6 * 3600,
-        _ => true,
-    }
+/// Hourly scan+reclaim spawns 20 Node bridges. The old >45x 6h
+/// gate assumed reclaim was unaffordable for everyone above 45x;
+/// since the 16 Dec funded budget fix a funded agent CAN refund
+/// at 100x, so stranded-channel discovery must stay hourly at
+/// any multiplier (user: automatic refund, all 10 agents).
+/// Below-1 agents in the scan simply refuse on budget until
+/// their dip; that refusal is free (quote only, no tx).
+pub fn hourly_scan_due(_mult: Option<f64>, _last_full_scan: i64, _now: i64) -> bool {
+    true
 }
 pub fn hourly_due(last_run: i64, now: i64) -> bool {
     last_run == 0 || now - last_run >= 3600
@@ -580,7 +578,7 @@ mod tests {
         assert!(!hourly_due(1_000_000, 1_000_000 + 3599));
         assert!(hourly_due(1_000_000, 1_000_000 + 3600));
         assert!(hourly_scan_due(Some(90.0), 0, 1_000_000), "first scan runs");
-        assert!(!hourly_scan_due(Some(90.0), 1_000_000, 1_000_000 + 3600));
+        assert!(hourly_scan_due(Some(90.0), 1_000_000, 1_000_000 + 3600), "funded refund at 100x: hourly discovery stays");
         assert!(hourly_scan_due(Some(90.0), 1_000_000, 1_000_000 + 6 * 3600));
         assert!(hourly_scan_due(Some(30.0), 1_000_000, 1_000_000 + 60));
         assert!(hourly_scan_due(None, 1_000_000, 1_000_000 + 60), "unknown fee: run");

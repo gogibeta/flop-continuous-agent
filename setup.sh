@@ -128,6 +128,14 @@ for N in $(seq 1 "$AGENT_COUNT"); do
   AGENT_CAP="${CAP_IN:-${SPEND_MAX_ESCROW_FLOP:-2.5}}"
   python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0.5 <= v <= 5.0 else 1)" "$AGENT_CAP" \
     || die "AGENT_${NN}_ESCROW_CAP_FLOP must be 0.5-5.0, got $AGENT_CAP"
+  eval "SDK_MULT_IN=\${AGENT_${NN}_SDK_MAX_MULT:-}"
+  AGENT_SDK_MULT="${SDK_MULT_IN:-85}"
+  python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0 < v <= 100 else 1)" "$AGENT_SDK_MULT" \
+    || die "AGENT_${NN}_SDK_MAX_MULT must be (0,100], got $AGENT_SDK_MULT"
+  eval "SDK_FEE_IN=\${AGENT_${NN}_SDK_FEE_MAX_FLOP:-}"
+  AGENT_SDK_FEE="${SDK_FEE_IN:-1.0}"
+  python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0 < v <= 1.25 else 1)" "$AGENT_SDK_FEE" \
+    || die "AGENT_${NN}_SDK_FEE_MAX_FLOP must be (0,1.25], got $AGENT_SDK_FEE"
   eval "KS_IN=\${AGENT_${NN}_KEYSTORE_FILE:-}"
   eval "PW_IN=\${AGENT_${NN}_PASSWORD:-}"
 
@@ -202,6 +210,8 @@ export MAX_SPENDS_PER_DAY=${MAX_SPENDS_PER_DAY:-24}
 export SPEND_MAX_ESCROW_FLOP=$AGENT_CAP
 export MIN_FREE_RESERVE_FLOP=${MIN_FREE_RESERVE_FLOP:-1.2}
 export FEE_MAX_FLOP=${FEE_MAX_FLOP:-1.0}
+export SDK_MAX_MULT=$AGENT_SDK_MULT
+export SDK_FEE_MAX_FLOP=$AGENT_SDK_FEE
 export FLOP_RPC_URL=$FLOP_RPC_URL
 cd $D || exit 1
 exec $BIN run --root $FLEET_ROOT --confirm-spend "\$@"

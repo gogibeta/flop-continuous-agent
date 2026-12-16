@@ -257,16 +257,26 @@ impl Engine {
     /// Planning fee snapshot (master live_fee_estimate ages, with the
     /// fresher fee-sniper state preferred when ok).
     pub fn fee_snapshot(&self, now: i64) -> Option<fee::FeeSnapshot> {
-        self.fee_snapshot_inner(now, false)
+        self.fee_snapshot_for(now, self.cfg.guards.fee_max)
+    }
+    /// Planning fee under a path-specific fee cap: funded SDK agents
+    /// pass 1.25 (16 Dec raise) so a 1.18 live quote / 1.2036
+    /// planning fee at 100x is not filtered out before the SDK
+    /// gates; CLI/friends/low-balance pass 1.0 unchanged.
+    pub fn fee_snapshot_for(&self, now: i64, fee_max: f64) -> Option<fee::FeeSnapshot> {
+        self.fee_snapshot_inner(now, false, fee_max)
     }
     /// Pre-attempt recheck fee: ONLY master fresh_fee_recheck sources
     /// (sniper state <=60s, else tight live estimate 60/60). Using the
     /// planning fee here would let a low-balance spend open on a
     /// 180s-old quote after a dip ended.
     pub fn fee_recheck_snapshot(&self, now: i64) -> Option<fee::FeeSnapshot> {
-        self.fee_snapshot_inner(now, true)
+        self.fee_recheck_for(now, self.cfg.guards.fee_max)
     }
-    fn fee_snapshot_inner(&self, now: i64, recheck_only: bool) -> Option<fee::FeeSnapshot> {
+    pub fn fee_recheck_for(&self, now: i64, fee_max: f64) -> Option<fee::FeeSnapshot> {
+        self.fee_snapshot_inner(now, true, fee_max)
+    }
+    fn fee_snapshot_inner(&self, now: i64, recheck_only: bool, fee_max: f64) -> Option<fee::FeeSnapshot> {
         let live = self
             .live_pick_snapshot()
             .or_else(|| self.agent01_state_json("live-pick.json", now));
@@ -283,7 +293,7 @@ impl Engine {
             fee_state.as_ref(),
             live.as_ref().map(|(v, age)| (v, *age)),
             mf.as_ref().map(|(v, age)| (v, *age)),
-            self.cfg.guards.fee_max,
+            fee_max,
             now,
         );
         if recheck_only {
@@ -293,7 +303,7 @@ impl Engine {
             fee::live_fee_estimate(
                 live.as_ref().map(|(v, age)| (v, *age)),
                 mf.as_ref().map(|(v, age)| (v, *age)),
-                self.cfg.guards.fee_max,
+                fee_max,
                 180,
                 300,
                 now,
@@ -825,6 +835,10 @@ impl Engine {
     fn agent_guards(&self, agent: &AgentConfig, sdk_path: bool) -> crate::config::Guards {
         let mut g = self.cfg.guards_for(agent);
         g.escrow_cap = effective_escrow_cap(agent.escrow_cap, sdk_path);
+        // Effective fee cap is path-specific: funded SDK uses the
+        // agent's sdk_fee_max (<=1.25); every other path keeps the
+        // fleet CLI fee_max (<=1.0), whatever run-loop.sh says.
+        g.fee_max = if sdk_path { agent.sdk_fee_max } else { self.cfg.guards.fee_max.min(1.0) };
         g
     }
     /// Regime detector state: own settled voucher deltas.
@@ -897,10 +911,6 @@ impl Engine {
             Some(b) => b,
             None => return true,
         };
-        let fee = match self.fee_snapshot(now) {
-            Some(f) => f.fee,
-            None => return true,
-        };
         let refill = st.get("mintfleet_refill_unlocked") == "true";
         let low = low_balance_eligible(st.cfg.low_balance_enabled, refill, balance);
         let sdk_path = session::sdk_path_eligible(
@@ -909,7 +919,12 @@ impl Engine {
             low,
             self.cfg.guards.bootstrap_balance_below,
         );
-        if ceiling_refuse_path(&self.cfg.guards, self.fee_multiplier(now), sdk_path) {
+        let g = self.agent_guards(&st.cfg, sdk_path);
+        let fee = match self.fee_snapshot_for(now, g.fee_max) {
+            Some(f) => f.fee,
+            None => return true,
+        };
+        if ceiling_refuse_path(&g, self.fee_multiplier(now), sdk_path) {
             return true;
         }
         let floor = escrow_floor(&self.cfg.guards, low);
@@ -997,6 +1012,7 @@ impl Engine {
                 st.log("INFO", "reclaim: DRY-RUN — would run reclaim-timeout.mjs (no tx)", now);
             }
         }
+        self.write_reclaim_queue(&st, now);
         st.write_status(now, self.cfg.dry_run || self.cfg.no_spend, &cheapest);
         self.generate_dashboard(&st, now);
         st.log("INFO", &format!("cycle done: {}", decision), now);
@@ -1090,11 +1106,6 @@ impl Engine {
             Some(b) => b,
             None => return refuse(st, "balance unread"),
         };
-        let fee_snap = match self.fee_snapshot(now) {
-            Some(f) => f,
-            None => return refuse(st, "no fresh live fee estimate"),
-        };
-        let fee = fee_snap.fee;
         let refill = st.get("mintfleet_refill_unlocked") == "true";
         let low = low_balance_eligible(st.cfg.low_balance_enabled, refill, balance);
         let mult = self.fee_multiplier(now);
@@ -1104,9 +1115,16 @@ impl Engine {
             low,
             g.bootstrap_balance_below,
         );
-        // Effective cap for this path (5.0 funded SDK, else <=2.5).
+        // Effective caps for this path (funded SDK: escrow<=5,
+        // fee<=agent sdk_fee_max, mult<=agent sdk ceiling; else
+        // escrow<=2.5, fee<=1.0, >=49x refused).
         let g_owned = self.agent_guards(&st.cfg, sdk_path);
         let g = &g_owned;
+        let fee_snap = match self.fee_snapshot_for(now, g.fee_max) {
+            Some(f) => f,
+            None => return refuse(st, "no fresh live fee estimate"),
+        };
+        let fee = fee_snap.fee;
         // Funded reserve also covers a timeout reclaim at the current
         // multiplier (kvzuobai); identical to plain reserve <=79.9x.
         let reserve = if low {
@@ -1122,23 +1140,23 @@ impl Engine {
         st.log(
             "INFO",
             &format!(
-                "spend: balance={} reserve={:.6} live_fee~{} source={} escrow_floor={} ratio_floor={:.6} low_balance={} attempts_today={}/{} escrow_cap={} spend_target={:.6} mult={} open_mode={}",
+                "spend: balance={} reserve={:.6} live_fee~{} source={} escrow_floor={} ratio_floor={:.6} low_balance={} attempts_today={}/{} escrow_cap={} spend_target={:.6} mult={} open_mode={} fee_max={} sdk_ceiling={}x",
                 balance, reserve, esc6(fee), fee_snap.source, floor, ratio, low as u8,
                 attempts.count, g.max_attempts_per_day, g.escrow_cap, target,
                 mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()),
-                if sdk_path { "sdk85" } else { "cli49" }
+                if sdk_path { "sdk" } else { "cli49" }, g.fee_max, g.sdk_ceiling_mult_refuse
             ),
             now,
         );
         if ceiling_refuse_path(g, mult, sdk_path) {
             return refuse(
                 st,
-                if mult.is_none() {
-                    "fee multiplier unknown/stale (fail-closed, no attempt burned)"
+                &if mult.is_none() {
+                    "fee multiplier unknown/stale (fail-closed, no attempt burned)".to_string()
                 } else if sdk_path {
-                    "fee multiplier > 85x SDK ceiling (user max)"
+                    format!("fee multiplier > {}x SDK ceiling (funded user max)", g.sdk_ceiling_mult_refuse)
                 } else {
-                    "fee multiplier >= CLI ceiling"
+                    "fee multiplier >= CLI ceiling".to_string()
                 },
             );
         }
@@ -1537,7 +1555,7 @@ impl Engine {
     fn try_session(&self, st: &AgentState, ctx: &SpendCtx, mut req: SessionRequest) -> Option<String> {
         let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
         let g = &g_owned;
-        let recheck = self.fee_recheck_snapshot(now_epoch());
+        let recheck = self.fee_recheck_for(now_epoch(), g.fee_max);
         // Fail-closed recheck (15 Dec race fixes): a missing fresh fee
         // or missing/stale multiplier aborts BEFORE the attempt is
         // counted, on every path. Low-balance also gets the ceiling
@@ -1644,7 +1662,7 @@ impl Engine {
             &format!(
                 "spend: CONFIRMED {} escrow={:.6} fee~{:.6} miner={} model={} duration={} via={} open_mode={} sizing={}",
                 req.label, req.escrow, req.fee_estimate, req.miner, req.model, req.duration, req.via,
-                if req.sdk_path { "sdk85" } else { "cli49" }, req.sizing_reason
+                if req.sdk_path { "sdk" } else { "cli49" }, req.sizing_reason
             ),
             now,
         );
@@ -1807,6 +1825,42 @@ impl Engine {
             res.rc,
             tail.into_iter().rev().collect::<Vec<_>>().join(" | "),
         ))
+    }
+
+    /// Persistent automatic-refund queue summary (16 Dec 2026):
+    /// state/reclaim_queue.json per agent, rewritten only on
+    /// change. known_channels.json remains the authoritative
+    /// queue (survives restarts); this file records the class,
+    /// affordable-dip threshold (below-1), current budget cap and
+    /// mode so dashboard/operators see exactly why a refund is
+    /// waiting. No subsidy ever: each agent pays its own fee.
+    fn write_reclaim_queue(&self, st: &AgentState, now: i64) {
+        let known = st.known_channels();
+        let bal = st.balance();
+        let mult = self.fee_multiplier(now);
+        let class = match bal {
+            Some(b) if b >= 3.0 => "funded",
+            Some(b) if b < 1.0 => "below1-dip-queue",
+            Some(_) => "below3",
+            None => "unknown-balance",
+        };
+        let q = json!({
+            "agent": st.cfg.label(),
+            "class": class,
+            "balance_flop": bal,
+            "known_channels": known.len(),
+            "channel_ids": known.iter().filter_map(|e| e.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())).collect::<Vec<_>>(),
+            "reclaim_mode": self.reclaim_mode(&st.cfg).label(),
+            "fee_multiplier": mult,
+            "budget_cap_flop": bal.map(|b| reclaim_native::budget_cap(b, mult)),
+            "dip_threshold_mult": bal.filter(|b| *b < 1.0).map(fee::reclaim_threshold),
+            "auto_submit": "per-cycle known-channel reclaim + hourly scan (all 10); below-1 submits when quoted fee <= 0.85*balance at/below dip threshold (sniper wake)",
+            "updated_utc": iso_utc(now),
+        });
+        let _ = crate::util::atomic_write_str_fast_if_changed(
+            &st.cfg.state_dir().join("reclaim_queue.json"),
+            &serde_json::to_string_pretty(&q).unwrap_or_default(),
+        );
     }
 
     /// Per-agent reclaim execution mode (Phase 3):

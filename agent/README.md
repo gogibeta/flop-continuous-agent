@@ -5,7 +5,7 @@
 - `bridges/` — Node scripts the daemon still shells out to:
   `run-settled-session.sh` (session-open wrapper: official
   `@flop-labs/cli` by default), `run-session-sdk.mjs` (funded-only
-  SDK-direct open, `maxFeeMultiplierRaw=85x`, enabled per agent via
+  SDK-direct open, `maxFeeMultiplierRaw` per-agent (default 85x, max 100x; fee gate <=1.25 funded-only), enabled per agent via
   `state/session_open_mode` = `sdk`),
   `claim-async-faucet.mjs` (faucet fallback; native Rust is default),
   `reclaim-timeout.mjs` (reclaim fallback; native is shadow),

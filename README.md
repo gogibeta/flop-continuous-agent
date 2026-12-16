@@ -36,28 +36,45 @@ watchdog in tmux. From then on everything is automatic:
   per-agent escrow cap 2.5 FLOP default (funded SDK agents may be
   configured to 5; adaptive sizing identifies compute value from
   network paid-rate x token Gn, +2.5% margin, bounded by cap),
-  reserve 1.2, open-fee cap 1.0, fee <=50% of
-  escrow, refuse before burning an attempt at >=49x fee multiplier
-  on the CLI path (CLI refuses opens above 50x) or >85x on the
-  funded SDK-direct path (below), miner != agent always.
-- **Funded SDK-direct open (85x)**: `@flop-labs/cli` 0.12.1 has no
+  reserve 1.2 (timeout-scaled at high multiplier), open-fee cap 1.0
+  (funded SDK path: per-agent up to 1.25), fee <=50% of escrow,
+  refuse before burning an attempt at >=49x fee multiplier on the
+  CLI path (CLI refuses opens above 50x) or above the per-agent
+  SDK ceiling (default 85x, max 100x) on the funded SDK-direct
+  path (below), miner != agent always.
+- **Funded SDK-direct open (per-agent ceiling, default 85x, max 100x)**: `@flop-labs/cli` 0.12.1 has no
   flag to raise the SDK's default 50x ceiling, so funded agents
   (balance >=3, never low-balance) can opt into
   `agent/bridges/run-session-sdk.mjs`, which calls the official
   `@flop-labs/sdk` `runDirectSession` with the identical session
-  object plus `maxFeeMultiplierRaw = 85x` (hard max; 0/disabled is
-  never used). Enable per agent: `echo sdk > <agent>/state/session_open_mode`
+  object plus `maxFeeMultiplierRaw = SDK_MAX_MULT` from the agent's
+  own `run-loop.sh` (default 85x; live funded agents set 100x +
+  `SDK_FEE_MAX_FLOP=1.25`, user-approved 16 Dec 2026; hard bounds
+  100x/1.25 in daemon+wrapper+bridge; 0/disabled is never used).
+  CLI/friends/low-balance keep fee cap 1.0 and the >=49x refusal
+  whatever their run-loop says — funded caps are per-agent and
+  effective only when balance >=3 and not low-balance. Enable per agent: `echo sdk > <agent>/state/session_open_mode`
   (env `FLOP_SESSION_MODE=sdk` also works; flag wins). Rollback is
   instant: `echo cli > <agent>/state/session_open_mode`. All other
-  guards unchanged (per-agent escrow cap, fee cap 1.0, fee <=50% escrow,
+  guards otherwise unchanged (per-agent escrow cap, fee <=50% escrow,
   reserve 1.2 — raised to cover a timeout reclaim at the current
   multiplier when that exceeds 1.2). Missing/stale multiplier data
   refuses fail-closed on every path; a proven pre-open ceiling
   refusal refunds the counted attempt.
 - **Fee-dip sniper** wakes low-balance wallets when the open fee
   falls to <=0.24 so fresh wallets can afford their first settle.
-- **Reclaim** auto-submits `computeChannel.timeout` for stuck
-  channels inside a strict fee budget.
+- **Reclaim / automatic refund** (all 10 agents): per-cycle
+  known-channel reclaim + hourly stranded scan auto-submit
+  `computeChannel.timeout`/`expire_force_open`/`finalize` for
+  lost/expired channels. Funded budget = timeout-scaled reserve
+  cap `min(0.85*free, max(1.2, 0.015016*mult))` (1.5016 at 100x)
+  so a refund is not blocked at high multiplier. Below-1 agents
+  use the dip queue: persistent `known_channels.json` +
+  `state/reclaim_queue.json`, sniper wake, auto-submit only when
+  the quoted fee fits `0.85*balance` (threshold
+  `min(5.5, 0.85*bal/0.015016)`x). Each agent pays its own fee —
+  no subsidy/third-party payment. Submitted-unknown is tracked,
+  never blind-retried.
 - **Dashboard**: http://127.0.0.1:8080/ (user `flop`, your password);
   public port 27117 for your domain/reverse proxy.
 - **Restart**: `bash /opt/flop-rust/start-rust.sh` (idempotent).
@@ -75,7 +92,7 @@ watchdog in tmux. From then on everything is automatic:
 | `setup.sh`, `.env.example` | Turnkey install: env keys in, running fleet out |
 | `agent/rust-fleet/` | Rust source (`flop-fleetd`): daemon, faucet, sniper, watchdog, dashboard server, reclaim |
 | `frontend/dashboard.py` | Dashboard frontend source (HTML/CSS/JS generation) |
-| `agent/bridges/` | Node bridges the daemon still calls: session open (official CLI wrapper + funded SDK-direct 85x bridge), faucet fallback, reclaim fallback, channel scan |
+| `agent/bridges/` | Node bridges the daemon still calls: session open (official CLI wrapper + funded SDK-direct bridge (<=100x)), faucet fallback, reclaim fallback, channel scan |
 | `agent/rust-fleet/deploy/` | Start / migrate / rollback scripts (rollback = previous binary; legacy shell system is not in this repo) |
 | `docs/SETUP.md` | Full setup + operations guide |
 | `docs/MIGRATION.md` | Shell version -> Rust migration, step by step with rollback |
@@ -87,10 +104,11 @@ watchdog in tmux. From then on everything is automatic:
 effective on funded SDK path; CLI/low-balance hard-cap 2.5),
 adaptive escrow sizing (identified compute value +2.5%, regime
 detector from own voucher deltas), reserve 1.2 (0.05 while
-balance <3), fee cap 1.0, fee <=50% escrow, >=49x multiplier refuse
-pre-attempt on CLI path / >85x on funded SDK path (fail-closed on
+balance <3), fee cap 1.0 CLI / per-agent <=1.25 funded SDK,
+fee <=50% escrow, >=49x multiplier refuse pre-attempt on CLI
+path / above per-agent ceiling (<=100x) on funded SDK path (fail-closed on
 missing multiplier), low-balance floor 0.5 (miner receives 85% = 0.425,
 the refill-unlock gate), 3-fail 30-min pause, miner blacklist,
 capacity gate, max 5 concurrent sessions fleet-wide, faucet pace
 >=30s. The daemon hard-refuses attempts >24, per-agent escrow
-cap >5, fee cap >1.0.
+cap >5, CLI fee cap >1.0, SDK fee cap >1.25, SDK ceiling >100x.
