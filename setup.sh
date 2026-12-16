@@ -84,13 +84,24 @@ fi
 [ -x "$BIN" ] && "$BIN" self-test --root "$FLEET_ROOT" --staging >/dev/null 2>&1 || true
 
 # ---------- 2. Official FLOP CLI (session-open bridge) ----------
-say "Official @flop-labs/cli 0.12.1"
+say "Official @flop-labs/cli 0.12.2 (SDK 0.17.2, runtime 1014057)"
 A1="$(agent_dir 1)"; mkdir -p "$A1/cli"
 CLI="$A1/cli/node_modules/.bin/flop"
+# Runtime 1014057 is only admitted by CLI 0.12.2 / SDK 0.17.2
+# (16 Dec release); upgrade in place when the pin differs — agent
+# dirs symlink cli/ + claim-deps/ from agent-01, so one install
+# covers the fleet. Read-only canary after install: flop --version.
+CLI_PIN="0.12.2"; SDK_PIN="0.17.2"
+cli_installed_ver() { python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['version'])" "$A1/cli/node_modules/@flop-labs/cli/package.json" 2>/dev/null || echo none; }
+sdk_installed_ver() { python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['version'])" "$A1/cli/node_modules/@flop-labs/sdk/package.json" 2>/dev/null || echo none; }
 if [ -n "$DRY" ]; then
-  echo "dry-run: skipping npm install"
-elif [ ! -x "$CLI" ]; then
-  ( cd "$A1/cli" && npm init -y >/dev/null 2>&1 && npm install --no-audit --no-fund @flop-labs/cli@0.12.1 )
+  echo "dry-run: skipping npm install (pin cli@$CLI_PIN sdk@$SDK_PIN)"
+elif [ "$(cli_installed_ver)" != "$CLI_PIN" ] || [ "$(sdk_installed_ver)" != "$SDK_PIN" ]; then
+  echo "upgrading @flop-labs/cli $(cli_installed_ver) -> $CLI_PIN (sdk $(sdk_installed_ver) -> $SDK_PIN)"
+  ( cd "$A1/cli" && npm init -y >/dev/null 2>&1 && npm install --no-audit --no-fund "@flop-labs/cli@$CLI_PIN" )
+  [ "$(cli_installed_ver)" = "$CLI_PIN" ] || die "CLI pin mismatch after install: $(cli_installed_ver) != $CLI_PIN"
+  [ "$(sdk_installed_ver)" = "$SDK_PIN" ] || die "SDK pin mismatch after install: $(sdk_installed_ver) != $SDK_PIN"
+  "$CLI" --version || true
 fi
 # claim-deps: polkadot libs for reclaim/find-channel fallback bridges
 mkdir -p "$A1/claim-deps"

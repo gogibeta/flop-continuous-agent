@@ -47,7 +47,26 @@ pub fn classify_error(stderr: &str, channel: &str) -> &'static str {
     // classify fee_ceiling (16 Dec: agent-01 opened escrow 5,
     // wrapper timed out, bogus fee_ceiling + empty channel =>
     // Preopen attempt refund for a real spend).
-    if err.contains("exceeds ceiling") {
+    // Never-ack (17 Dec): miner never accepted the channel. Checked
+    // first — these strings can ride along with a channel id, and the
+    // 6h persistent cooldown must not be masked as plain "opened".
+    if err.contains("ack_timeout") || err.contains("ack timeout")
+        || err.contains("pendingack") && err.contains("timeout")
+    {
+        "ack_timeout"
+    } else if err.contains("force_open_expired") || err.contains("force open expired")
+        || err.contains("forceopenexpired")
+    {
+        "force_open_expired"
+    } else if err.contains("runtime_incompatible") || err.contains("runtime incompatible")
+        || err.contains("spec version") && err.contains("incompatible")
+    {
+        "runtime_incompatible"
+    } else if err.contains("genesis_mismatch") || err.contains("genesis mismatch")
+        || err.contains("genesis hash") && err.contains("mismatch")
+    {
+        "genesis_mismatch"
+    } else if err.contains("exceeds ceiling") {
         "fee_ceiling"
     } else if err.contains("offer discovery http 503") || err.contains("session offer discovery") {
         "discovery_503"
@@ -143,7 +162,8 @@ pub fn classify_outcome(
         .get("channel")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if ["fee_ceiling", "discovery_503", "no_live_offer", "nonce_used"].contains(&error_class)
+    if ["fee_ceiling", "discovery_503", "no_live_offer", "nonce_used",
+        "runtime_incompatible", "genesis_mismatch"].contains(&error_class)
         && channel.is_empty()
     {
         return Outcome::Preopen;
@@ -370,6 +390,12 @@ mod tests {
         assert_eq!(classify_error("offer discovery HTTP 503", ""), "discovery_503");
         assert_eq!(classify_error("OfferNonceUsed", ""), "nonce_used");
         assert_eq!(classify_error("", "0xabc"), "opened");
+        // Never-ack wins over channel presence (6h cooldown, 17 Dec).
+        assert_eq!(classify_error("ACK_TIMEOUT channel 0xabc", "0xabc"), "ack_timeout");
+        assert_eq!(classify_error("FORCE_OPEN_EXPIRED", "0xabc"), "force_open_expired");
+        assert_eq!(classify_error("PendingAck timeout", "0xabc"), "ack_timeout");
+        assert_eq!(classify_error("RUNTIME_INCOMPATIBLE spec 1014057", ""), "runtime_incompatible");
+        assert_eq!(classify_error("GENESIS_MISMATCH", ""), "genesis_mismatch");
     }
     #[test]
     fn channel_extraction_near_word_only() {

@@ -74,7 +74,8 @@ ESCROW_CAP_FLOP="${ESCROW_CAP_FLOP:-2.5}"
 # a 1200s session plus open/close overhead can exceed 1500s, and a
 # timeout kill before the CLI prints JSON means no voucher even if the
 # miner delivered.
-# Hard guard: wrapper timeout is fixed at 1800s.
+# Hard guard: wrapper timeout is fixed at 1800s (>=300s outer bound
+# for the SDK 0.17.2 255s text turn, 17 Dec — never kill a slow reply).
 TIMEOUT_SECS="1800"
 # Default 1536 (was 8192, before that 2048, before that 96): the
 # friend's fresh-wallet deploy (docs/LESSONS-2026-12-11.md) verified
@@ -463,9 +464,19 @@ cooperative = field("cooperative", "cooperativeClose", "cooperative_close")
 # 3-fail pause. Measured 13 Dec: CLI refuses opens above 50x fee
 # multiplier; indexer 503 and stale-offer/nonce errors also die here.
 err_l = (err + " " + text).lower()
+# Never-ack first (17 Dec): miner never accepted -> daemon cools 6h.
+# Runtime/genesis fail-fast classes are proven pre-open (refundable).
+if "ack_timeout" in err_l or "ack timeout" in err_l or ("pendingack" in err_l and "timeout" in err_l):
+    error_class = "ack_timeout"
+elif "force_open_expired" in err_l or "force open expired" in err_l or "forceopenexpired" in err_l:
+    error_class = "force_open_expired"
+elif "runtime_incompatible" in err_l or "runtime incompatible" in err_l:
+    error_class = "runtime_incompatible"
+elif "genesis_mismatch" in err_l or "genesis mismatch" in err_l:
+    error_class = "genesis_mismatch"
 # Only proven ceiling refusal; bridge success line "chain fee
 # multiplier 100.00x within 100x ceiling" must not match (16 Dec).
-if "exceeds ceiling" in err_l:
+elif "exceeds ceiling" in err_l:
     error_class = "fee_ceiling"
 elif "offer discovery http 503" in err_l or "session offer discovery" in err_l:
     error_class = "discovery_503"

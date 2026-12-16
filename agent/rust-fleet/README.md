@@ -405,7 +405,7 @@ shell rollback unchanged.
 
 ## Funded SDK-direct session open, 85x (15 Dec 2026)
 
-`@flop-labs/cli` 0.12.1 calls SDK `runDirectSession` without
+`@flop-labs/cli` 0.12.2 calls SDK `runDirectSession` without
 `maxFeeMultiplierRaw`, so the SDK default 50x ceiling refuses opens
 above 50x with no CLI override. Funded agents (balance >=3, never
 low-balance/below-2) can instead use `run-session-sdk.mjs`, which

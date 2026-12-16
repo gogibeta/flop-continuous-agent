@@ -3,10 +3,10 @@
 // (15 Dec 2026, xiaoye6888/kvzuobai upgrade; ceiling raised to
 // 100x + fee gate 1.25 for funded SDK agents only, user 16 Dec).
 //
-// Why: @flop-labs/cli 0.12.1 calls SDK runDirectSession WITHOUT
+// Why: @flop-labs/cli 0.12.2 calls SDK runDirectSession WITHOUT
 // maxFeeMultiplierRaw, so the SDK default 50x ceiling refuses every
 // open above 50x and there is no CLI flag to raise it. This bridge
-// calls the same official @flop-labs/sdk 0.17.1 runDirectSession
+// calls the same official @flop-labs/sdk 0.17.2 runDirectSession
 // with the identical session object the CLI builds (miner, model,
 // prompt, maxFlop, maxTokens, maxDurationSeconds, via, endpoint,
 // indexerUrl, genesis-pinned FlopClient from the same keystore),
@@ -35,8 +35,8 @@
 //   SDK_MAX_MULT (optional, default 85, hard-capped at 100)
 //   FLOP_INDEXER_URL (default https://mailbox.testnet.flop.network)
 //   FLOP_CLI_NODE_MODULES (override for staging; default
-//     <script dir>/cli/node_modules, where @flop-labs/cli 0.12.1 and
-//     its @flop-labs/sdk 0.17.1 dependency already live)
+//     <script dir>/cli/node_modules, where @flop-labs/cli 0.12.2 and
+//     its @flop-labs/sdk 0.17.2 dependency already live)
 // Dry run: --dry-run (or DRY_RUN=1) prints the constructed session
 // options as JSON and exits 0 — no network, no password read, no
 // keystore read, nothing spent. Used by staging/tests.
@@ -108,7 +108,7 @@ if (DRY) {
   process.exit(0);
 }
 
-// ---- live path: identical construction to CLI 0.12.1 session run ----
+// ---- live path: identical construction to CLI 0.12.2 session run ----
 const keystorePath = env.KEYSTORE || '';
 if (!keystorePath || !fs.existsSync(keystorePath)) fail(`keystore not found at ${keystorePath}`);
 const password = env.FLOP_SESSION_PW;
@@ -123,7 +123,17 @@ try {
 } catch (e) {
   fail(`SDK import failed from ${nm}: ${e.message}`);
 }
-if (typeof sdk.runDirectSession !== 'function') fail('SDK runDirectSession not exported (need @flop-labs/sdk 0.17.1)');
+if (typeof sdk.runDirectSession !== 'function') fail('SDK runDirectSession not exported (need @flop-labs/sdk 0.17.2)');
+// Runtime 1014057 (live 16 Dec) is only admitted by CLI 0.12.2 /
+// SDK 0.17.2; older SDK refuses/misreads it. Pin-check pre-open
+// (exit 75, proven no tx) instead of discovering mid-session.
+try {
+  const sdkVer = JSON.parse(fs.readFileSync(path.join(nm, '@flop-labs', 'sdk', 'package.json'), 'utf8')).version;
+  if (sdkVer !== '0.17.2') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.17.2 (runtime 1014057) — upgrade CLI to 0.12.2`, 75);
+} catch (e) {
+  if (String(e.message).includes('RUNTIME_INCOMPATIBLE')) throw e;
+  fail(`RUNTIME_INCOMPATIBLE: cannot read SDK version (${e.message})`, 75);
+}
 try { process.env[sdk.RPC_TIMEOUT_ENV] = '60000'; } catch { /* CLI --rpc-timeout parity, best effort */ }
 
 await cryptoWaitReady();
@@ -143,9 +153,29 @@ if (env.AGENT && pair.address !== env.AGENT) {
 let client;
 try {
   const profile = sdk.getFlopNetworkProfile('testnet');
-  client = await sdk.FlopClient.createWithKeypair(rpc, pair, {
-    expectedGenesisHash: profile.expectedGenesisHash,
-  });
+  // RPC connect retry with backoff (17 Dec): transient WS stalls
+  // retry 2s/5s; genesis/runtime incompatibility fails fast
+  // (retrying cannot fix a wrong chain or old SDK), exit 75 =
+  // proven pre-open, daemon refunds the attempt. Text turn can run
+  // 255s in SDK 0.17.2 — outer wrapper timeout stays 1800s (>=300s).
+  const fatal = /genesis|runtime.*incompat|incompat.*runtime|spec.?version/i;
+  let lastErr;
+  for (let attempt = 0; attempt < 3 && !client; attempt++) {
+    try {
+      client = await sdk.FlopClient.createWithKeypair(rpc, pair, {
+        expectedGenesisHash: profile.expectedGenesisHash,
+      });
+    } catch (e) {
+      lastErr = e;
+      const msg = e instanceof Error ? e.message : String(e);
+      if (fatal.test(msg)) {
+        const label = /genesis/i.test(msg) ? 'GENESIS_MISMATCH' : 'RUNTIME_INCOMPATIBLE';
+        fail(`${label}: ${msg}`, 75);
+      }
+      if (attempt < 2) await new Promise((r) => setTimeout(r, [2000, 5000][attempt]));
+    }
+  }
+  if (!client) fail(`RPC connect failed after 3 attempts (pre-open): ${lastErr?.message || lastErr}`, 75);
 
   // Fail-closed chain multiplier precheck (exit 75 = proven pre-open).
   let multRaw;

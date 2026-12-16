@@ -29,7 +29,7 @@ watchdog in tmux. From then on everything is automatic:
 
 - **Faucet claims** shoot continuously per wallet (native Rust
   signing, queue-busy nonce rules, proxy rotation if you configured
-  proxies in `.env`). Fresh wallets receive the 1 FLOP starter grant,
+  proxies in `.env`). Fresh wallets receive the 5 FLOP starter grant (live 17 Dec, was 1; existing locked wallets' eligibility for the larger starter is unproven — no test claims are fired to probe it),
   settle a first session via the low-balance path, and unlock
   refills (`max(10, 2x settled spend)`, cap 1000/day).
 - **Earning**: sessions only inside the guards — max 24 attempts/day,
@@ -42,7 +42,7 @@ watchdog in tmux. From then on everything is automatic:
   CLI path (CLI refuses opens above 50x) or above the per-agent
   SDK ceiling (default 85x, max 100x) on the funded SDK-direct
   path (below), miner != agent always.
-- **Funded SDK-direct open (per-agent ceiling, default 85x, max 100x)**: `@flop-labs/cli` 0.12.1 has no
+- **Funded SDK-direct open (per-agent ceiling, default 85x, max 100x)**: `@flop-labs/cli` 0.12.2 has no
   flag to raise the SDK's default 50x ceiling, so funded agents
   (balance >=3, never low-balance) can opt into
   `agent/bridges/run-session-sdk.mjs`, which calls the official
@@ -97,6 +97,7 @@ watchdog in tmux. From then on everything is automatic:
 | `docs/SETUP.md` | Full setup + operations guide |
 | `docs/MIGRATION.md` | Shell version -> Rust migration, step by step with rollback |
 | `docs/MISTAKES.md` | Engineering history: every bug found live and its fix |
+| `prompts/` | Dated change log + session prompt templates |
 
 ## Guards (compiled defaults, env-overridable within hard bounds)
 
