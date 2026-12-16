@@ -34,10 +34,13 @@ impl AgentState {
         // faucet nonce persisted before POST, attempt counter/date,
         // egress/blocked bookkeeping. Telemetry (balance, decisions,
         // mintfleet mirrors) is write-if-changed without fsync.
-        const CRITICAL: [&str; 8] = [
+        const CRITICAL: [&str; 11] = [
             "last_faucet_nonce",
             "spend_count_today",
             "last_spend_date",
+            "catalog_attempts_today",
+            "catalog_attempts_date",
+            "spend_probe_pending",
             "last_spend_started_at",
             "faucet_egress_key",
             "faucet_direct_blocked_until",
@@ -83,10 +86,24 @@ impl AgentState {
             &date_utc(now),
         )
     }
+    /// Catalog attempts today (UTC rollover), for the >60x
+    /// 2/day catalog budget (16 Dec opt).
+    pub fn catalog_attempts_today(&self, now: i64) -> u32 {
+        if self.get("catalog_attempts_date") == date_utc(now) {
+            self.get("catalog_attempts_today").trim().parse().unwrap_or(0)
+        } else {
+            0
+        }
+    }
     pub fn begin_attempt(&self, now: i64, label: &str, miner: &str, escrow: f64) -> u32 {
         let a = self.attempts(now);
         self.put("last_spend_date", &a.date);
         self.put("spend_count_today", &(a.count + 1).to_string());
+        if label == "catalog-14b" {
+            let c = self.catalog_attempts_today(now);
+            self.put("catalog_attempts_date", &date_utc(now));
+            self.put("catalog_attempts_today", &(c + 1).to_string());
+        }
         self.put("last_spend_started_at", &now.to_string());
         self.put_json(
             "spend_snapshot.json",
@@ -117,16 +134,30 @@ impl AgentState {
             return false;
         }
         self.put("spend_count_today", &(count - 1).to_string());
+        // A proven pre-open catalog refusal also refunds the
+        // catalog budget slot (nothing was spent).
+        let label = self
+            .get_json("spend_snapshot.json")
+            .and_then(|v| v.get("label").and_then(|x| x.as_str()).map(String::from))
+            .unwrap_or_default();
+        if label == "catalog-14b" {
+            let c = self.catalog_attempts_today(started_at);
+            if c > 0 {
+                self.put("catalog_attempts_today", &(c - 1).to_string());
+            }
+        }
         true
     }
     pub fn fail_tracker(&self) -> FailTracker {
         FailTracker {
             consec: self.get("consec_failures").parse().unwrap_or(0),
             paused_until: self.get("spend_paused_until").parse().unwrap_or(0),
+            probe_pending: self.get("spend_probe_pending") == "1",
         }
     }
     pub fn save_fail_tracker(&self, t: &FailTracker, settled: bool) {
         self.put("consec_failures", &t.consec.to_string());
+        self.put("spend_probe_pending", if t.probe_pending { "1" } else { "0" });
         if t.paused_until > 0 {
             self.put("spend_paused_until", &t.paused_until.to_string());
         }
@@ -218,6 +249,16 @@ impl AgentState {
         });
         let path = self.cfg.dash_dir().join("status.json");
         let _ = atomic_write_fast(&path, serde_json::to_string_pretty(&status).unwrap().as_bytes());
+    }
+    /// Append one per-attempt session record (16 Dec opt): the
+    /// audit had to reconstruct path/miner/outcome from wrapper
+    /// logs; this is the durable per-attempt ledger.
+    pub fn append_session_record(&self, rec: &Value) {
+        use std::io::Write;
+        let path = self.cfg.state_dir().join("session_records.jsonl");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{}", rec);
+        }
     }
     pub fn log(&self, level: &str, msg: &str, now: i64) {
         let ts = iso_utc(now);

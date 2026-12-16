@@ -92,6 +92,43 @@ pub fn is_ip_lock(reason: &str) -> bool {
     IP_LOCK_REASONS.contains(&reason)
 }
 
+pub const LIMITS_URL: &str = "https://faucet.flop.network/limits";
+/// Parse /limits funded flag (16 Dec opt): faucet.funded bool.
+/// Audit: treasury low_balance (4985/5000, funded:false) while the
+/// fleet fired 13,968 shots for 0 grants. None = unreadable shape
+/// (caller keeps shooting at normal pace; never invent funded).
+pub fn parse_limits_funded(v: &Value) -> Option<bool> {
+    v.get("faucet")
+        .and_then(|f| f.get("funded"))
+        .and_then(|x| x.as_bool())
+}
+/// Per-IP grant cap is 3/day (perClient.ipGrantsPerDay): grant
+/// priority is funded 01/06 + one rotating friend per UTC day;
+/// everyone else shoots slower instead of racing the same IP cap.
+/// Proxy rotation is NOT used to multiply grants — only when the
+/// direct egress is ip-locked (existing decide() rule).
+pub fn priority_friend(day_number: i64) -> u32 {
+    const FRIENDS: [u32; 8] = [2, 3, 4, 5, 7, 8, 9, 10];
+    FRIENDS[day_number.rem_euclid(8) as usize]
+}
+pub fn faucet_priority(agent_num: u32, day_number: i64) -> bool {
+    agent_num == 1 || agent_num == 6 || agent_num == priority_friend(day_number)
+}
+/// Minimum seconds between shots per agent when funded: priority
+/// staggered (01 first, then 06, then the day's friend), others
+/// 30 min. When funded:false the caller backs off 5 min fleet-wide.
+pub fn faucet_min_interval_secs(agent_num: u32, day_number: i64) -> i64 {
+    if agent_num == 1 {
+        30
+    } else if agent_num == 6 {
+        45
+    } else if agent_num == priority_friend(day_number) {
+        60
+    } else {
+        1800
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClaimKind {
     Queued,
@@ -613,7 +650,14 @@ pub fn post_shot(o: &Outcome, via_proxy: bool) -> PostShot {
         return p;
     }
     if o.http_status == 403 {
-        p.wait_secs = retry;
+        if !o.reusable {
+            // Terminal 403: hard backoff (16 Dec opt) — re-shooting
+            // a non-reusable refusal only burns the shared IP budget.
+            p.blocked_until_delta = Some(retry.max(3600));
+            p.wait_secs = 300;
+        } else {
+            p.wait_secs = retry;
+        }
         return p;
     }
     if o.http_status == 401 {
@@ -841,5 +885,30 @@ mod tests {
         assert_eq!(pace_secs(45, 10), 55);
         assert_eq!(next_nonce(100, Some(100)), 101);
         assert_eq!(next_nonce(200, Some(100)), 200);
+    }
+    #[test]
+    fn limits_funded_priority_and_403_backoff() {
+        assert_eq!(parse_limits_funded(&json!({"faucet":{"funded":false,"status":"low_balance"}})), Some(false));
+        assert_eq!(parse_limits_funded(&json!({"faucet":{"funded":true}})), Some(true));
+        assert_eq!(parse_limits_funded(&json!({"faucet":{}})), None);
+        assert_eq!(parse_limits_funded(&json!({})), None);
+        // exactly 3 priority agents/day (per-IP cap): 01, 06, 1 friend
+        for day in 0..16i64 {
+            let pri: Vec<u32> = (1..=10).filter(|n| faucet_priority(*n, day)).collect();
+            assert_eq!(pri.len(), 3, "day {day}");
+            assert!(pri.contains(&1) && pri.contains(&6));
+        }
+        assert_ne!(priority_friend(0), priority_friend(1), "friend rotates");
+        assert_eq!(faucet_min_interval_secs(1, 0), 30);
+        assert_eq!(faucet_min_interval_secs(6, 0), 45);
+        assert_eq!(faucet_min_interval_secs(priority_friend(0), 0), 60);
+        let other = (2..=10).find(|n| !faucet_priority(*n, 0)).unwrap();
+        assert_eq!(faucet_min_interval_secs(other, 0), 1800);
+        // terminal 403 hard backoff; reusable 403 keeps retry pace
+        let o = outcome(403, json!({"reason":"forbidden_terminal","retryAfterSeconds":60}));
+        assert!(!o.reusable);
+        let p = post_shot(&o, false);
+        assert_eq!(p.blocked_until_delta, Some(3600));
+        assert!(p.release_sticky);
     }
 }

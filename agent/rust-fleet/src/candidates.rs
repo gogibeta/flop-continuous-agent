@@ -34,6 +34,10 @@ pub struct Candidate {
     pub paid_per_gn: Option<f64>,
     pub blacklisted: bool,
     pub active: Option<bool>,
+    /// Busy signals when the source row carries them (16 Dec opt:
+    /// busy thresholds apply on every path, not just live-pick).
+    pub in_progress: Option<i64>,
+    pub waiting: Option<i64>,
 }
 impl Candidate {
     pub fn is_14b(&self) -> bool {
@@ -53,6 +57,13 @@ fn esc_of(v: Option<&Value>) -> f64 {
 fn dur_of(v: Option<&Value>) -> i64 {
     v.and_then(json_f64).map(|x| x as i64).unwrap_or(0)
 }
+fn busy_of(o: &Value, keys: &[&str]) -> Option<i64> {
+    keys.iter()
+        .find_map(|k| o.get(k).and_then(json_f64))
+        .map(|v| v as i64)
+}
+pub const IN_PROGRESS_KEYS: [&str; 4] = ["in_progress", "inProgress", "inProgressSessions", "activeSessions"];
+pub const WAITING_KEYS: [&str; 4] = ["waiting", "waitingCount", "queueLength", "queuedSessions"];
 
 pub fn rows_of(d: &Value) -> Vec<Value> {
     if let Some(a) = d.as_array() {
@@ -244,6 +255,8 @@ pub fn merge_candidates(
                 .or_else(|| o.get("capacityFits").and_then(|v| v.as_bool())),
             blacklisted: false,
             active: None,
+            in_progress: busy_of(o, &IN_PROGRESS_KEYS).or_else(|| busy_of(i, &IN_PROGRESS_KEYS)),
+            waiting: busy_of(o, &WAITING_KEYS).or_else(|| busy_of(i, &WAITING_KEYS)),
             paid_per_gn: miner_paid_per_gn.get(&miner).copied(),
         };
         if cand.min_escrow <= 0.0 || cand.min_escrow > cap || cand.max_duration < 600 {
@@ -627,6 +640,8 @@ pub struct CatalogChoice {
     pub max_duration: i64,
     pub ready24h: f64,
     pub latency_ms: f64,
+    pub in_progress: Option<i64>,
+    pub waiting: Option<i64>,
 }
 pub fn catalog_choices(d: &Value, cap: f64) -> Vec<CatalogChoice> {
     let mut rows: Vec<Value> = Vec::new();
@@ -677,6 +692,8 @@ pub fn catalog_choices(d: &Value, cap: f64) -> Vec<CatalogChoice> {
             max_duration: dur,
             ready24h: ready,
             latency_ms: c.get("latencyMs").and_then(json_f64).unwrap_or(999_999.0),
+            in_progress: busy_of(c, &IN_PROGRESS_KEYS),
+            waiting: busy_of(c, &WAITING_KEYS),
         });
     }
     out.sort_by(|a, b| {

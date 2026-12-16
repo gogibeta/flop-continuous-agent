@@ -345,7 +345,8 @@ pub fn sniper_poll(engine: &Engine, state: &mut SniperState, write_triggers: boo
         .filter(|f| f.map(|f| f <= fee::DIP_FEE).unwrap_or(false))
         .count();
     let mut msg = format!(
-        "fee-sniper: fee={} mult={} ok={} reason={} dip_count={}",
+        "{} fee-sniper: fee={} mult={} ok={} reason={} dip_count={}",
+        iso_utc(now),
         eval.fee.map(|f| format!("{:.4}", f)).unwrap_or_else(|| "none".into()),
         eval.mult.map(|m| format!("{:.2}", m)).unwrap_or_else(|| "none".into()),
         eval.ok,

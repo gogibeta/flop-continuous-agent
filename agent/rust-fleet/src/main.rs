@@ -264,6 +264,17 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     assert!(!guards::fee_too_high(&raised, 5.0, Some(1.25)));
     assert!(guards::fee_too_high(&raised, 5.0, Some(1.26)));
     assert!(guards::ceiling_refuse_path(&raised, Some(49.0), false));
+    println!(
+        "  opt16dec: signed-offer-first catalog<={}x-or-{}/day force<={}x high_mult>{}x budget={}/day breaker={}s probe=1 reclaim_defer bal>={} mult>{}x age<=12h spec_pin={}",
+        guards::CATALOG_MAX_MULT, guards::CATALOG_HIGH_MULT_DAILY_BUDGET,
+        guards::FORCE_MAX_MULT, guards::HIGH_MULT_THRESHOLD,
+        guards::HIGH_MULT_ATTEMPT_BUDGET, g.consec_fail_pause_secs,
+        guards::RECLAIM_DEFER_MIN_BALANCE, guards::RECLAIM_DEFER_MULT,
+        reclaim_native::SPEC_VERSION
+    );
+    assert!(!guards::catalog_allowed(Some(100.0), 2));
+    assert!(!guards::force_allowed(Some(100.0)));
+    assert!(guards::high_mult_budget_exhausted(Some(100.0), 8));
     println!("  guard math spot checks: ok");
     println!("self-test {}", if ok { "PASS" } else { "FAIL" });
     if ok {

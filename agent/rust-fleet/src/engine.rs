@@ -14,7 +14,7 @@ use crate::reclaim_native::{self, ReclaimMode};
 use crate::registry::Registry;
 use crate::session::{self, SessionRequest};
 use crate::state::AgentState;
-use crate::util::{date_utc, esc6, file_age_secs, iso_utc, now_epoch};
+use crate::util::{date_utc, esc6, file_age_secs, iso_utc, now_epoch, parse_iso};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -42,6 +42,13 @@ pub struct Engine {
     /// in-memory for the process lifetime (Node keeps sending; rollout
     /// must stop and investigate — see faucet_shot).
     shadow_disabled: Mutex<BTreeSet<u32>>,
+    /// Agents whose native-reclaim shadow hit a spec-pin mismatch:
+    /// shadow construction stops churning every cycle (16 Dec opt);
+    /// the Node bridge still submits on its normal throttle.
+    reclaim_shadow_disabled: Mutex<BTreeSet<u32>>,
+    /// Last observed faucet /limits funded flag + since when, for
+    /// flip stagger (funded pair first when treasury refills).
+    faucet_funded_state: Mutex<Option<(bool, i64)>>,
 }
 
 /// Spend-plan context computed once per cycle (master spend_plan locals).
@@ -60,6 +67,7 @@ pub struct SpendCtx {
     pub measured_value: Option<f64>, // median voucher delta when regime B
     pub prompt_tokens: f64,
     pub attempts: u32,
+    pub mult: Option<f64>,
     pub now: i64,
 }
 impl SpendCtx {
@@ -147,6 +155,8 @@ impl Engine {
             last_reclaim: Mutex::new(BTreeMap::new()),
             last_reclaim_node: Mutex::new(BTreeMap::new()),
             shadow_disabled: Mutex::new(BTreeSet::new()),
+            reclaim_shadow_disabled: Mutex::new(BTreeSet::new()),
+            faucet_funded_state: Mutex::new(None),
         }
     }
     fn get_json(&self, url: &str, timeout: u64) -> Option<Value> {
@@ -924,7 +934,11 @@ impl Engine {
             Some(f) => f.fee,
             None => return true,
         };
-        if ceiling_refuse_path(&g, self.fee_multiplier(now), sdk_path) {
+        let mult = self.fee_multiplier(now);
+        if ceiling_refuse_path(&g, mult, sdk_path) {
+            return true;
+        }
+        if sdk_path && high_mult_budget_exhausted(mult, st.attempts(now).count) {
             return true;
         }
         let floor = escrow_floor(&self.cfg.guards, low);
@@ -982,7 +996,7 @@ impl Engine {
                 // bridge part stays on the 10-min/affordable throttle.
                 // Native with a submitted_unknown polls resolution
                 // every cycle. Node mode unchanged.
-                let mode = self.reclaim_mode(agent);
+                let mode = self.effective_reclaim_mode(agent);
                 let (due, node_too) = {
                     let mut last = self.last_reclaim.lock().unwrap();
                     let prev = last.get(&agent.num).copied().unwrap_or(0);
@@ -1073,8 +1087,10 @@ impl Engine {
         }
     }
 
-    /// Spend plan: every guard in master order, then catalog 14B ->
-    /// fresh live-pick force -> merged signed offers. First counted
+    /// Spend plan: every guard in master order, then (funded,
+    /// 16 Dec opt) merged signed offers -> catalog 14B (gated) ->
+    /// fresh live-pick force (<=60x only); low-balance keeps the
+    /// master catalog -> force -> offer order unchanged. First counted
     /// attempt ends the plan; a fresh-fee recheck abort counts nothing
     /// and falls through to the next candidate/path (MISTAKES #57).
     pub fn spend_plan(&self, st: &AgentState, inputs: &SpendInputs, now: i64) -> String {
@@ -1174,16 +1190,83 @@ impl Engine {
             measured_value: self.sizing_regime(st).1,
             prompt_tokens: (PROMPT_POOL[(attempts.count as usize) % PROMPT_POOL.len()].len() as f64) / 4.0,
             attempts: attempts.count,
+            mult,
             now,
         };
-        if let Some(d) = self.catalog_path(st, inputs, &ctx) {
-            return d;
+        // High-mult probe budget (funded SDK): breakeven settle is
+        // ~52% at 100x escrow5 vs ~26% at 42x, so above 85x only
+        // 8 counted attempts/day; the full 24 resumes in dips.
+        if sdk_path && high_mult_budget_exhausted(mult, attempts.count) {
+            st.log(
+                "INFO",
+                &format!(
+                    "spend: high-mult probe budget exhausted attempts_today={} budget={} mult={:.2}x (>85x; full {} in dips)",
+                    attempts.count,
+                    HIGH_MULT_ATTEMPT_BUDGET,
+                    mult.unwrap_or(0.0),
+                    g.max_attempts_per_day
+                ),
+                now,
+            );
+            return refuse(
+                st,
+                &format!(
+                    "high-mult probe budget {}/{} at >85x (full {} in dips)",
+                    attempts.count, HIGH_MULT_ATTEMPT_BUDGET, g.max_attempts_per_day
+                ),
+            );
         }
-        if let Some(d) = self.live_pick_path(st, inputs, &ctx) {
-            return d;
-        }
-        if let Some(d) = self.offer_path(st, inputs, &ctx) {
-            return d;
+        if low {
+            // Friends low-balance signed path unchanged (master order).
+            if let Some(d) = self.catalog_path(st, inputs, &ctx) {
+                return d;
+            }
+            if let Some(d) = self.live_pick_path(st, inputs, &ctx) {
+                return d;
+            }
+            if let Some(d) = self.offer_path(st, inputs, &ctx) {
+                return d;
+            }
+        } else {
+            // Signed-offer preferred (audit settle 23/30 vs catalog
+            // 2/27, force 0/3). Catalog only when no signed attempt
+            // counted AND catalog_allowed(mult, catalog_today);
+            // force only <=60x (busy/cooldown/blacklist/fleet-lock
+            // gates inside live_pick_path still bind).
+            if let Some(d) = self.offer_path(st, inputs, &ctx) {
+                return d;
+            }
+            let cat_today = st.catalog_attempts_today(now);
+            if catalog_allowed(mult, cat_today) {
+                if let Some(d) = self.catalog_path(st, inputs, &ctx) {
+                    return d;
+                }
+            } else {
+                st.log(
+                    "INFO",
+                    &format!(
+                        "spend: catalog path refused mult={} catalog_attempts_today={}/{} (signed-offer preferred)",
+                        mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()),
+                        cat_today,
+                        CATALOG_HIGH_MULT_DAILY_BUDGET
+                    ),
+                    now,
+                );
+            }
+            if force_allowed(mult) {
+                if let Some(d) = self.live_pick_path(st, inputs, &ctx) {
+                    return d;
+                }
+            } else {
+                st.log(
+                    "INFO",
+                    &format!(
+                        "spend: live-pick force refused mult={} (>60x force disabled)",
+                        mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into())
+                    ),
+                    now,
+                );
+            }
         }
         // flopmesh-force fallback stays DISABLED (proven dead, #52):
         // not ported as a live path; FLOPMESH_FORCE opt-in is not
@@ -1212,9 +1295,12 @@ impl Engine {
     }
 
     fn miner_blocked(&self, st: &AgentState, miner: &str, now: i64) -> bool {
-        // miner_cooled_off: time-cooled OR blacklisted, all paths.
+        // miner_cooled_off: time-cooled OR blacklisted OR own-history
+        // demoted (<50% settle after 2+ tries, 2h cool), all paths.
+        let outcomes = st.miner_outcomes();
         miner_cooled(&st.cooled_miners(), miner, now)
-            || miner_blacklisted(&self.cfg.guards, st.miner_outcomes().get(miner), now)
+            || miner_blacklisted(&self.cfg.guards, outcomes.get(miner), now)
+            || miner_demoted(outcomes.get(miner), now)
     }
     /// Flopscan miner gate with master cooldowns: hard skip cools
     /// 120m, soft skip (refunds/saturation/capacity) cools 10m.
@@ -1267,6 +1353,10 @@ impl Engine {
             }
             if self.registry.in_use_by_other(miner, &st.cfg.address, ctx.now) {
                 st.log("INFO", &format!("spend: catalog miner {} fleet-in-use — next choice", miner), ctx.now);
+                continue;
+            }
+            if miner_busy(choice.in_progress, choice.waiting, g) {
+                st.log("INFO", &format!("spend: catalog miner {} busy in_progress={:?} waiting={:?} — next choice", miner, choice.in_progress, choice.waiting), ctx.now);
                 continue;
             }
             let sizing = ctx.escrow_sizing(g, choice.min_escrow, choice.min_escrow, "qwen/qwen3-14b", None);
@@ -1444,6 +1534,11 @@ impl Engine {
         let mut sorted = inputs.candidates.clone();
         if ctx.low {
             sort_low_offer(&mut sorted, ctx.now);
+        } else {
+            // Prefer miners with own settle history (stable sort
+            // keeps the funded quality order inside each tier).
+            let outcomes = st.miner_outcomes();
+            sorted.sort_by_key(|c| miner_history_tier(outcomes.get(&c.miner)));
         }
         let mut gated = 0;
         let mut skips = 0;
@@ -1466,6 +1561,10 @@ impl Engine {
                 continue;
             }
             if self.registry.in_use_by_other(&cand.miner, &st.cfg.address, ctx.now) {
+                continue;
+            }
+            if miner_busy(cand.in_progress, cand.waiting, g) {
+                st.log("INFO", &format!("spend: offer miner {} busy in_progress={:?} waiting={:?} — next candidate", cand.miner, cand.in_progress, cand.waiting), ctx.now);
                 continue;
             }
             let sizing = ctx.escrow_sizing(g, cand.min_escrow, cand.min_escrow, &cand.model_slug, cand.paid_per_gn);
@@ -1591,7 +1690,7 @@ impl Engine {
         if let Some(r) = recheck {
             req.fee_estimate = r.fee;
         }
-        let outcome = self.execute_session(st, &req, ctx.now);
+        let outcome = self.execute_session(st, &req, ctx.now, ctx.mult);
         self.registry.release(&req.miner, &st.cfg.address, now_epoch());
         Some(format!(
             "attempt outcome={:?} label={} miner={} escrow={:.6}",
@@ -1653,7 +1752,7 @@ impl Engine {
         best_live_offer(&v, low)
     }
 
-    fn execute_session(&self, st: &AgentState, req: &SessionRequest, now: i64) -> Outcome {
+    fn execute_session(&self, st: &AgentState, req: &SessionRequest, now: i64, mult: Option<f64>) -> Outcome {
         let g_owned = self.agent_guards(&st.cfg, req.sdk_path);
         let g = &g_owned;
         st.begin_attempt(now, &req.label, &req.miner, req.escrow);
@@ -1790,8 +1889,36 @@ impl Engine {
                     );
                 }
             }
-            Outcome::Unknown => {}
+            Outcome::Unknown => {
+                // Unknown counts as a non-settle for the regime
+                // breaker + miner history (16 Dec audit burn).
+                st.record_miner_outcome(&req.miner, false, now2);
+                let mut t = st.fail_tracker();
+                t.note(g, outcome, now2);
+                st.save_fail_tracker(&t, false);
+                st.cool_miner(&req.miner, g.miner_cool_mins, now2);
+            }
         }
+        st.append_session_record(&json!({
+            "ts": iso_utc(now2),
+            "started_at": now,
+            "finished_at": now2,
+            "duration_secs": now2 - now,
+            "agent": st.cfg.label(),
+            "path": req.label,
+            "via": req.via,
+            "miner": req.miner,
+            "model": req.model,
+            "escrow": req.escrow,
+            "fee_estimate": req.fee_estimate,
+            "mult": mult,
+            "sdk_path": req.sdk_path,
+            "outcome": format!("{:?}", outcome),
+            "error_class": last.get("error_class").and_then(|v| v.as_str()).unwrap_or(""),
+            "channel": last.get("channel").and_then(|v| v.as_str()).unwrap_or(""),
+            "wrapper_exit": res.rc,
+            "sizing_reason": req.sizing_reason,
+        }));
         st.put(
             "last_spend_decision",
             &format!("{} outcome={:?} wrapper_exit={} (attempt counted)", req.label, outcome, res.rc),
@@ -1874,6 +2001,20 @@ impl Engine {
         )
     }
 
+    /// Shadow stops churning after a spec-pin mismatch: effective
+    /// mode becomes Node (bridge still submits on its throttle)
+    /// until the daemon restarts with an updated pin.
+    pub fn effective_reclaim_mode(&self, agent: &AgentConfig) -> ReclaimMode {
+        let mode = self.reclaim_mode(agent);
+        if mode == ReclaimMode::Shadow
+            && self.reclaim_shadow_disabled.lock().unwrap().contains(&agent.num)
+        {
+            ReclaimMode::Node
+        } else {
+            mode
+        }
+    }
+
     /// Per-cycle reclaim (master reclaim_check): tracked channels only,
     /// under the known_channels flock. Node mode: Node bridge submits
     /// (unchanged). Shadow: native construct+sign+price, then Node
@@ -1922,7 +2063,35 @@ impl Engine {
                     .into()
             }
         };
-        let mode = self.reclaim_mode(agent);
+        // Reclaim deferral (16 Dec opt): ample balance + mult>70x
+        // + young channel => wait for a dip instead of paying
+        // ~1.35 FLOP timeout fees at 100x (audit x12). Below-1 /
+        // below-3 / old-channel / unknown-age never defer.
+        {
+            let st = AgentState::new(agent.clone());
+            let now = now_epoch();
+            let oldest_age = st
+                .known_channels()
+                .iter()
+                .filter_map(|e| {
+                    e.get("first_seen_utc")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_iso)
+                })
+                .map(|seen| now - seen)
+                .max();
+            let bal = st.balance();
+            let mult = self.fee_multiplier(now);
+            if reclaim_defer(bal, mult, oldest_age) {
+                return format!(
+                    "reclaim: deferred balance={:.3} mult={:.2}x oldest_channel_age={}s (submit at <=70x, balance<15, or age>12h)",
+                    bal.unwrap_or(0.0),
+                    mult.unwrap_or(0.0),
+                    oldest_age.unwrap_or(0)
+                );
+            }
+        }
+        let mode = self.effective_reclaim_mode(agent);
         if mode == ReclaimMode::Node {
             return match self.run_node_bridge(agent, "reclaim-timeout.mjs", &["--live"], 180) {
                 Some((rc, tail)) => format!("reclaim rc={} {}", rc, tail),
@@ -1934,6 +2103,11 @@ impl Engine {
             transport: self.transport.as_ref(),
         };
         let run = reclaim_native::run_reclaim_native(agent, &rpc, mode, 60);
+        if mode == ReclaimMode::Shadow
+            && run.fallback.as_deref().map(|f| f.contains("spec_pin_mismatch")).unwrap_or(false)
+        {
+            self.reclaim_shadow_disabled.lock().unwrap().insert(agent.num);
+        }
         let mut msg = run.lines.join(" | ");
         if let Some(why) = &run.fallback {
             msg.push_str(&format!(
@@ -2046,9 +2220,87 @@ impl Engine {
     /// slept a fixed 30s, spawning the Node claim bridge far more
     /// often than the faucet's own pacing asked for.
     pub fn faucet_shot(&self, agent: &AgentConfig, now: i64) -> (String, i64) {
+        let (msg, wait) = self.faucet_shot_inner(agent, now);
+        (format!("{} {}", iso_utc(now), msg), wait)
+    }
+    fn faucet_shot_inner(&self, agent: &AgentConfig, now: i64) -> (String, i64) {
         let st = AgentState::new(agent.clone());
         if self.cfg.staging || self.cfg.dry_run || self.cfg.no_spend {
             return ("faucet: staging/dry-run — no claim shot".into(), 30);
+        }
+        // Treasury gate + grant priority (16 Dec opt): poll /limits
+        // (60s fleet cache); funded:false backs every agent off
+        // 5 min instead of firing into an empty treasury. Queued
+        // receipt polls still proceed. On a false->true flip the
+        // funded pair shoots first (01, +60s 06, +120s the day's
+        // priority friend, +600s everyone else); steady-state
+        // minimum intervals keep non-priority agents at 30 min so
+        // the per-IP 3 grants/day cap is spent on 01/06+1 friend.
+        {
+            let queued = st
+                .get_json("faucet_claim.json")
+                .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "queued"))
+                .unwrap_or(false);
+            if !queued {
+                let limits = self.cached_json("faucet-limits", 60, faucet::LIMITS_URL, 15);
+                let funded = limits.as_ref().and_then(faucet::parse_limits_funded);
+                if let Some(f) = funded {
+                    let mut state = self.faucet_funded_state.lock().unwrap();
+                    match *state {
+                        Some((prev, _)) if prev != f => *state = Some((f, now)),
+                        None => *state = Some((f, now)),
+                        _ => {}
+                    }
+                }
+                if funded == Some(false) {
+                    return (
+                        "faucet: treasury funded=false (/limits) — backing off 300s, no shot".into(),
+                        300,
+                    );
+                }
+                let day = now.div_euclid(86_400);
+                let flip_age = {
+                    let state = self.faucet_funded_state.lock().unwrap();
+                    match *state {
+                        Some((true, since)) => Some(now - since),
+                        _ => None,
+                    }
+                };
+                let flip_delay = if agent.num == 1 {
+                    0
+                } else if agent.num == 6 {
+                    60
+                } else if faucet::faucet_priority(agent.num, day) {
+                    120
+                } else {
+                    600
+                };
+                if let Some(age) = flip_age {
+                    if age < flip_delay {
+                        return (
+                            format!(
+                                "faucet: funded flip stagger — priority agents first, waiting {}s",
+                                (flip_delay - age).min(300)
+                            ),
+                            (flip_delay - age).min(300),
+                        );
+                    }
+                }
+                let min_interval = faucet::faucet_min_interval_secs(agent.num, day);
+                let last_shot: i64 = st.get("last_faucet_shot_at").parse().unwrap_or(0);
+                if last_shot > 0 && now - last_shot < min_interval {
+                    let wait = (min_interval - (now - last_shot)).min(300);
+                    return (
+                        format!(
+                            "faucet: priority pacing min_interval={}s priority={} — waiting {}s",
+                            min_interval,
+                            faucet::faucet_priority(agent.num, day),
+                            wait
+                        ),
+                        wait,
+                    );
+                }
+            }
         }
         // Permit before decide(): nonce/egress decisions must be made
         // with a bridge slot held, never queued stale behind others.
@@ -2088,6 +2340,7 @@ impl Engine {
                 ("submit", nonce, egress)
             }
         };
+        st.put("last_faucet_shot_at", &now.to_string());
         // resolve egress to a proxy line (never logged with credentials)
         let mut proxy_line: Option<String> = None;
         let mut via = "direct".to_string();
@@ -2548,15 +2801,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, now: 0 };
+            ratio_floor: 0.88, target: 2.5, low: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, now: 0 };
+            ratio_floor: 0.5, target: 0.5, low: true, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, now: 0 };
+            ratio_floor: 0.54, target: 0.54, low: true, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides
