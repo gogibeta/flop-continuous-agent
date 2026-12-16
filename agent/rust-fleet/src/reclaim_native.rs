@@ -13,7 +13,10 @@
 //!
 //! Chain facts pinned from live metadata 14 Dec 2026 (Phase 3
 //! prototype, byte-parity vs @polkadot/api, 5 vectors): pallet
-//! ComputeChannel=103, spec 1014049, tx_version 2, genesis below,
+//! ComputeChannel=103, spec 1014057 (pin updated 16 Dec 2026: live
+//! state_getRuntimeVersion specVersion=1014057, transactionVersion=2
+//! unchanged, genesis unchanged; shadow constructions re-prove the
+//! extrinsic/storage layout before any native submit canary), tx_version 2, genesis below,
 //! signed extensions CheckNonZeroSender..CheckMetadataHash(mode
 //! Disabled), mortal era period 512 anchored at finalized head, tip 0,
 //! nonce = system_accountNextIndex (Node bridge defaults, matched).
@@ -66,7 +69,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const SPEC_VERSION: u32 = 1014049;
+pub const SPEC_VERSION: u32 = 1014057;
 pub const TX_VERSION: u32 = 2;
 pub const GENESIS_HEX: &str =
     "918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";

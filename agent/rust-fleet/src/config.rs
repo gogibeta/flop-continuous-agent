@@ -21,7 +21,7 @@ pub struct Guards {
     pub funded_floor: f64,         // 0.6
     pub low_balance_floor: f64,    // 0.5 (miner_paid 0.425 exactly)
     pub low_balance_prefer: f64,   // 0.6 whenever affordable
-    pub consec_fail_pause_secs: i64, // 3 proven fails -> 1800s
+    pub consec_fail_pause_secs: i64, // 3 consecutive non-settles (incl Unknown) -> 3600s regime breaker (16 Dec opt)
     pub consec_fail_limit: u32,    // 3
     pub blacklist_min_fails: u32,  // >=3 fails, 0 settled, last fail <24h
     pub blacklist_window_secs: i64, // 86400
@@ -62,7 +62,7 @@ impl Default for Guards {
             funded_floor: 0.6,
             low_balance_floor: 0.5,
             low_balance_prefer: 0.6,
-            consec_fail_pause_secs: 1800,
+            consec_fail_pause_secs: 3600,
             consec_fail_limit: 3,
             blacklist_min_fails: 3,
             blacklist_window_secs: 86_400,

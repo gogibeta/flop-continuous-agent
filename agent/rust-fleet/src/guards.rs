@@ -310,8 +310,62 @@ impl Attempts {
     }
 }
 
-/// 3 consecutive proven failures -> 30-min pause. Unknown neither resets
-/// nor increments; settled resets and clears faucet spend gate.
+/// 16 Dec optimisation constants (audit: catalog settle 2/27 vs
+/// signed-offer 23/30; breakeven settle 52% at 100x escrow5 vs 26%
+/// at 42x). Not env-tunable: guard changes need explicit approval.
+pub const CATALOG_MAX_MULT: f64 = 60.0; // catalog free below this
+pub const CATALOG_HIGH_MULT_DAILY_BUDGET: u32 = 2; // catalog attempts/day above it
+pub const FORCE_MAX_MULT: f64 = 60.0; // live-pick force disabled above this
+pub const HIGH_MULT_THRESHOLD: f64 = 85.0;
+pub const HIGH_MULT_ATTEMPT_BUDGET: u32 = 8; // funded counted attempts/day while >85x
+pub const RECLAIM_DEFER_MULT: f64 = 70.0;
+pub const RECLAIM_DEFER_MIN_BALANCE: f64 = 15.0;
+pub const RECLAIM_DEFER_MAX_AGE_SECS: i64 = 12 * 3600;
+pub const MINER_DEMOTE_COOLDOWN_SECS: i64 = 2 * 3600;
+
+/// Catalog path allowed only at <=60x, or within 2 catalog
+/// attempts/day above 60x. Unknown multiplier fails closed.
+pub fn catalog_allowed(mult: Option<f64>, catalog_attempts_today: u32) -> bool {
+    match mult {
+        Some(m) if m <= CATALOG_MAX_MULT => true,
+        Some(_) => catalog_attempts_today < CATALOG_HIGH_MULT_DAILY_BUDGET,
+        None => false,
+    }
+}
+/// Live-pick force disabled above 60x (0/3 audit, busy-miner picks).
+pub fn force_allowed(mult: Option<f64>) -> bool {
+    mult.map(|m| m <= FORCE_MAX_MULT).unwrap_or(false)
+}
+/// Funded high-mult probe budget: while >85x, at most 8 counted
+/// attempts/day; full 24 resumes in dips. Friends/CLI never reach
+/// >49x, so this binds only the funded SDK path by construction.
+pub fn high_mult_budget_exhausted(mult: Option<f64>, attempts_today: u32) -> bool {
+    mult.map(|m| m > HIGH_MULT_THRESHOLD).unwrap_or(false)
+        && attempts_today >= HIGH_MULT_ATTEMPT_BUDGET
+}
+/// Defer a reclaim submit only when balance is ample, multiplier
+/// high, and the oldest tracked channel is young (age known).
+/// Unknown age / low balance / dip => never defer (escrow needed).
+pub fn reclaim_defer(balance: Option<f64>, mult: Option<f64>, oldest_age_secs: Option<i64>) -> bool {
+    match (balance, mult, oldest_age_secs) {
+        (Some(b), Some(m), Some(age)) => {
+            b >= RECLAIM_DEFER_MIN_BALANCE && m > RECLAIM_DEFER_MULT && age <= RECLAIM_DEFER_MAX_AGE_SECS
+        }
+        _ => false,
+    }
+}
+/// Busy thresholds on every path (in_progress>=5 / waiting>=10).
+pub fn miner_busy(in_progress: Option<i64>, waiting: Option<i64>, g: &Guards) -> bool {
+    in_progress.map(|v| v >= g.live_pick_max_in_progress).unwrap_or(false)
+        || waiting.map(|v| v >= g.live_pick_max_waiting).unwrap_or(false)
+}
+
+/// 3 consecutive non-settles -> 60-min regime-breaker pause.
+/// Unknown (incl wrapper-timeout with channel) counts: audit showed
+/// agent-01 burning 17 attempts because Unknown never tripped the
+/// old proven-failure pause. Preopen (proven no channel/no spend)
+/// still does not count. After a pause, one probe attempt is
+/// allowed; a non-settling probe re-pauses for another 60 min.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Settled,
@@ -323,6 +377,7 @@ pub enum Outcome {
 pub struct FailTracker {
     pub consec: u32,
     pub paused_until: i64,
+    pub probe_pending: bool,
 }
 impl FailTracker {
     pub fn note(&mut self, g: &Guards, outcome: Outcome, now: i64) -> bool {
@@ -330,18 +385,26 @@ impl FailTracker {
         match outcome {
             Outcome::Settled => {
                 self.consec = 0;
+                self.probe_pending = false;
                 false
             }
-            Outcome::Failed => {
-                self.consec += 1;
-                if self.consec >= g.consec_fail_limit {
+            Outcome::Failed | Outcome::Unknown => {
+                if self.probe_pending {
+                    // Probe attempt did not settle: regime unchanged.
                     self.paused_until = now + g.consec_fail_pause_secs;
                     self.consec = 0;
                     return true;
                 }
+                self.consec += 1;
+                if self.consec >= g.consec_fail_limit {
+                    self.paused_until = now + g.consec_fail_pause_secs;
+                    self.consec = 0;
+                    self.probe_pending = true;
+                    return true;
+                }
                 false
             }
-            Outcome::Unknown | Outcome::Preopen => false,
+            Outcome::Preopen => false,
         }
     }
     pub fn paused(&self, now: i64) -> bool {
@@ -390,6 +453,31 @@ pub fn miner_blacklisted(g: &Guards, e: Option<&MinerOutcome>, now: i64) -> bool
                 .unwrap_or(false)
         }
         _ => false,
+    }
+}
+/// Own-history demotion (16 Dec opt): settle rate <50% after 2+
+/// own tries cools the miner 2h from its last own outcome. The
+/// 24h blacklist (>=3 fails, 0 settled) still applies on top.
+pub fn miner_demoted(e: Option<&MinerOutcome>, now: i64) -> bool {
+    match e {
+        Some(e) => {
+            let tries = e.settled + e.failed;
+            tries >= 2
+                && e.settled * 2 < tries
+                && parse_iso(&e.last_utc)
+                    .map(|t| now - t < MINER_DEMOTE_COOLDOWN_SECS)
+                    .unwrap_or(false)
+        }
+        None => false,
+    }
+}
+/// Own-history preference tier: 0 proven (>=50% own settle rate,
+/// at least one settle), 1 unknown, 2 demoted-quality (<50%, 2+).
+pub fn miner_history_tier(e: Option<&MinerOutcome>) -> u8 {
+    match e {
+        Some(e) if e.settled >= 1 && e.settled >= e.failed => 0,
+        Some(e) if e.settled + e.failed >= 2 && e.settled * 2 < e.settled + e.failed => 2,
+        _ => 1,
     }
 }
 pub fn miner_cooled(cooled: &BTreeMap<String, f64>, miner: &str, now: i64) -> bool {
@@ -694,17 +782,65 @@ mod tests {
         assert!(a.exhausted(&g()));
         let a = Attempts::today("2026-12-14", "garbage", "2026-12-14");
         assert_eq!(a.count, 0);
-        let mut t = FailTracker { consec: 0, paused_until: 0 };
+        // Unknown counts toward the 60-min regime breaker (16 Dec).
+        let mut t = FailTracker { consec: 0, paused_until: 0, probe_pending: false };
         assert!(!t.note(&g(), Outcome::Failed, 1000));
         assert!(!t.note(&g(), Outcome::Unknown, 1000));
-        assert_eq!(t.consec, 1);
-        assert!(!t.note(&g(), Outcome::Failed, 1000));
-        assert!(t.note(&g(), Outcome::Failed, 1000));
-        assert!(t.paused(1000 + 1799));
-        assert!(!t.paused(1000 + 1800));
-        let mut t = FailTracker { consec: 2, paused_until: 0 };
-        t.note(&g(), Outcome::Settled, 0);
+        assert_eq!(t.consec, 2);
+        assert!(!t.note(&g(), Outcome::Preopen, 1000), "preopen never counts");
+        assert_eq!(t.consec, 2);
+        assert!(t.note(&g(), Outcome::Unknown, 1000));
+        assert!(t.paused(1000 + 3599));
+        assert!(!t.paused(1000 + 3600));
+        assert!(t.probe_pending);
+        // Non-settling probe re-pauses another 60 min.
+        assert!(t.note(&g(), Outcome::Failed, 1000 + 3600));
+        assert!(t.paused(1000 + 3600 + 3599));
+        assert!(t.probe_pending);
+        // Settling probe clears the breaker.
+        t.note(&g(), Outcome::Settled, 1000 + 7200);
         assert_eq!(t.consec, 0);
+        assert!(!t.probe_pending);
+    }
+    #[test]
+    fn path_gating_budgets_and_deferral() {
+        assert!(catalog_allowed(Some(60.0), 99));
+        assert!(catalog_allowed(Some(100.0), 1));
+        assert!(!catalog_allowed(Some(100.0), 2), "catalog budget spent at 100x");
+        assert!(!catalog_allowed(None, 0));
+        assert!(force_allowed(Some(60.0)));
+        assert!(!force_allowed(Some(60.1)));
+        assert!(!force_allowed(None));
+        assert!(!high_mult_budget_exhausted(Some(85.0), 24), "dip: full 24");
+        assert!(!high_mult_budget_exhausted(Some(100.0), 7));
+        assert!(high_mult_budget_exhausted(Some(100.0), 8));
+        assert!(!high_mult_budget_exhausted(None, 24));
+        assert!(reclaim_defer(Some(15.0), Some(71.0), Some(3600)));
+        assert!(!reclaim_defer(Some(14.9), Some(100.0), Some(3600)), "escrow needed");
+        assert!(!reclaim_defer(Some(50.0), Some(70.0), Some(3600)), "dip: submit");
+        assert!(!reclaim_defer(Some(50.0), Some(100.0), Some(12 * 3600 + 1)), "old channel");
+        assert!(!reclaim_defer(Some(50.0), Some(100.0), None), "unknown age never defers");
+        assert!(!reclaim_defer(None, Some(100.0), Some(1)));
+        assert!(miner_busy(Some(5), None, &g()));
+        assert!(miner_busy(None, Some(10), &g()));
+        assert!(!miner_busy(Some(4), Some(9), &g()));
+        assert!(!miner_busy(None, None, &g()));
+    }
+    #[test]
+    fn miner_demotion_and_tier() {
+        let now = crate::util::parse_iso("2026-12-16T12:00:00Z").unwrap();
+        let bad = MinerOutcome { settled: 1, failed: 2, last: "failed".into(), last_utc: "2026-12-16T11:00:00Z".into() };
+        assert!(miner_demoted(Some(&bad), now), "<50% after 2+ tries, 2h cool");
+        assert_eq!(miner_history_tier(Some(&bad)), 2);
+        let stale = MinerOutcome { last_utc: "2026-12-16T09:59:59Z".into(), ..bad.clone() };
+        assert!(!miner_demoted(Some(&stale), now), "cooldown expired");
+        let good = MinerOutcome { settled: 3, failed: 1, last: "settled".into(), last_utc: "2026-12-16T11:00:00Z".into() };
+        assert!(!miner_demoted(Some(&good), now));
+        assert_eq!(miner_history_tier(Some(&good)), 0);
+        let one = MinerOutcome { settled: 0, failed: 1, last: "failed".into(), last_utc: "2026-12-16T11:00:00Z".into() };
+        assert!(!miner_demoted(Some(&one), now), "one try is not a pattern");
+        assert_eq!(miner_history_tier(Some(&one)), 1);
+        assert_eq!(miner_history_tier(None), 1);
     }
     #[test]
     fn blacklist_and_cooldown() {
