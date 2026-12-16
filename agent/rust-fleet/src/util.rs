@@ -488,7 +488,20 @@ pub fn flop_amount(v: &serde_json::Value) -> Option<f64> {
     Some(if n > 10_000.0 { n / 1e18 } else { n })
 }
 pub fn esc6(x: f64) -> String {
-    format!("{:.6}", x)
+    // Normalize -0.0 (and tiny negatives rounding to it): "-0.000000"
+    // in state/dashboard reads as a negative balance bug.
+    let s = format!("{:.6}", x);
+    if s == "-0.000000" { "0.000000".to_string() } else { s }
+}
+/// Non-negative finite amount or unknown: negative / NaN / infinite
+/// balance-voucher reads are clamped to unknown (None), never shown
+/// or spent against; -0.0 normalizes to 0.0.
+pub fn nonnegative_amount(x: f64) -> Option<f64> {
+    if x.is_finite() && x >= 0.0 {
+        Some(if x == 0.0 { 0.0 } else { x })
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -543,6 +556,17 @@ mod tests {
         assert!(atomic_write_str_fast_if_changed(&p, "b").unwrap());
         assert!(!atomic_write_str_fast_if_changed(&p, "b").unwrap());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "b");
+    }
+    #[test]
+    fn amount_normalization() {
+        assert_eq!(esc6(-0.0), "0.000000");
+        assert_eq!(esc6(-0.0000001), "0.000000");
+        assert_eq!(esc6(1.5), "1.500000");
+        assert_eq!(nonnegative_amount(-0.0), Some(0.0));
+        assert_eq!(nonnegative_amount(0.0), Some(0.0));
+        assert_eq!(nonnegative_amount(-1.0), None);
+        assert_eq!(nonnegative_amount(f64::NAN), None);
+        assert_eq!(nonnegative_amount(f64::INFINITY), None);
     }
     #[test]
     fn flock_daemon_and_file_lock_exclusive() {

@@ -137,8 +137,8 @@ for N in $(seq 1 "$AGENT_COUNT"); do
   KS="$D/keys/agent-$NN.json"; PW_FILE="$D/keys/.password"
   eval "CAP_IN=\${AGENT_${NN}_ESCROW_CAP_FLOP:-}"
   AGENT_CAP="${CAP_IN:-${SPEND_MAX_ESCROW_FLOP:-2.5}}"
-  python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0.5 <= v <= 5.0 else 1)" "$AGENT_CAP" \
-    || die "AGENT_${NN}_ESCROW_CAP_FLOP must be 0.5-5.0, got $AGENT_CAP"
+  python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0.5 <= v <= 27.0 else 1)" "$AGENT_CAP" \
+    || die "AGENT_${NN}_ESCROW_CAP_FLOP must be 0.5-27.0, got $AGENT_CAP"
   eval "SDK_MULT_IN=\${AGENT_${NN}_SDK_MAX_MULT:-}"
   AGENT_SDK_MULT="${SDK_MULT_IN:-85}"
   python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0 < v <= 100 else 1)" "$AGENT_SDK_MULT" \
@@ -153,6 +153,9 @@ for N in $(seq 1 "$AGENT_COUNT"); do
   eval "APPROVED_IN=\${AGENT_${NN}_FUNDED_SDK_APPROVED:-}"
   AGENT_APPROVED="${APPROVED_IN:-0}"
   case "$AGENT_APPROVED" in 0|1) ;; *) die "AGENT_${NN}_FUNDED_SDK_APPROVED must be 0 or 1, got $AGENT_APPROVED";; esac
+  eval "PAR_IN=\${AGENT_${NN}_MAX_PARALLEL_SESSIONS:-}"
+  AGENT_PAR="${PAR_IN:-1}"
+  case "$AGENT_PAR" in 1|2|3) ;; *) die "AGENT_${NN}_MAX_PARALLEL_SESSIONS must be 1-3, got $AGENT_PAR";; esac
   eval "KS_IN=\${AGENT_${NN}_KEYSTORE_FILE:-}"
   eval "PW_IN=\${AGENT_${NN}_PASSWORD:-}"
 
@@ -244,6 +247,7 @@ export FEE_MAX_FLOP=${FEE_MAX_FLOP:-1.0}
 export SDK_MAX_MULT=$AGENT_SDK_MULT
 export SDK_FEE_MAX_FLOP=$AGENT_SDK_FEE
 export FUNDED_SDK_APPROVED=$AGENT_APPROVED
+export MAX_PARALLEL_SESSIONS=$AGENT_PAR
 export FLOP_RPC_URL=$FLOP_RPC_URL
 cd $D || exit 1
 exec $BIN run --root $FLEET_ROOT --confirm-spend "\$@"

@@ -96,7 +96,43 @@ DRY_RUN="${DRY_RUN:-0}"
 # covers manual runs. The live-pick force path passes its own RPC.
 RPC="${RPC:-wss://flop-testnet-rpc.publicnode.com}"
 
-fail() { echo "ERROR: $*" >&2; exit 1; }
+OUT_DIR=""
+SESSION_STARTED_AT=""
+# fail "msg" [preflight_code]: after OUT_DIR exists, also write
+# failure.txt + state/last_session.json (error_class=preflight_*)
+# so the daemon classifies THIS attempt instead of reading a stale
+# last_session from an earlier session.
+fail() {
+  local msg="$1" code="${2:-preflight_failed}"
+  echo "ERROR: $msg" >&2
+  if [ -n "${OUT_DIR:-}" ] && [ -d "$OUT_DIR" ]; then
+    printf '%s\n' "$msg" > "$OUT_DIR/failure.txt" 2>/dev/null || echo "WARN: could not write $OUT_DIR/failure.txt" >&2
+    mkdir -p "$FLOP_DIR/state" 2>/dev/null || true
+    python3 - "$FLOP_DIR/state/last_session.json" "$code" "$msg" \
+      "${MINER:-}" "${MODEL:-}" "${MAX_FLOP:-0}" "${MAX_DURATION:-0}" \
+      "${FEE_ESTIMATE:-0}" "${BAL_BEFORE:-unknown}" "${SESSION_STARTED_AT:-0}" \
+      "${VIA:-}" "${ENDPOINT:-}" <<'PYEOF' || echo "WARN: could not write preflight last_session.json" >&2
+import json, os, sys, time
+dst, code, msg = sys.argv[1], sys.argv[2], sys.argv[3]
+def num(x, d=0.0):
+    try: return float(x)
+    except Exception: return d
+row = {
+    "exit": 1, "miner": sys.argv[4], "model": sys.argv[5],
+    "escrow": num(sys.argv[6]), "duration": int(num(sys.argv[7])),
+    "fee_estimate": num(sys.argv[8]),
+    "balance_before": sys.argv[9], "balance_after": "unknown",
+    "channel": "", "settle_tx": "", "error_class": code,
+    "cooperative": None, "failure": msg,
+    "started_at": int(num(sys.argv[10])), "finished_at": int(time.time()),
+    "via": sys.argv[11], "endpoint": sys.argv[12],
+}
+tmp = dst + ".tmp." + str(os.getpid())
+json.dump(row, open(tmp, "w"), indent=2); os.replace(tmp, dst)
+PYEOF
+  fi
+  exit 1
+}
 
 [ -n "${MINER:-}" ]    || fail "MINER is required (ss58 from a fresh signed offer)"
 [ -n "${MODEL:-}" ]    || fail "MODEL is required (model slug from the offer)"
@@ -121,14 +157,14 @@ esac
 # Escrow/fee caps: per-agent (daemon passes ESCROW_CAP_FLOP /
 # FEE_MAX_FLOP / SDK_MAX_MULT). Above fleet defaults (escrow 2.5,
 # fee 1.0) is honoured ONLY in sdk mode (funded agent-01/06,
-# user-approved 16 Dec 2026: escrow cap 5, fee gate 1.25, ceiling
+# user-approved 17 Dec 2026: escrow ceiling 27 (adaptive sizing), fee 1.25, ceiling
 # 100x); cli mode hard-caps escrow 2.5 / fee 1.0 so a friend can
 # never inherit funded caps by config copy-paste.
 python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-85}" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, duration 600-1200, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-85})"
 import sys
 esc, fee, fee_max, cap, duration = map(float, sys.argv[1:6])
 sdk = sys.argv[6] == "sdk"
-hard_cap = 5.0 if sdk else 2.5
+hard_cap = 27.0 if sdk else 2.5
 hard_fee = 1.25 if sdk else 1.0
 try:
     sdk_mult = float(sys.argv[7])
@@ -221,13 +257,17 @@ except Exception:
     print("unknown"); raise SystemExit
 if value > 10000:
     value /= 10**18
+if value < 0:
+    print("unknown"); raise SystemExit
+if value == 0:
+    value = 0.0  # normalize -0.0
 print(f"{value:.10f}")
 PY
 }
 
 SESSION_STARTED_AT="$(date +%s)"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-OUT_DIR="$FLOP_DIR/sessions/$STAMP-${MINER:0:8}"
+OUT_DIR="$FLOP_DIR/sessions/$STAMP-${MINER:0:8}-${SESSION_ATTEMPT_ID:-solo}"
 mkdir -p "$OUT_DIR"
 printf '%q ' "${CMD[@]}" > "$OUT_DIR/command.txt"; echo >> "$OUT_DIR/command.txt"
 
@@ -245,9 +285,10 @@ if [ "$BAL_BEFORE" = "unknown" ] || [ -z "$BAL_BEFORE" ]; then
     [ -n "$BAL_BEFORE" ] && [ "$BAL_BEFORE" != "unknown" ] && echo "Balance before (mintfleet fallback): $BAL_BEFORE FLOP"
   fi
 fi
-[ -n "$BAL_BEFORE" ] && [ "$BAL_BEFORE" != "unknown" ] || fail "balance UNKNOWN from flopscan and mintfleet — refusing to spend blind"
+case "$BAL_BEFORE" in -*) BAL_BEFORE="unknown" ;; esac
+[ -n "$BAL_BEFORE" ] && [ "$BAL_BEFORE" != "unknown" ] || fail "balance UNKNOWN from flopscan and mintfleet — refusing to spend blind" preflight_balance_unknown
 python3 - "$BAL_BEFORE" "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" <<'PY' \
-  || fail "balance $BAL_BEFORE FLOP does not cover escrow $MAX_FLOP + ~$FEE_ESTIMATE fee (estimate)"
+  || fail "balance $BAL_BEFORE FLOP does not cover escrow $MAX_FLOP + ~$FEE_ESTIMATE fee (estimate)" preflight_insufficient_balance
 import sys
 bal, escrow, fee, cap = map(float, sys.argv[1:5])
 sys.exit(0 if bal >= escrow + fee and fee <= cap else 1)
@@ -260,6 +301,9 @@ export FLOP_SESSION_PW
 FLOP_SESSION_PW="$(cat "$PASSWORD_FILE")"
 # Bridge takes the prompt via env only (never argv/command.txt).
 [ "$SESSION_OPEN_MODE" = "sdk" ] && export PROMPT
+# Parallel open serialization marker (daemon holds wallet_tx.lock
+# until 60s past this file, then releases for inference overlap).
+[ -n "${SESSION_ATTEMPT_ID:-}" ] && : > "$FLOP_DIR/state/session_opening-$SESSION_ATTEMPT_ID" 2>/dev/null || true
 set +e
 timeout "$TIMEOUT_SECS" "${CMD[@]}" 2> "$OUT_DIR/session.stderr.log" | tee "$OUT_DIR/session.json"
 RUN_EXIT="${PIPESTATUS[0]}"
@@ -287,7 +331,7 @@ BAL_AFTER="$(balance_flop "$OUT_DIR/flopscan-after.json" 2>/dev/null || echo unk
 # recorder only stores 64-hex values appearing near the word "channel"
 # (the CLI prints the id in a channel context); anything else is left
 # for the fallbacks, which read the authoritative open-tx event.
-flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/session.json" "$FLOP_DIR/state/known_channels.json" <<'PY' 2>/dev/null || true
+flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/session.json" "$FLOP_DIR/state/known_channels.json" <<'PY' || echo "WARN: known_channels recorder (session.json) FAILED rc=$? — channel may be untracked, rust upsert is backup" >&2
 import json, re, sys, time, os
 src, dst = sys.argv[1], sys.argv[2]
 try: text = open(src, errors="ignore").read()
@@ -316,10 +360,24 @@ PY
 # primary recorder found no channel id. The check mirrors the recorder:
 # a 64-hex counts only if it appears near the word "channel" — a bare
 # tx hash in session.json must NOT suppress the fallbacks.
-session_has_channel_id() {
-  python3 -c 'import re,sys
-t=open(sys.argv[1],errors="ignore").read()
-print(1 if any("channel" in t[max(0,m.start()-60):m.end()+60].lower() for m in re.finditer(r"0x[0-9a-fA-F]{64}", t)) else 0)' "$1" 2>/dev/null || echo 0
+# Guard on known-list membership: fallbacks run unless a
+# channel-context id from the given source file(s) is already in
+# known_channels.json. (Old guard checked session.json content:
+# recorder failure with an id present suppressed both fallbacks
+# and the channel stayed untracked.)
+channel_recorded() {
+  python3 - "$FLOP_DIR/state/known_channels.json" "$@" <<'PYEOF' 2>/dev/null || echo 0
+import json, re, sys
+try: known = {(k.get("id") if isinstance(k, dict) else k) for k in json.load(open(sys.argv[1]))}
+except Exception: known = set()
+for path in sys.argv[2:]:
+    try: t = open(path, errors="ignore").read()
+    except Exception: continue
+    for m in re.finditer(r"0x[0-9a-fA-F]{64}", t):
+        if "channel" in t[max(0, m.start()-60):m.end()+60].lower() and m.group(0) in known:
+            print(1); raise SystemExit
+print(0)
+PYEOF
 }
 # --- Fallback (MISTAKES #33): the CLI sometimes dies or hangs before printing
 # JSON, leaving session.json empty — then the block above records nothing and
@@ -329,8 +387,8 @@ print(1 if any("channel" in t[max(0,m.start()-60):m.end()+60].lower() for m in r
 # channel id, recover it from the open tx in flopscan-txs-after.json via the
 # ChannelOpened / ForceOpenRequested event. Read-only chain query; silent
 # no-op on any failure (flopscan flap, RPC down, no open tx this session).
-if [ "$(session_has_channel_id "$OUT_DIR/session.json")" = "0" ]; then
-  OPEN_TX=$(python3 - "$OUT_DIR/flopscan-txs-after.json" "$AGENT" "$SESSION_STARTED_AT" <<'PY' 2>/dev/null || true
+if [ "$(channel_recorded "$OUT_DIR/session.json")" = "0" ]; then
+  OPEN_TX=$(python3 - "$OUT_DIR/flopscan-txs-after.json" "$AGENT" "$SESSION_STARTED_AT" <<'PY' || echo "WARN: open-tx channel recovery extraction failed" >&2
 import json, sys
 try: txs = json.load(open(sys.argv[1]))
 except Exception: raise SystemExit
@@ -369,8 +427,8 @@ PY
     # SESSION_FAILED was once reported as wrapper exit=124 because the
     # 90s node call timed out. The channel recovery is best-effort; a
     # failure here must never change the wrapper's exit code.
-    timeout 90 node "$FLOP_DIR/find-channel-by-tx.mjs" "$1" "$AGENT" "$2" > "$OUT_DIR/.events.tmp" 2>/dev/null || true
-    flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/.events.tmp" "$FLOP_DIR/state/known_channels.json" "$AGENT" <<'PY' 2>/dev/null || true
+    timeout 90 node "$FLOP_DIR/find-channel-by-tx.mjs" "$1" "$AGENT" "$2" > "$OUT_DIR/.events.tmp" 2> "$OUT_DIR/find-channel.stderr.log" || echo "WARN: find-channel-by-tx failed rc=$? (see find-channel.stderr.log)" >&2
+    flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/.events.tmp" "$FLOP_DIR/state/known_channels.json" "$AGENT" <<'PY' || echo "WARN: known_channels recorder (open-tx fallback) FAILED rc=$? — channel may be untracked" >&2
 import json, re, sys, time, os
 events_file, dst, agent = sys.argv[1], sys.argv[2], sys.argv[3]
 try: text = open(events_file, errors="ignore").read()
@@ -397,8 +455,8 @@ fi
 # channel id and record it — otherwise the escrow is stranded (11 Dec:
 # 2 channels, 0x1d530852 and 0xba945d95, sat in stderr but never reached
 # known_channels.json). Silent no-op if none found.
-if [ "$(session_has_channel_id "$OUT_DIR/session.json")" = "0" ]; then
-  flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/session.stderr.log" "$FLOP_DIR/state/known_channels.json" <<'PY' 2>/dev/null || true
+if [ "$(channel_recorded "$OUT_DIR/session.json" "$OUT_DIR/session.stderr.log")" = "0" ]; then
+  flock -w 60 "$FLOP_DIR/state/known_channels.lock" python3 - "$OUT_DIR/session.stderr.log" "$FLOP_DIR/state/known_channels.json" <<'PY' || echo "WARN: known_channels recorder (stderr fallback) FAILED rc=$? — channel may be untracked" >&2
 import json, re, sys, time, os
 src, dst = sys.argv[1], sys.argv[2]
 try: text = open(src, errors="ignore").read()
@@ -424,7 +482,7 @@ fi
 # settle_tx/cooperative here or voucher/refill delta in the loop; the
 # wrapper exit code alone never proves settlement.
 mkdir -p "$FLOP_DIR/state"
-python3 - "$OUT_DIR/session.json" "$OUT_DIR/session.stderr.log"   "$FLOP_DIR/state/last_session.json" "$RUN_EXIT" "$MINER" "$MODEL"   "$MAX_FLOP" "$MAX_DURATION" "$FEE_ESTIMATE" "$BAL_BEFORE" "$BAL_AFTER"   "$SESSION_STARTED_AT" "$VIA" "$ENDPOINT" <<'PY' 2>/dev/null || true
+python3 - "$OUT_DIR/session.json" "$OUT_DIR/session.stderr.log"   "$FLOP_DIR/state/last_session-${SESSION_ATTEMPT_ID:-solo}.json" "$RUN_EXIT" "$MINER" "$MODEL"   "$MAX_FLOP" "$MAX_DURATION" "$FEE_ESTIMATE" "$BAL_BEFORE" "$BAL_AFTER"   "$SESSION_STARTED_AT" "$VIA" "$ENDPOINT" <<'PY' || echo "WARN: last_session.json writer FAILED rc=$? — daemon will reject stale/absent record" >&2
 import json, os, re, sys, time
 session_path, stderr_path, dst = sys.argv[1:4]
 def read(p):
@@ -478,11 +536,17 @@ elif "genesis_mismatch" in err_l or "genesis mismatch" in err_l:
 # multiplier 100.00x within 100x ceiling" must not match (16 Dec).
 elif "exceeds ceiling" in err_l:
     error_class = "fee_ceiling"
+elif "min_escrow" in err_l or "minescrow" in err_l or "minimum escrow" in err_l or "escrow below" in err_l or "escrow too low" in err_l:
+    error_class = "min_escrow"
+elif "insufficient_balance" in err_l or "insufficient balance" in err_l or "insufficient funds" in err_l or "insufficientbalance" in err_l:
+    error_class = "insufficient_balance"
+elif "http 402" in err_l or "status 402" in err_l or "402 payment required" in err_l or "payment required" in err_l:
+    error_class = "http_402"
 elif "offer discovery http 503" in err_l or "session offer discovery" in err_l:
     error_class = "discovery_503"
 elif "offernonceused" in err_l.replace(" ", "") or "nonce" in err_l and "used" in err_l:
     error_class = "nonce_used"
-elif "no live signed offer" in err_l or "no signed offer" in err_l:
+elif "no live signed offer" in err_l or "no signed offer" in err_l or "no live offer" in err_l or "no offers" in err_l:
     error_class = "no_live_offer"
 elif channel:
     error_class = "opened"
@@ -501,6 +565,7 @@ row = {
 tmp = dst + ".tmp." + str(os.getpid())
 json.dump(row, open(tmp, "w"), indent=2); os.replace(tmp, dst)
 PY
+cp "$FLOP_DIR/state/last_session-${SESSION_ATTEMPT_ID:-solo}.json" "$FLOP_DIR/state/last_session.json" 2>/dev/null || true
 echo "CLI exit code: $RUN_EXIT (124 = timeout; settlement may still have landed — check flopscan-txs-after.json)"
 if [ -s "$OUT_DIR/flopscan-after.json" ]; then
   echo "Balance after: $(balance_flop "$OUT_DIR/flopscan-after.json") FLOP"

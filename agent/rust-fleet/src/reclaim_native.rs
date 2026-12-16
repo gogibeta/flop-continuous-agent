@@ -606,6 +606,109 @@ pub fn budget_ok_mult(
     }
 }
 
+/// Per-channel deterministic dispatch/validation error ledger
+/// (state/reclaim_dispatch_errors.json, shared with the Node
+/// bridge): {channel_id: {count, last_error_at, state, error}}.
+/// Cooldown escalates 1h -> 6h -> 24h; after 3 deterministic
+/// errors in the same channel state, stop submitting for that
+/// channel until its on-chain state changes (retrying the same
+/// call in the same state only burns fees). A state change
+/// resets the count.
+pub fn reclaim_error_cooldown_secs(count: u32) -> i64 {
+    match count {
+        0 => 0,
+        1 => 3600,
+        2 => 6 * 3600,
+        _ => 24 * 3600,
+    }
+}
+pub fn reclaim_error_gate(entry: Option<&Value>, channel_state: &str, now: i64) -> Option<String> {
+    let e = entry?;
+    let count = e.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    if count == 0 {
+        return None;
+    }
+    let recorded_state = e.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    if !recorded_state.is_empty() && recorded_state != channel_state {
+        return None; // state changed: eligible again, count resets
+    }
+    let last = e.get("last_error_at").and_then(crate::util::json_f64).unwrap_or(0.0) as i64;
+    let cooldown = reclaim_error_cooldown_secs(count);
+    if now - last < cooldown {
+        return Some(format!(
+            "dispatch-error cooldown: {} deterministic error(s), {}s left (state {})",
+            count,
+            cooldown - (now - last),
+            channel_state
+        ));
+    }
+    if count >= 3 {
+        return Some(format!(
+            "dispatch-error stop: {} deterministic errors in state {} — waiting for state change",
+            count, channel_state
+        ));
+    }
+    None
+}
+/// Record one deterministic error; returns the new count. A
+/// different channel state than recorded resets to 1.
+pub fn record_reclaim_error(
+    ledger: &mut serde_json::Map<String, Value>,
+    id: &str,
+    channel_state: &str,
+    error: &str,
+    now: i64,
+) -> u32 {
+    let prev = ledger.get(id);
+    let prev_count = prev
+        .and_then(|e| e.get("count"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let prev_state = prev
+        .and_then(|e| e.get("state"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let count = if prev_state == channel_state { prev_count + 1 } else { 1 };
+    ledger.insert(
+        id.to_string(),
+        json!({
+            "count": count,
+            "last_error_at": now,
+            "state": channel_state,
+            "error": error.chars().take(200).collect::<String>(),
+        }),
+    );
+    count
+}
+fn read_error_ledger(agent: &AgentConfig) -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(agent.state_dir().join("reclaim_dispatch_errors.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+fn write_error_ledger(
+    agent: &AgentConfig,
+    ledger: &serde_json::Map<String, Value>,
+    removed: &BTreeSet<String>,
+) {
+    // Merge-on-write: keep entries other runs wrote for channels
+    // this run did not touch; explicit removals (success) win.
+    let mut disk = read_error_ledger(agent);
+    for id in removed {
+        disk.remove(id);
+    }
+    for (k, v) in ledger {
+        if !removed.contains(k) {
+            disk.insert(k.clone(), v.clone());
+        }
+    }
+    let _ = atomic_write_str(
+        &agent.state_dir().join("reclaim_dispatch_errors.json"),
+        &serde_json::to_string_pretty(&Value::Object(disk)).unwrap_or_else(|_| "{}".into()),
+    );
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnknownResolution {
     /// Channel gone/closed/state-changed: reclaim landed.
@@ -1100,6 +1203,9 @@ pub fn run_reclaim_native(
     let mut dispatch_errors = 0usize;
     let mut pair: Option<keystore::UnlockedPair> = None;
     let now = now_epoch();
+    let mut error_ledger = read_error_ledger(agent);
+    let mut error_ledger_removed: BTreeSet<String> = BTreeSet::new();
+    let mut error_ledger_dirty = false;
 
     // Resolve prior submitted_unknown entries first (native only;
     // shadow leaves state to the Node bridge).
@@ -1140,6 +1246,9 @@ pub fn run_reclaim_native(
                     o.insert("resolved_at_utc".into(), json!(iso_utc(now)));
                 }
                 new_reclaimed.push(entry);
+                error_ledger.remove(&id);
+                error_ledger_removed.insert(id.clone());
+                error_ledger_dirty = true;
                 lines.push(format!(
                     "reclaim-native: submitted_unknown resolved INCLUDED {id} (channel state changed/gone)"
                 ));
@@ -1151,6 +1260,18 @@ pub fn run_reclaim_native(
             }
             UnknownResolution::ExpiredUnlanded | UnknownResolution::DispatchErrorOrOther => {
                 remove_unknown_ids.insert(id.clone());
+                if res == UnknownResolution::DispatchErrorOrOther {
+                    // Deterministic dispatch error: count it toward
+                    // the per-channel cooldown/stop ledger.
+                    let state = ch.as_ref().map(|c| c.state.label()).unwrap_or("open");
+                    let count = record_reclaim_error(
+                        &mut error_ledger, &id, state, "dispatch_error_or_other", now);
+                    error_ledger_removed.remove(&id);
+                    error_ledger_dirty = true;
+                    lines.push(format!(
+                        "reclaim-native: dispatch-error ledger {id} count={count} state={state}"
+                    ));
+                }
                 lines.push(format!(
                     "reclaim-native: submitted_unknown resolved {:?} {id} — keeping tracking, eligible again",
                     res
@@ -1250,6 +1371,14 @@ pub fn run_reclaim_native(
                 continue;
             }
         };
+        // Deterministic dispatch-error cooldown/stop gate.
+        if let Some(why) = reclaim_error_gate(
+            error_ledger.get(&id), ch.state.label(), now_epoch())
+        {
+            lines.push(format!("reclaim-{}: skip {id} {why}", mode.label()));
+            kept.push(entry.clone());
+            continue;
+        }
         if submitted >= MAX_PER_RUN || (shadow && constructions >= MAX_PER_RUN) {
             lines.push(format!(
                 "reclaim-{}: skip {id} per-run cap of {MAX_PER_RUN} reached",
@@ -1492,14 +1621,18 @@ pub fn run_reclaim_native(
                         "reclaim",
                         json!({"ts":iso_utc(now_epoch()),"channel":id,"action":format!("native-{}-included",call.label()),"txHash":cur_hash,"feeFlop":fee}),
                     );
-                    // Refund landed: refresh free, reset cumulative
-                    // fees (Node parity, no double-charge).
+                    error_ledger.remove(&id);
+                    error_ledger_removed.insert(id.clone());
+                    error_ledger_dirty = true;
+                    // Refund landed: refresh free balance, but do
+                    // NOT reset cumulative fees_spent — resetting
+                    // let one run burn past the cumulative budget
+                    // across successive refunds.
                     if let Ok(Some((_, free))) = fetch_account(rpc, &our_pubkey) {
                         free_flop = Some(free as f64 / 1e18);
-                        fees_spent = 0.0;
                         lines.push(format!(
-                            "reclaim-native: free balance refreshed after refund: {:.6} FLOP",
-                            free_flop.unwrap()
+                            "reclaim-native: free balance refreshed after refund: {:.6} FLOP (cumulative fees_spent={:.6} kept)",
+                            free_flop.unwrap(), fees_spent
                         ));
                     }
                     // drop from known: do not push kept
@@ -1523,8 +1656,12 @@ pub fn run_reclaim_native(
                 // else submitted this run (budget double-spend guard).
                 remove_unknown_ids.insert(id.clone());
                 dispatch_errors += 1;
+                let count = record_reclaim_error(
+                    &mut error_ledger, &id, ch.state.label(), &e.msg, now_epoch());
+                error_ledger_removed.remove(&id);
+                error_ledger_dirty = true;
                 lines.push(format!(
-                    "reclaim-native: {} pre-submit validation error for {id}: {} (no fee burned)",
+                    "reclaim-native: {} pre-submit validation error for {id}: {} (no fee burned, dispatch-error ledger count={count})",
                     call.label(),
                     e.msg
                 ));
@@ -1536,6 +1673,9 @@ pub fn run_reclaim_native(
                 kept.push(entry.clone());
                 if submitted == 0 {
                     // Persist removal + kept decisions, then fallback.
+                    if error_ledger_dirty {
+                        write_error_ledger(agent, &error_ledger, &error_ledger_removed);
+                    }
                     merge_write(agent, &known, &kept, &new_reclaimed, &remove_unknown_ids);
                     return ReclaimRun {
                         lines,
@@ -1568,6 +1708,9 @@ pub fn run_reclaim_native(
     }
 
     if !shadow {
+        if error_ledger_dirty {
+            write_error_ledger(agent, &error_ledger, &error_ledger_removed);
+        }
         merge_write(agent, &known, &kept, &new_reclaimed, &remove_unknown_ids);
         lines.push(format!(
             "reclaim-native: done — submitted={submitted} dispatch_errors={dispatch_errors} kept={}",
@@ -1781,6 +1924,29 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_error_ledger_cooldown_and_stop() {
+        let mut ledger = serde_json::Map::new();
+        let id = format!("0x{}", "b".repeat(64));
+        assert_eq!(reclaim_error_cooldown_secs(1), 3600);
+        assert_eq!(reclaim_error_cooldown_secs(2), 6 * 3600);
+        assert_eq!(reclaim_error_cooldown_secs(3), 24 * 3600);
+        assert!(reclaim_error_gate(None, "open", 1000).is_none());
+        assert_eq!(record_reclaim_error(&mut ledger, &id, "open", "BadState", 1000), 1);
+        assert!(reclaim_error_gate(ledger.get(&id), "open", 1000 + 3599).is_some());
+        assert!(reclaim_error_gate(ledger.get(&id), "open", 1000 + 3600).is_none());
+        assert_eq!(record_reclaim_error(&mut ledger, &id, "open", "BadState", 5000), 2);
+        assert!(reclaim_error_gate(ledger.get(&id), "open", 5000 + 6 * 3600 - 1).is_some());
+        assert!(reclaim_error_gate(ledger.get(&id), "open", 5000 + 6 * 3600).is_none());
+        assert_eq!(record_reclaim_error(&mut ledger, &id, "open", "BadState", 30000), 3);
+        // after 3: 24h cooldown, then stopped pending state change
+        assert!(reclaim_error_gate(ledger.get(&id), "open", 30000 + 24 * 3600 - 1).is_some());
+        let stop = reclaim_error_gate(ledger.get(&id), "open", 30000 + 48 * 3600).unwrap();
+        assert!(stop.contains("waiting for state change"), "{stop}");
+        // state change releases the gate and resets the count
+        assert!(reclaim_error_gate(ledger.get(&id), "settling", 30000).is_none());
+        assert_eq!(record_reclaim_error(&mut ledger, &id, "settling", "x", 40000), 1);
+    }
+    #[test]
     fn decide_branches_and_budget() {
         let me = [7u8; 32];
         assert_eq!(
@@ -1943,6 +2109,7 @@ mod tests {
             sdk_fee_max: 1.0,
             sdk_ceiling_mult: 85.0,
             funded_sdk_approved: false,
+            max_parallel: 1,
             env: BTreeMap::new(),
         }
     }

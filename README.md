@@ -101,7 +101,7 @@ watchdog in tmux. From then on everything is automatic:
 
 ## Guards (compiled defaults, env-overridable within hard bounds)
 
-24 attempts/day/agent, per-agent escrow cap 2.5 default (<=5 only
+24 attempts/day/agent, per-agent escrow cap 2.5 default (<=27 only
 effective on funded SDK path; CLI/low-balance hard-cap 2.5),
 adaptive escrow sizing (identified compute value +2.5%, regime
 detector from own voucher deltas), reserve 1.2 (0.05 while
@@ -131,7 +131,7 @@ claimable.
 | `dip-queue` | mode balance < 0.90 | >= 1.10 | escrow <=2.5, fee <=1.0, refuse >=49x; fee-dip sniper wakes **all** dip-queue agents |
 | `bootstrap` | 0.90-3.0 | <0.90 or >=3.0 | 0.5 floor / 0.6 prefer sizing, CLI, cap 2.5, fee 1.0, refuse >=49x |
 | `funded-cli` | >= 3.0 | < 2.60 | cap 2.5, fee 1.0, refuse >=49x |
-| `funded-sdk` | >= 3.0 **and** `FUNDED_SDK_APPROVED=1` in the agent's own `run-loop.sh` **and** `state/session_open_mode=sdk` | hard-off below 3.0 exactly | cap <=5, fee <=1.25, ceiling <=100x — only in this mode |
+| `funded-sdk` | >= 3.0 **and** `FUNDED_SDK_APPROVED=1` in the agent's own `run-loop.sh` **and** `state/session_open_mode=sdk` | hard-off below 3.0 exactly | cap <=27, fee <=1.25, ceiling <=100x — only in this mode |
 
 Balance alone never grants funded-sdk: a friend at 50 FLOP with
 approved=0 stays `funded-cli` forever until a human approves.

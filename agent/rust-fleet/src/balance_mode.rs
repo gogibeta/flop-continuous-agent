@@ -225,7 +225,7 @@ pub fn effective_caps(
 ) -> (f64, f64, f64) {
     if mode.is_sdk() {
         (
-            configured_escrow_cap.min(5.0),
+            configured_escrow_cap.min(27.0),
             configured_sdk_fee_max.min(1.25),
             configured_sdk_ceiling.min(100.0),
         )
@@ -318,8 +318,8 @@ mod tests {
         let (cap, fee, ceil) = effective_caps(BalanceMode::FundedSdk, 5.0, 1.25, 100.0);
         assert_eq!((cap, fee, ceil), (5.0, 1.25, 100.0));
         // configured values above hard maxima clamp even in sdk mode
-        let (cap, fee, ceil) = effective_caps(BalanceMode::FundedSdk, 9.0, 9.0, 900.0);
-        assert_eq!((cap, fee, ceil), (5.0, 1.25, 100.0));
+        let (cap, fee, ceil) = effective_caps(BalanceMode::FundedSdk, 99.0, 9.0, 900.0);
+        assert_eq!((cap, fee, ceil), (27.0, 1.25, 100.0));
         for m in [BalanceMode::DipQueue, BalanceMode::Bootstrap] {
             assert_eq!(effective_caps(m, 5.0, 1.25, 100.0), (2.5, 1.0, 49.0));
         }

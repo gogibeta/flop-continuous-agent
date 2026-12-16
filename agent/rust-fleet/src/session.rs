@@ -81,6 +81,19 @@ pub fn classify_error(stderr: &str, channel: &str) -> &'static str {
         "genesis_mismatch"
     } else if err.contains("exceeds ceiling") {
         "fee_ceiling"
+    } else if err.contains("min_escrow") || err.contains("minescrow")
+        || err.contains("minimum escrow") || err.contains("escrow below")
+        || err.contains("escrow too low")
+    {
+        "min_escrow"
+    } else if err.contains("insufficient_balance") || err.contains("insufficient balance")
+        || err.contains("insufficient funds") || err.contains("insufficientbalance")
+    {
+        "insufficient_balance"
+    } else if err.contains("http 402") || err.contains("status 402")
+        || err.contains("402 payment required") || err.contains("payment required")
+    {
+        "http_402"
     } else if err.contains("offer discovery http 503") || err.contains("session offer discovery") {
         "discovery_503"
     } else if err.replace(' ', "").contains("offernonceused")
@@ -125,47 +138,82 @@ pub fn extract_channel_ids(text: &str) -> Vec<String> {
     out
 }
 
-/// finish_spend_attempt classification.
+/// True when last_session predates this attempt (finished_at <
+/// started_at): it describes an earlier session and must be rejected
+/// entirely — its channel/error/cooperative fields prove nothing
+/// about this attempt. Missing finished_at is not stale by this
+/// rule (legacy rows), but cooperative proof still needs a fresh
+/// finished_at (see classify_outcome).
+pub fn last_session_stale(snapshot: &Value, last_session: &Value) -> bool {
+    let started = snapshot.get("started_at").and_then(crate::util::json_f64).unwrap_or(0.0);
+    match last_session.get("finished_at").and_then(crate::util::json_f64) {
+        Some(finished) => started > 0.0 && finished < started,
+        None => false,
+    }
+}
+
+/// Error classes proven pre-open when no channel was opened: no
+/// breaker count, no blacklist/demotion, no never-ack cooldown.
+/// ack_timeout/force_open_expired only qualify with an EMPTY
+/// channel (with a channel the miner stranded escrow: never-ack
+/// handling in the engine still applies).
+pub const PREOPEN_ERROR_CLASSES: [&str; 11] = [
+    "fee_ceiling", "discovery_503", "no_live_offer", "nonce_used",
+    "runtime_incompatible", "genesis_mismatch",
+    "ack_timeout", "force_open_expired",
+    "min_escrow", "insufficient_balance", "http_402",
+];
+pub fn is_preopen_error(error_class: &str, channel: &str) -> bool {
+    // Wrapper preflight failures (preflight_*: balance unknown /
+    // insufficient, before any open) are likewise not miner fault.
+    channel.is_empty()
+        && (PREOPEN_ERROR_CLASSES.contains(&error_class)
+            || error_class.starts_with("preflight_"))
+}
+
+/// finish_spend_attempt classification. Settled requires proof:
+/// cooperative==true on a fresh last_session, OR a same-source
+/// MintFleet voucher delta (mintfleet_vouchers_before -> after).
+/// A bare settle_tx with cooperative=false/absent is NOT settled
+/// (timeout/finalize txs look identical), and a refill-unlocked
+/// flip alone is NOT settled (it can flip on a prior session's
+/// voucher mint landing late).
 pub fn classify_outcome(
     snapshot: &Value,
     last_session: &Value,
     wrapper_rc: i32,
     mintfleet_vouchers_after: Option<f64>,
-    refill_after: Option<bool>,
 ) -> Outcome {
     let started = snapshot.get("started_at").and_then(crate::util::json_f64).unwrap_or(0.0);
+    // Stale last_session: reject entirely.
+    let empty = Value::Object(Default::default());
+    let last_session = if last_session_stale(snapshot, last_session) {
+        &empty
+    } else {
+        last_session
+    };
     let finished = last_session
         .get("finished_at")
         .and_then(crate::util::json_f64)
         .unwrap_or(0.0);
-    if started > 0.0 && finished >= started - 5.0 {
-        let settle_tx = last_session
-            .get("settle_tx")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+    if started > 0.0 && finished >= started {
         let coop = last_session
             .get("cooperative")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if !settle_tx.is_empty() || coop {
+        if coop {
             return Outcome::Settled;
         }
     }
     let before = snapshot
         .get("mintfleet_vouchers_before")
-        .and_then(crate::util::json_f64);
-    if let (Some(b), Some(a)) = (before, mintfleet_vouchers_after) {
+        .and_then(crate::util::json_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let after = mintfleet_vouchers_after.filter(|v| v.is_finite() && *v >= 0.0);
+    if let (Some(b), Some(a)) = (before, after) {
         if a - b > 0.000001 {
             return Outcome::Settled;
         }
-    }
-    let refill_before = snapshot
-        .get("refill_before")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
-    if refill_before != "true" && refill_after == Some(true) {
-        return Outcome::Settled;
     }
     let error_class = last_session
         .get("error_class")
@@ -175,11 +223,14 @@ pub fn classify_outcome(
         .get("channel")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if ["fee_ceiling", "discovery_503", "no_live_offer", "nonce_used",
-        "runtime_incompatible", "genesis_mismatch"].contains(&error_class)
-        && channel.is_empty()
-    {
+    if is_preopen_error(error_class, channel) {
         return Outcome::Preopen;
+    }
+    // A channel opened (error_class=opened) but the wrapper exited
+    // nonzero: escrow may still settle/reclaim — Unknown, never
+    // Failed (Failed feeds blacklist as a proven miner failure).
+    if error_class == "opened" {
+        return Outcome::Unknown;
     }
     if wrapper_rc == 0 {
         Outcome::Unknown
@@ -187,6 +238,18 @@ pub fn classify_outcome(
         Outcome::Unknown
     } else {
         Outcome::Failed
+    }
+}
+
+/// Last lines of stderr for session records/logs (diagnostics:
+/// wrapper failures were previously invisible beyond rc).
+pub fn stderr_tail(stderr: &str, max_lines: usize, max_chars: usize) -> String {
+    let lines: Vec<&str> = stderr.lines().collect();
+    let tail = lines[lines.len().saturating_sub(max_lines)..].join("\n");
+    if tail.chars().count() > max_chars {
+        tail.chars().skip(tail.chars().count() - max_chars).collect()
+    } else {
+        tail
     }
 }
 
@@ -419,23 +482,79 @@ mod tests {
     }
     #[test]
     fn outcome_proof_rules() {
-        let snap = json!({"started_at":1000,"mintfleet_vouchers_before":"8.47","refill_before":"true"});
+        let snap = json!({"started_at":1000,"mintfleet_vouchers_before":"8.47","refill_before":"false"});
         // exit 0 without proof = unknown, not settled
-        assert_eq!(classify_outcome(&snap, &json!({}), 0, Some(8.47), Some(true)), Outcome::Unknown);
-        // voucher delta = settled even on timeout
-        assert_eq!(classify_outcome(&snap, &json!({"channel":"0x1"}), 124, Some(9.0), Some(true)), Outcome::Settled);
+        assert_eq!(classify_outcome(&snap, &json!({}), 0, Some(8.47)), Outcome::Unknown);
+        // same-source MintFleet voucher delta = settled even on timeout
+        assert_eq!(classify_outcome(&snap, &json!({"channel":"0x1"}), 124, Some(9.0)), Outcome::Settled);
         // timeout with channel, no proof = unknown
-        assert_eq!(classify_outcome(&snap, &json!({"channel":"0x1"}), 124, Some(8.47), Some(true)), Outcome::Unknown);
+        assert_eq!(classify_outcome(&snap, &json!({"channel":"0x1"}), 124, Some(8.47)), Outcome::Unknown);
         // preopen: attempt counted, miner not blamed
         assert_eq!(
-            classify_outcome(&snap, &json!({"error_class":"fee_ceiling"}), 1, Some(8.47), Some(true)),
+            classify_outcome(&snap, &json!({"error_class":"fee_ceiling"}), 1, Some(8.47)),
             Outcome::Preopen
         );
         // plain failure
-        assert_eq!(classify_outcome(&snap, &json!({}), 1, Some(8.47), Some(true)), Outcome::Failed);
-        // stale settle proof from before attempt window does not count
-        let last = json!({"settle_tx":"0xabc","finished_at":500});
-        assert_eq!(classify_outcome(&snap, &last, 0, Some(8.47), Some(true)), Outcome::Unknown);
+        assert_eq!(classify_outcome(&snap, &json!({}), 1, Some(8.47)), Outcome::Failed);
+        // stale proof from before attempt window does not count
+        let last = json!({"settle_tx":"0xabc","cooperative":true,"finished_at":500});
+        assert_eq!(classify_outcome(&snap, &last, 0, Some(8.47)), Outcome::Unknown);
+        assert!(last_session_stale(&snap, &last));
+        assert!(!last_session_stale(&snap, &json!({"finished_at":1000})));
+        // bare settle_tx, cooperative=false: NOT settled
+        let last = json!({"settle_tx":"0xabc","cooperative":false,"finished_at":1500,"channel":"0x1"});
+        assert_eq!(classify_outcome(&snap, &last, 0, Some(8.47)), Outcome::Unknown);
+        // bare settle_tx, cooperative absent: NOT settled
+        let last = json!({"settle_tx":"0xabc","finished_at":1500,"channel":"0x1"});
+        assert_eq!(classify_outcome(&snap, &last, 0, Some(8.47)), Outcome::Unknown);
+        // cooperative=true fresh: settled even without settle_tx/delta
+        let last = json!({"cooperative":true,"finished_at":1500,"channel":"0x1"});
+        assert_eq!(classify_outcome(&snap, &last, 1, Some(8.47)), Outcome::Settled);
+        // refill flip alone (refill_before=false, no delta/coop): NOT settled
+        assert_eq!(classify_outcome(&snap, &json!({"channel":"0x1","finished_at":1500}), 0, Some(8.47)), Outcome::Unknown);
+        // error_class=opened + rc!=0: Unknown, never Failed
+        let last = json!({"error_class":"opened","channel":"0x1","finished_at":1500});
+        assert_eq!(classify_outcome(&snap, &last, 1, Some(8.47)), Outcome::Unknown);
+        assert_eq!(classify_outcome(&snap, &last, 124, Some(8.47)), Outcome::Unknown);
+        // stale last_session rejected entirely: its preopen class and
+        // channel do not leak into this attempt (rc=1 => Failed)
+        let last = json!({"error_class":"fee_ceiling","channel":"","finished_at":999});
+        assert_eq!(classify_outcome(&snap, &last, 1, Some(8.47)), Outcome::Failed);
+        // negative voucher reads are unknown, never a delta
+        assert_eq!(classify_outcome(&snap, &json!({}), 0, Some(-1.0)), Outcome::Unknown);
+    }
+    #[test]
+    fn preopen_allowlist_extended() {
+        let snap = json!({"started_at":1000,"mintfleet_vouchers_before":"8.47"});
+        for ec in ["ack_timeout", "force_open_expired", "min_escrow",
+                   "insufficient_balance", "http_402"] {
+            // empty channel -> Preopen (no breaker/blacklist)
+            let last = json!({"error_class":ec,"channel":"","finished_at":1500});
+            assert_eq!(classify_outcome(&snap, &last, 1, Some(8.47)), Outcome::Preopen, "{ec}");
+            assert!(is_preopen_error(ec, ""));
+            // with a channel it is NOT preopen
+            assert!(!is_preopen_error(ec, "0x1"), "{ec} with channel");
+        }
+        // wrapper preflight failure: Preopen, miner not blamed
+        let last = json!({"error_class":"preflight_balance_unknown","channel":"","finished_at":1500});
+        assert_eq!(classify_outcome(&snap, &last, 1, Some(8.47)), Outcome::Preopen);
+        // ack_timeout WITH channel: never-ack path (Failed on rc!=0)
+        let last = json!({"error_class":"ack_timeout","channel":"0x1","finished_at":1500});
+        assert_eq!(classify_outcome(&snap, &last, 1, Some(8.47)), Outcome::Failed);
+        // classify_error produces the new classes
+        assert_eq!(classify_error("escrow below min_escrow 0.98", ""), "min_escrow");
+        assert_eq!(classify_error("minimum escrow not met", ""), "min_escrow");
+        assert_eq!(classify_error("InsufficientBalance", ""), "insufficient_balance");
+        assert_eq!(classify_error("insufficient funds for fee", ""), "insufficient_balance");
+        assert_eq!(classify_error("offer discovery HTTP 402 Payment Required", ""), "http_402");
+        // channel present still classifies (outcome gate decides preopen)
+        assert_eq!(classify_error("insufficient balance", "0xabc"), "insufficient_balance");
+    }
+    #[test]
+    fn stderr_tail_bounds() {
+        assert_eq!(stderr_tail("a\nb\nc", 2, 100), "b\nc");
+        assert_eq!(stderr_tail("", 20, 100), "");
+        assert_eq!(stderr_tail("0123456789", 20, 4), "6789");
     }
     #[test]
     fn run_with_timeout_drains_large_output() {

@@ -64,13 +64,15 @@ pub struct SpendCtx {
     pub low: bool,
     pub starter: bool, // onboarding_stage=starter: bootstrap-sized first session
     pub sdk_path: bool,
-    pub escrow_cap: f64, // effective cap for this path (5 funded SDK, else <=2.5)
+    pub escrow_cap: f64, // effective cap for this path (<=27 funded SDK, else <=2.5)
     pub regime_ratio: Option<f64>, // median voucherDelta/escrow, own settles
     pub measured_value: Option<f64>, // median voucher delta when regime B
     pub prompt_tokens: f64,
     pub attempts: u32,
     pub mult: Option<f64>,
     pub now: i64,
+    pub parallel: usize,
+    pub excluded_miners: BTreeSet<String>,
 }
 impl SpendCtx {
     /// Master per-path escrow target: funded = spend_target; low-balance
@@ -276,7 +278,23 @@ impl Engine {
     /// planning fee at 100x is not filtered out before the SDK
     /// gates; CLI/friends/low-balance pass 1.0 unchanged.
     pub fn fee_snapshot_for(&self, now: i64, fee_max: f64) -> Option<fee::FeeSnapshot> {
+        self.fee_snapshot_inner(now, false, fee_max).ok()
+    }
+    /// Diagnosed planning fee: refusal is AboveCap{fee,mult} (fresh
+    /// quote over cap) vs Stale (no fresh source) for exact logs.
+    pub fn fee_snapshot_diagnosed(
+        &self,
+        now: i64,
+        fee_max: f64,
+    ) -> Result<fee::FeeSnapshot, fee::FeeRefusal> {
         self.fee_snapshot_inner(now, false, fee_max)
+    }
+    pub fn fee_recheck_diagnosed(
+        &self,
+        now: i64,
+        fee_max: f64,
+    ) -> Result<fee::FeeSnapshot, fee::FeeRefusal> {
+        self.fee_snapshot_inner(now, true, fee_max)
     }
     /// Pre-attempt recheck fee: ONLY master fresh_fee_recheck sources
     /// (sniper state <=60s, else tight live estimate 60/60). Using the
@@ -286,9 +304,14 @@ impl Engine {
         self.fee_recheck_for(now, self.cfg.guards.fee_max)
     }
     pub fn fee_recheck_for(&self, now: i64, fee_max: f64) -> Option<fee::FeeSnapshot> {
-        self.fee_snapshot_inner(now, true, fee_max)
+        self.fee_snapshot_inner(now, true, fee_max).ok()
     }
-    fn fee_snapshot_inner(&self, now: i64, recheck_only: bool, fee_max: f64) -> Option<fee::FeeSnapshot> {
+    fn fee_snapshot_inner(
+        &self,
+        now: i64,
+        recheck_only: bool,
+        fee_max: f64,
+    ) -> Result<fee::FeeSnapshot, fee::FeeRefusal> {
         let live = self
             .live_pick_snapshot()
             .or_else(|| self.agent01_state_json("live-pick.json", now));
@@ -301,7 +324,7 @@ impl Engine {
             (v, age)
         }).or_else(|| self.agent01_state_json("mintfleet-lookup.json", now));
         let fee_state = self.fee_state_file();
-        let fresh = fee::fresh_fee_recheck(
+        let fresh = fee::fresh_fee_recheck_diagnosed(
             fee_state.as_ref(),
             live.as_ref().map(|(v, age)| (v, *age)),
             mf.as_ref().map(|(v, age)| (v, *age)),
@@ -311,8 +334,9 @@ impl Engine {
         if recheck_only {
             return fresh;
         }
-        fresh.or_else(|| {
-            fee::live_fee_estimate(
+        match fresh {
+            Ok(s) => Ok(s),
+            Err(recheck_refusal) => fee::live_fee_estimate_diagnosed(
                 live.as_ref().map(|(v, age)| (v, *age)),
                 mf.as_ref().map(|(v, age)| (v, *age)),
                 fee_max,
@@ -320,7 +344,15 @@ impl Engine {
                 300,
                 now,
             )
-        })
+            .map_err(|planning_refusal| {
+                // Prefer an AboveCap diagnosis (exact fee/mult)
+                // over Stale from either window.
+                match (&recheck_refusal, &planning_refusal) {
+                    (fee::FeeRefusal::AboveCap { .. }, _) => recheck_refusal,
+                    _ => planning_refusal,
+                }
+            }),
+        }
     }
     pub fn fee_multiplier(&self, now: i64) -> Option<f64> {
         let fee_state = self.fee_state_file();
@@ -472,11 +504,17 @@ impl Engine {
         // mintfleet_check
         if let Some(mf) = self.mintfleet(&st.cfg.address) {
             st.put_json("mintfleet-lookup.json", &mf);
-            if let Some(free) = mf.get("freeFlop").and_then(crate::util::json_f64) {
+            if let Some(free) = mf.get("freeFlop").and_then(crate::util::json_f64)
+                .and_then(crate::util::nonnegative_amount)
+            {
                 st.put("mintfleet_balance", &esc6(free));
+                st.put("mintfleet_balance_updated", &now.to_string());
             }
-            if let Some(v) = mf.get("agentVoucher").and_then(crate::util::json_f64) {
+            if let Some(v) = mf.get("agentVoucher").and_then(crate::util::json_f64)
+                .and_then(crate::util::nonnegative_amount)
+            {
                 st.put("mintfleet_vouchers", &esc6(v));
+                st.put("mintfleet_vouchers_updated", &now.to_string());
             }
             if let Some(r) = mf.get("refillUnlocked") {
                 st.put(
@@ -517,7 +555,18 @@ impl Engine {
                 None => bal = None,
             }
         }
-        let mf_bal: Option<f64> = st.get("mintfleet_balance").parse().ok();
+        // MintFleet fallback is age-gated <=300s: an older mirror
+        // is unknown, not a balance (fetch failing for minutes
+        // must not keep spending against a stale read).
+        let mf_updated: i64 = st.get("mintfleet_updated").parse().unwrap_or(0);
+        // Per-field mirror age (a lookup missing/negative in one
+        // field must not refresh that field's stale mirror).
+        let mf_bal_updated: i64 = st.get("mintfleet_balance_updated").parse()
+            .unwrap_or(mf_updated);
+        let mf_vouch_updated: i64 = st.get("mintfleet_vouchers_updated").parse()
+            .unwrap_or(mf_updated);
+        let mf_bal: Option<f64> = mintfleet_fallback(
+            st.get("mintfleet_balance").parse().ok(), mf_bal_updated, now);
         match (bal, mf_bal) {
             (Some(b), Some(m)) if (b - m).abs() > 0.001 => {
                 st.log(
@@ -551,14 +600,17 @@ impl Engine {
                 &format!("https://testnet.flopscan.io/api/accounts/{}/vouchers", st.cfg.address),
                 30,
             ) {
-                if let Some((ns, nr, u)) = parse_vouchers(&raw) {
+                if let Some((ns, nr, u)) = parse_vouchers(&raw)
+                    .and_then(|(ns, nr, u)| crate::util::nonnegative_amount(u).map(|u| (ns, nr, u)))
+                {
                     st.put("vouchers", &format!("{} {} {}", ns, nr, u));
                     units = Some(u);
                     st.put_json("voucher_detail.json", &voucher_detail(&raw));
                 }
             }
         }
-        let mf_v: Option<f64> = st.get("mintfleet_vouchers").parse().ok();
+        let mf_v: Option<f64> = mintfleet_fallback(
+            st.get("mintfleet_vouchers").parse().ok(), mf_vouch_updated, now);
         match (units, mf_v) {
             (Some(u), Some(m)) => {
                 if (u - m).abs() > 0.01 {
@@ -580,6 +632,7 @@ impl Engine {
                 st.put("voucher_source", "mintfleet");
             }
             (None, None) => {
+                st.put("voucher_units", "unknown");
                 st.put("voucher_source", "unknown");
             }
         }
@@ -928,6 +981,8 @@ impl Engine {
         if escrow <= 0.0 || delta <= 0.0 {
             return;
         }
+        let _lock = crate::util::FileLock::acquire(
+            &st.cfg.state_dir().join("escrow_sizing.lock"), Duration::from_secs(10), 120);
         let mut samples = st.get_json("escrow_sizing.json")
             .and_then(|v| v.get("samples").and_then(|s| s.as_array().cloned()))
             .unwrap_or_default();
@@ -941,18 +996,41 @@ impl Engine {
             escrow, delta, delta / escrow
         ), now);
     }
-    /// Resolve a pending sizing probe once voucher_units moves.
+    /// Resolve a pending sizing probe once MintFleet vouchers move.
+    /// Same-source only: before/after are both MintFleet reads
+    /// (flopscan voucher_units mixes sources and lag, which
+    /// fabricated sizing deltas). Legacy pending rows without a
+    /// MintFleet before are dropped, never resolved cross-source.
     fn resolve_sizing_pending(&self, st: &AgentState, now: i64) {
-        let Some(p) = st.get_json("escrow_sizing_pending.json") else { return };
+        if let Ok(rd) = std::fs::read_dir(st.cfg.state_dir()) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("escrow_sizing_pending-") && name.ends_with(".json") {
+                    self.resolve_one_sizing_pending(st, &name, now);
+                }
+            }
+        }
+        self.resolve_one_sizing_pending(st, "escrow_sizing_pending.json", now);
+    }
+    fn resolve_one_sizing_pending(&self, st: &AgentState, file: &str, now: i64) {
+        let Some(p) = st.get_json(file) else { return };
         let escrow = p.get("escrow").and_then(crate::util::json_f64).unwrap_or(0.0);
-        let before = p.get("vouchers_before").and_then(crate::util::json_f64).unwrap_or(0.0);
+        let before = p.get("mintfleet_vouchers_before")
+            .and_then(crate::util::json_f64)
+            .and_then(crate::util::nonnegative_amount);
         let ts = p.get("ts").and_then(crate::util::json_f64).unwrap_or(0.0) as i64;
-        let cur = st.get("voucher_units").parse::<f64>().unwrap_or(0.0);
-        if escrow > 0.0 && cur > before + 1e-6 {
-            self.record_sizing_sample(st, escrow, cur - before, now);
-            st.del("escrow_sizing_pending.json");
-        } else if now - ts > 21_600 {
-            st.del("escrow_sizing_pending.json");
+        let mf_updated: i64 = st.get("mintfleet_vouchers_updated").parse()
+            .unwrap_or_else(|_| st.get("mintfleet_updated").parse().unwrap_or(0));
+        let cur = mintfleet_fallback(
+            st.get("mintfleet_vouchers").parse().ok(), mf_updated, now);
+        match (before, cur) {
+            (Some(b), Some(c)) if escrow > 0.0 && c > b + 1e-6 => {
+                self.record_sizing_sample(st, escrow, c - b, now);
+                st.del(file);
+            }
+            (None, _) => st.del("escrow_sizing_pending.json"),
+            _ if now - ts > 21_600 => st.del("escrow_sizing_pending.json"),
+            _ => {}
         }
     }
     fn spend_precheck_blocked(&self, st: &AgentState, now: i64) -> bool {
@@ -982,6 +1060,12 @@ impl Engine {
             return true;
         }
         if sdk_path && high_mult_budget_exhausted(mult, st.attempts(now).count) {
+            return true;
+        }
+        if high_mult_spacing_wait(mult, st.last_counted_attempt_at(), now).is_some() {
+            return true;
+        }
+        if fee_loss_budget_exhausted(st.nonsettled_fee_today(now), Some(balance)) {
             return true;
         }
         let floor = escrow_floor(&self.cfg.guards, low);
@@ -1176,14 +1260,16 @@ impl Engine {
         // 3.0 free balance exactly, never for starter onboarding.
         let mode = self.current_mode(st).unwrap_or_else(|| self.resolve_balance_mode(st, now).mode);
         let sdk_path = mode.is_sdk() && !starter && balance >= balance_mode::FUNDED_ENTER_AT;
-        // Effective caps for this path (funded SDK: escrow<=5,
+        // Effective caps for this path (funded SDK: escrow<=27,
         // fee<=agent sdk_fee_max, mult<=agent sdk ceiling; else
         // escrow<=2.5, fee<=1.0, >=49x refused).
         let g_owned = self.agent_guards(&st.cfg, sdk_path);
         let g = &g_owned;
-        let fee_snap = match self.fee_snapshot_for(now, g.fee_max) {
-            Some(f) => f,
-            None => return refuse(st, "no fresh live fee estimate"),
+        let fee_snap = match self.fee_snapshot_diagnosed(now, g.fee_max) {
+            Ok(f) => f,
+            // AboveCap (fresh quote over cap, exact fee/mult) vs
+            // Stale (no fresh source): never conflated in logs.
+            Err(r) => return refuse(st, &r.label()),
         };
         let fee = fee_snap.fee;
         // Funded reserve also covers a timeout reclaim at the current
@@ -1198,17 +1284,23 @@ impl Engine {
         let floor = escrow_floor(g, low);
         let ratio = ratio_floor(g, floor, fee);
         let target = spend_target(g, balance, fee, reserve, ratio, low);
+        // Parallel >1 funded-sdk approved only; >85x spacing rule
+        // forces single (counted attempts >=30min apart there).
+        let parallel = if sdk_path && st.cfg.funded_sdk_approved
+            && mult.map(|m| m <= 85.0).unwrap_or(false) {
+            st.cfg.max_parallel.clamp(1, 3)
+        } else { 1 };
         st.put("fee_estimate", &esc6(fee));
         st.put("low_balance_eligible", if low { "1" } else { "0" });
         st.log(
             "INFO",
             &format!(
-                "spend: balance={} reserve={:.6} live_fee~{} source={} escrow_floor={} ratio_floor={:.6} low_balance={} mode={} starter={} attempts_today={}/{} escrow_cap={} spend_target={:.6} mult={} open_mode={} fee_max={} sdk_ceiling={}x",
+                "spend: balance={} reserve={:.6} live_fee~{} source={} escrow_floor={} ratio_floor={:.6} low_balance={} mode={} starter={} attempts_today={}/{} escrow_cap={} spend_target={:.6} mult={} open_mode={} fee_max={} sdk_ceiling={}x parallel={}",
                 balance, reserve, esc6(fee), fee_snap.source, floor, ratio, low as u8,
                 mode.label(), starter as u8,
                 attempts.count, g.max_attempts_per_day, g.escrow_cap, target,
                 mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()),
-                if sdk_path { "sdk" } else { "cli49" }, g.fee_max, g.sdk_ceiling_mult_refuse
+                if sdk_path { "sdk" } else { "cli49" }, g.fee_max, g.sdk_ceiling_mult_refuse, parallel
             ),
             now,
         );
@@ -1241,6 +1333,8 @@ impl Engine {
             attempts: attempts.count,
             mult,
             now,
+            parallel,
+            excluded_miners: BTreeSet::new(),
         };
         // High-mult probe budget (funded SDK): breakeven settle is
         // ~52% at 100x escrow5 vs ~26% at 42x, so above 85x only
@@ -1265,57 +1359,88 @@ impl Engine {
                 ),
             );
         }
-        if low {
-            // Friends low-balance signed path unchanged (master order).
-            if let Some(d) = self.catalog_path(st, inputs, &ctx) {
-                return d;
-            }
-            if let Some(d) = self.live_pick_path(st, inputs, &ctx) {
-                return d;
-            }
-            if let Some(d) = self.offer_path(st, inputs, &ctx) {
-                return d;
-            }
-        } else {
-            // Signed-offer preferred (audit settle 23/30 vs catalog
-            // 2/27, force 0/3). Catalog only when no signed attempt
-            // counted AND catalog_allowed(mult, catalog_today);
-            // force only <=60x (busy/cooldown/blacklist/fleet-lock
-            // gates inside live_pick_path still bind).
-            if let Some(d) = self.offer_path(st, inputs, &ctx) {
-                return d;
-            }
-            let cat_today = st.catalog_attempts_today(now);
-            if catalog_allowed(mult, cat_today) {
-                if let Some(d) = self.catalog_path(st, inputs, &ctx) {
-                    return d;
-                }
+        // High-mult spacing: >=30min between counted attempts
+        // while mult>85x (persisted last counted attempt time).
+        if let Some(wait) = high_mult_spacing_wait(mult, st.last_counted_attempt_at(), now) {
+            return refuse(
+                st,
+                &format!(
+                    "high-mult spacing: mult={:.2}x >85x, {}s until next counted attempt",
+                    mult.unwrap_or(0.0), wait
+                ),
+            );
+        }
+        // Daily non-settled fee-loss budget: pause at
+        // min(2.0, 25% balance) of summed non-settled fees today.
+        if fee_loss_budget_exhausted(st.nonsettled_fee_today(now), Some(balance)) {
+            return refuse(
+                st,
+                &format!(
+                    "fee-loss budget exhausted: non-settled fees today={:.6} budget={:.6} (min(2.0, 25% balance))",
+                    st.nonsettled_fee_today(now),
+                    fee_loss_budget(Some(balance)).unwrap_or(0.0)
+                ),
+            );
+        }
+        // Collect up to `parallel` prepared requests (distinct
+        // miners, escrow+fee reserved against balance per slot),
+        // then execute concurrently. parallel=1 = old flow.
+        let mut reqs: Vec<SessionRequest> = Vec::new();
+        let mut reserved = 0.0f64;
+        for _slot in 0..parallel {
+            if attempts.count as usize + reqs.len() >= g.max_attempts_per_day as usize { break; }
+            if sdk_path && high_mult_budget_exhausted(mult, attempts.count + reqs.len() as u32) { break; }
+            let mut slot_ctx = ctx.clone();
+            slot_ctx.balance = balance - reserved;
+            slot_ctx.attempts = attempts.count + reqs.len() as u32;
+            slot_ctx.excluded_miners = reqs.iter().map(|r| r.miner.clone()).collect();
+            let req = if low {
+                self.catalog_path(st, inputs, &slot_ctx)
+                    .or_else(|| self.live_pick_path(st, inputs, &slot_ctx))
+                    .or_else(|| self.offer_path(st, inputs, &slot_ctx))
             } else {
-                st.log(
-                    "INFO",
-                    &format!(
-                        "spend: catalog path refused mult={} catalog_attempts_today={}/{} (signed-offer preferred)",
-                        mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()),
-                        cat_today,
-                        CATALOG_HIGH_MULT_DAILY_BUDGET
-                    ),
-                    now,
-                );
-            }
-            if force_allowed(mult) {
-                if let Some(d) = self.live_pick_path(st, inputs, &ctx) {
-                    return d;
+                let signed = self.offer_path(st, inputs, &slot_ctx);
+                if signed.is_some() { signed } else {
+                    let cat_collected = reqs.iter().filter(|r| r.label == "catalog-14b").count() as u32;
+                    let cat_today = st.catalog_attempts_today(now) + cat_collected;
+                    let catalog = if catalog_allowed(mult, cat_today) {
+                        self.catalog_path(st, inputs, &slot_ctx)
+                    } else {
+                        st.log("INFO", &format!("spend: catalog path refused mult={} catalog_attempts_today={}/{} (signed-offer preferred)",
+                            mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()), cat_today, CATALOG_HIGH_MULT_DAILY_BUDGET), now);
+                        None
+                    };
+                    if catalog.is_some() { catalog }
+                    else if force_allowed(mult) { self.live_pick_path(st, inputs, &slot_ctx) }
+                    else {
+                        st.log("INFO", &format!("spend: live-pick force refused mult={} (>60x force disabled)",
+                            mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into())), now);
+                        None
+                    }
                 }
-            } else {
-                st.log(
-                    "INFO",
-                    &format!(
-                        "spend: live-pick force refused mult={} (>60x force disabled)",
-                        mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into())
-                    ),
-                    now,
-                );
+            };
+            match req {
+                Some(r) => { reserved += r.escrow + fee; reqs.push(r); }
+                None => break,
             }
+        }
+        if !reqs.is_empty() {
+            if reqs.len() > 1 {
+                st.log("INFO", &format!("spend: launching {} parallel sessions reserved={:.6} balance={} miners={}",
+                    reqs.len(), reserved, balance,
+                    reqs.iter().map(|r| r.miner.clone()).collect::<Vec<_>>().join(",")), now);
+            }
+            let results: Vec<String> = std::thread::scope(|scope| {
+                let handles: Vec<_> = reqs.into_iter().map(|req| {
+                    scope.spawn(move || {
+                        let outcome = self.execute_session(st, &req, now, mult);
+                        self.registry.release(&req.miner, &st.cfg.address, now_epoch());
+                        format!("attempt outcome={:?} label={} miner={} escrow={:.6}", outcome, req.label, req.miner, req.escrow)
+                    })
+                }).collect();
+                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| "attempt outcome=Unknown (worker panic)".into())).collect()
+            });
+            return results.join(" | ");
         }
         // flopmesh-force fallback stays DISABLED (proven dead, #52):
         // not ported as a live path; FLOPMESH_FORCE opt-in is not
@@ -1393,7 +1518,7 @@ impl Engine {
     }
 
     /// 1) Catalog 14B choices, up to 3 gated candidates (master).
-    fn catalog_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<String> {
+    fn catalog_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<SessionRequest> {
         let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
         let g = &g_owned;
         let mut gated = 0;
@@ -1402,7 +1527,7 @@ impl Engine {
                 break;
             }
             let miner = &choice.account;
-            if self.miner_blocked(st, miner, ctx.now) {
+            if ctx.excluded_miners.contains(miner) || self.miner_blocked(st, miner, ctx.now) {
                 st.log("INFO", &format!("spend: catalog miner {} cooled/blacklisted — next choice", miner), ctx.now);
                 continue;
             }
@@ -1467,7 +1592,7 @@ impl Engine {
                 );
                 continue;
             }
-            if !self.registry.claim(miner, &st.cfg.address, ctx.now) {
+            if !self.registry.claim_with_limit(miner, &st.cfg.address, ctx.now, ctx.parallel) {
                 st.log("INFO", &format!("spend: catalog miner {} fleet-busy/full — next choice", miner), ctx.now);
                 continue;
             }
@@ -1485,7 +1610,7 @@ impl Engine {
                 sdk_path: ctx.sdk_path,
                 sizing_reason: sizing.reason.clone(),
             };
-            if let Some(d) = self.try_session(st, ctx, req) {
+            if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
             }
             st.log("INFO", "spend: catalog recheck abort (no attempt counted) — next candidate/path", ctx.now);
@@ -1496,7 +1621,7 @@ impl Engine {
     /// 2) Fresh live-pick force (age<=180s, never stale). Proven
     /// earning path (#52: agent-01 +0.8 vouchers from a live-pick
     /// force settle) — offer-only is NOT earning-equivalent.
-    fn live_pick_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<String> {
+    fn live_pick_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<SessionRequest> {
         let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
         let g = &g_owned;
         let (pick_json, age) = match &inputs.live_pick {
@@ -1542,7 +1667,7 @@ impl Engine {
             );
             return None;
         }
-        if self.miner_blocked(st, &pick.miner, ctx.now) {
+        if ctx.excluded_miners.contains(&pick.miner) || self.miner_blocked(st, &pick.miner, ctx.now) {
             st.log("INFO", &format!("spend: live-pick miner {} cooled/blacklisted — offer path", pick.miner), ctx.now);
             return None;
         }
@@ -1556,7 +1681,7 @@ impl Engine {
         if !self.probe_ok_cool(st, &pick.endpoint, &pick.model, &pick.miner, ctx.now, "live-pick") {
             return None;
         }
-        if !self.registry.claim(&pick.miner, &st.cfg.address, ctx.now) {
+        if !self.registry.claim_with_limit(&pick.miner, &st.cfg.address, ctx.now, ctx.parallel) {
             st.log("INFO", &format!("spend: live-pick miner {} fleet-busy/full — offer path", pick.miner), ctx.now);
             return None;
         }
@@ -1574,7 +1699,7 @@ impl Engine {
                 sdk_path: ctx.sdk_path,
                 sizing_reason: sizing.reason.clone(),
         };
-        let d = self.try_session(st, ctx, req);
+        let d = self.prepare_session(st, ctx, req);
         if d.is_none() {
             st.log("INFO", "spend: live-pick recheck abort (no attempt counted) — falling through to offer path", ctx.now);
         }
@@ -1583,7 +1708,7 @@ impl Engine {
 
     /// 3) Merged signed offers: at most 8 gated candidates; balance/fee
     /// and non-mailbox skips do not consume the gated budget (master).
-    fn offer_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<String> {
+    fn offer_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<SessionRequest> {
         let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
         let g = &g_owned;
         let mut sorted = inputs.candidates.clone();
@@ -1612,7 +1737,7 @@ impl Engine {
                 }
                 continue;
             }
-            if self.miner_blocked(st, &cand.miner, ctx.now) {
+            if ctx.excluded_miners.contains(&cand.miner) || self.miner_blocked(st, &cand.miner, ctx.now) {
                 continue;
             }
             if self.registry.in_use_by_other(&cand.miner, &st.cfg.address, ctx.now) {
@@ -1676,7 +1801,7 @@ impl Engine {
                 );
                 continue;
             }
-            if !self.registry.claim(&cand.miner, &st.cfg.address, ctx.now) {
+            if !self.registry.claim_with_limit(&cand.miner, &st.cfg.address, ctx.now, ctx.parallel) {
                 st.log("INFO", &format!("spend: offer miner {} fleet-busy/full — next candidate", cand.miner), ctx.now);
                 continue;
             }
@@ -1694,7 +1819,7 @@ impl Engine {
                 sdk_path: ctx.sdk_path,
                 sizing_reason: sizing.reason.clone(),
             };
-            if let Some(d) = self.try_session(st, ctx, req) {
+            if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
             }
             st.log("INFO", "spend: offer recheck abort (no attempt counted) — next candidate", ctx.now);
@@ -1706,17 +1831,24 @@ impl Engine {
     /// run_spend_session). Registry claim is held by the caller;
     /// released here on both abort and completion. Returns Some only
     /// when an attempt was counted.
-    fn try_session(&self, st: &AgentState, ctx: &SpendCtx, mut req: SessionRequest) -> Option<String> {
+    fn prepare_session(&self, st: &AgentState, ctx: &SpendCtx, mut req: SessionRequest) -> Option<SessionRequest> {
         let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
         let g = &g_owned;
-        let recheck = self.fee_recheck_for(now_epoch(), g.fee_max);
+        let recheck_diag = self.fee_recheck_diagnosed(now_epoch(), g.fee_max);
+        let recheck = recheck_diag.clone().ok();
         // Fail-closed recheck (15 Dec race fixes): a missing fresh fee
         // or missing/stale multiplier aborts BEFORE the attempt is
         // counted, on every path. Low-balance also gets the ceiling
         // recheck it previously lacked; funded no longer proceeds when
         // the recheck source is down.
         let mult_now = self.fee_multiplier(now_epoch());
-        let abort = if ctx.low {
+        // Spacing / fee-loss rechecked at count time (mult may have
+        // crossed 85x since spend_plan): abort counts nothing.
+        let spacing_abort = high_mult_spacing_wait(
+            mult_now, st.last_counted_attempt_at(), now_epoch()).is_some()
+            || fee_loss_budget_exhausted(
+                st.nonsettled_fee_today(now_epoch()), Some(ctx.balance));
+        let abort = spacing_abort || if ctx.low {
             low_recheck_abort(g, recheck.as_ref().map(|r| r.fee), req.escrow, ctx.balance, ctx.reserve)
                 || ceiling_refuse_path(g, mult_now, false)
         } else {
@@ -1731,26 +1863,44 @@ impl Engine {
         };
         if abort {
             self.registry.release(&req.miner, &st.cfg.address, now_epoch());
+            // Exact refusal label: AboveCap{fee,mult} vs Stale.
+            let why = if spacing_abort {
+                format!(
+                    "high-mult spacing/fee-loss budget (mult={} nonsettled_fee_today={:.6})",
+                    mult_now.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()),
+                    st.nonsettled_fee_today(now_epoch())
+                )
+            } else { match &recheck_diag {
+                Err(r) => r.label(),
+                Ok(r) if r.fee > g.fee_max => fee::FeeRefusal::AboveCap {
+                    fee: r.fee,
+                    mult: r.mult.or(mult_now),
+                }
+                .label(),
+                Ok(r) => format!(
+                    "fresh-fee recheck gate (fee={:.6} mult={})",
+                    r.fee,
+                    r.mult.or(mult_now)
+                        .map(|m| format!("{:.2}x", m))
+                        .unwrap_or_else(|| "unknown".into())
+                ),
+            } };
             st.put(
                 "last_spend_decision",
                 &format!(
-                    "refused: {} fresh-fee recheck (fee={} escrow={:.6})",
+                    "refused: {} {} escrow={:.6}",
                     if ctx.low { "low-balance" } else { "funded" },
-                    recheck.as_ref().map(|r| esc6(r.fee)).unwrap_or_else(|| "unavailable".into()),
+                    why,
                     req.escrow
                 ),
             );
+            st.log("INFO", &format!("spend: recheck abort — {}", why), now_epoch());
             return None;
         }
         if let Some(r) = recheck {
             req.fee_estimate = r.fee;
         }
-        let outcome = self.execute_session(st, &req, ctx.now, ctx.mult);
-        self.registry.release(&req.miner, &st.cfg.address, now_epoch());
-        Some(format!(
-            "attempt outcome={:?} label={} miner={} escrow={:.6}",
-            outcome, req.label, req.miner, req.escrow
-        ))
+        Some(req)
     }
 
     fn probe(&self, endpoint: &str, model: &str) -> bool {
@@ -1810,7 +1960,7 @@ impl Engine {
     fn execute_session(&self, st: &AgentState, req: &SessionRequest, now: i64, mult: Option<f64>) -> Outcome {
         let g_owned = self.agent_guards(&st.cfg, req.sdk_path);
         let g = &g_owned;
-        st.begin_attempt(now, &req.label, &req.miner, req.escrow);
+        let (_attempt_count, attempt_id) = st.begin_attempt(now, &req.label, &req.miner, req.escrow);
         st.log(
             "INFO",
             &format!(
@@ -1851,30 +2001,45 @@ impl Engine {
         env.insert("ENDPOINT".into(), req.endpoint.clone());
         env.insert("MAX_FLOP".into(), esc6(req.escrow));
         env.insert("PROMPT".into(), req.prompt.clone());
+        env.insert("SESSION_ATTEMPT_ID".into(), attempt_id.clone());
         // Per-wallet tx serialization (Phase 3): session-open and
         // native/Node reclaim share the account nonce. Reclaim holds
         // wallet_tx.lock for at most ~90s (shadow ~10s); wait up to
         // 180s, then proceed anyway (never block earning on a stuck
         // reclaim — stale-nonce refetch covers the residual race).
-        let _wallet_lock = crate::util::FileLock::acquire(
+        // Parallel: hold wallet_tx.lock only through open window.
+        // Wrapper writes state/session_opening-<id> just before
+        // CLI/bridge; keep lock 60s past marker (nonce consumed),
+        // then release while inference continues.
+        let wallet_lock = crate::util::FileLock::acquire(
             &st.cfg.state_dir().join("wallet_tx.lock"),
-            Duration::from_secs(180),
+            Duration::from_secs(300),
             600,
         );
-        if _wallet_lock.is_none() {
-            st.log(
-                "WARN",
-                "spend: wallet_tx lock timeout — proceeding (reclaim may race nonce)",
-                now,
-            );
+        if wallet_lock.is_none() {
+            st.log("WARN", "spend: wallet_tx lock timeout — proceeding (reclaim may race nonce)", now);
         }
-        let res = session::run_with_timeout(
-            "bash",
-            &[wrapper],
-            &env,
-            Some(&st.cfg.base_dir),
-            Duration::from_secs(g.wrapper_timeout_secs + 60),
-        );
+        let marker = st.cfg.state_dir().join(format!("session_opening-{}", attempt_id));
+        let _ = std::fs::remove_file(&marker);
+        let wrapper_c = wrapper.clone();
+        let env_c = env.clone();
+        let base_c = st.cfg.base_dir.clone();
+        let timeout_c = g.wrapper_timeout_secs + 60;
+        let handle = std::thread::spawn(move || {
+            session::run_with_timeout("bash", &[wrapper_c], &env_c, Some(&base_c), Duration::from_secs(timeout_c))
+        });
+        if wallet_lock.is_some() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(240);
+            while !marker.exists() && !handle.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if marker.exists() { std::thread::sleep(Duration::from_secs(60)); }
+            drop(wallet_lock);
+        }
+        let res = handle.join().unwrap_or(session::CommandResult {
+            rc: 127, stdout: String::new(), stderr: "wrapper thread panic".into(), timed_out: false,
+        });
+        let _ = std::fs::remove_file(&marker);
         // proven outcome only; fresh MintFleet read (never pre-session cache)
         self.cache.invalidate(&format!("flopscan-acct:{}", st.cfg.address));
         self.cache.invalidate(&format!("flopscan-vouch:{}", st.cfg.address));
@@ -1882,15 +2047,56 @@ impl Engine {
         let mf_v = mf
             .as_ref()
             .and_then(|m| m.get("agentVoucher"))
-            .and_then(crate::util::json_f64);
-        let mf_refill = mf
+            .and_then(crate::util::json_f64)
+            .and_then(crate::util::nonnegative_amount);
+        let balance_after = mf
             .as_ref()
-            .and_then(|m| m.get("refillUnlocked"))
-            .and_then(|v| v.as_bool());
-        let snap = st.get_json("spend_snapshot.json").unwrap_or(json!({}));
-        let last = st.get_json("last_session.json").unwrap_or(json!({}));
+            .and_then(|m| m.get("freeFlop"))
+            .and_then(crate::util::json_f64)
+            .and_then(crate::util::nonnegative_amount);
+        let snap = st.get_json(&format!("spend_snapshot-{}.json", attempt_id)).unwrap_or(json!({}));
+        let balance_before = snap.get("balance_before")
+            .and_then(crate::util::json_f64)
+            .and_then(crate::util::nonnegative_amount);
+        // Reject a stale last_session entirely (finished_at <
+        // attempt started_at): it is an earlier session's record
+        // and its channel/error/cooperative prove nothing here.
+        let last_raw = st.get_json(&format!("last_session-{}.json", attempt_id)).unwrap_or_else(|| st.get_json("last_session.json").unwrap_or(json!({})));
+        let last = if session::last_session_stale(&snap, &last_raw) {
+            st.log("WARN", &format!(
+                "spend: stale last_session rejected (finished_at={} < started_at={})",
+                last_raw.get("finished_at").and_then(crate::util::json_f64).unwrap_or(0.0),
+                snap.get("started_at").and_then(crate::util::json_f64).unwrap_or(0.0),
+            ), now_epoch());
+            json!({})
+        } else {
+            last_raw
+        };
+        // Record the channel for reclaim in Rust too (wrapper
+        // recorder failures were silent and stranded escrow).
+        if let Some(channel) = last.get("channel").and_then(|v| v.as_str()) {
+            match st.upsert_known_channel(channel, &req.miner, now_epoch()) {
+                Ok(true) => st.log("INFO", &format!(
+                    "spend: channel {} recorded in known_channels (rust upsert)", channel
+                ), now_epoch()),
+                Ok(false) => {}
+                Err(e) => st.log("ERROR", &format!(
+                    "spend: known_channels upsert FAILED for {}: {}", channel, e
+                ), now_epoch()),
+            }
+        }
+        if res.rc != 0 {
+            let tail = session::stderr_tail(
+                &format!("{}\n{}", res.stdout, res.stderr), 10, 1500);
+            if !tail.trim().is_empty() {
+                st.log("WARN", &format!(
+                    "spend: wrapper rc={} output tail: {}", res.rc,
+                    tail.replace('\n', " | ")
+                ), now_epoch());
+            }
+        }
         st.put("last_escrow_sizing", &req.sizing_reason);
-        let outcome = session::classify_outcome(&snap, &last, res.rc, mf_v, mf_refill);
+        let outcome = session::classify_outcome(&snap, &last, res.rc, mf_v);
         if outcome == Outcome::Settled && self.onboarding_stage(st) == "starter" {
             // First settle graduates onboarding: auto mode by balance
             // from next cycle (starter bootstrap sizing ends).
@@ -1898,7 +2104,11 @@ impl Engine {
             st.log("INFO", "onboarding: starter -> graduated (first settled session)", now);
         }
         if outcome == Outcome::Settled {
-            let before = snap.get("voucher_units_before").and_then(crate::util::json_f64);
+            // Sizing sample delta: same-source MintFleet
+            // before/after only (never flopscan voucher_units).
+            let before = snap.get("mintfleet_vouchers_before")
+                .and_then(crate::util::json_f64)
+                .and_then(crate::util::nonnegative_amount);
             let delta = match (before, mf_v) {
                 (Some(b), Some(v)) if v > b + 1e-6 => Some(v - b),
                 _ => None,
@@ -1906,12 +2116,16 @@ impl Engine {
             match delta {
                 Some(d) => self.record_sizing_sample(st, req.escrow, d, now),
                 None => {
-                    // Voucher mint may lag; pending probe resolved on
-                    // a later cycle when voucher_units moves.
-                    let cur = st.get("voucher_units").parse::<f64>().unwrap_or(0.0);
-                    st.put_json("escrow_sizing_pending.json", &json!({
-                        "escrow": req.escrow, "vouchers_before": cur, "ts": now,
-                    }));
+                    // Voucher mint may lag; pending probe resolved
+                    // on a later cycle when MintFleet moves. Only
+                    // with a known MintFleet before value.
+                    if let Some(b) = before {
+                        st.put_json(&format!("escrow_sizing_pending-{}.json", attempt_id), &json!({
+                            "escrow": req.escrow,
+                            "mintfleet_vouchers_before": b,
+                            "ts": now,
+                        }));
+                    }
                 }
             }
         }
@@ -1919,9 +2133,7 @@ impl Engine {
         match outcome {
             Outcome::Settled => {
                 st.record_miner_outcome(&req.miner, true, now2);
-                let mut t = st.fail_tracker();
-                t.note(g, outcome, now2);
-                st.save_fail_tracker(&t, true);
+                st.note_outcome(g, outcome, now2, true);
             }
             Outcome::Failed => {
                 let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
@@ -1930,9 +2142,7 @@ impl Engine {
                 if counts_toward_blacklist(now2 - now, ec) {
                     st.record_miner_outcome(&req.miner, false, now2);
                 }
-                let mut t = st.fail_tracker();
-                t.note(g, outcome, now2);
-                st.save_fail_tracker(&t, false);
+                st.note_outcome(g, outcome, now2, false);
                 if is_never_ack_error(ec) {
                     st.log("WARN", &format!("spend: miner {} never-ack ({}) — cooling 360m", req.miner, ec), now2);
                     st.cool_miner(&req.miner, NEVER_ACK_COOLDOWN_MINS, now2);
@@ -1951,7 +2161,7 @@ impl Engine {
                 // attempts, not ceiling races.
                 if ["fee_ceiling", "runtime_incompatible", "genesis_mismatch"].contains(&ec)
                     && last.get("channel").and_then(|v| v.as_str()).unwrap_or("").is_empty()
-                    && st.refund_attempt(now)
+                    && st.refund_attempt_id(now, Some(&attempt_id))
                 {
                     st.log(
                         "INFO",
@@ -1969,9 +2179,7 @@ impl Engine {
                 if counts_toward_blacklist(now2 - now, ec) {
                     st.record_miner_outcome(&req.miner, false, now2);
                 }
-                let mut t = st.fail_tracker();
-                t.note(g, outcome, now2);
-                st.save_fail_tracker(&t, false);
+                st.note_outcome(g, outcome, now2, false);
                 if is_never_ack_error(ec) {
                     st.log("WARN", &format!("spend: miner {} never-ack ({}) — cooling 360m", req.miner, ec), now2);
                     st.cool_miner(&req.miner, NEVER_ACK_COOLDOWN_MINS, now2);
@@ -1979,6 +2187,12 @@ impl Engine {
                     st.cool_miner(&req.miner, g.miner_cool_mins, now2);
                 }
             }
+        }
+        // Fee-loss ledger: Failed/Unknown counted attempts burned
+        // (at least) the open fee; Settled bought vouchers and
+        // Preopen spent no tx fee, so neither counts.
+        if matches!(outcome, Outcome::Failed | Outcome::Unknown) {
+            st.add_nonsettled_fee(now2, req.fee_estimate);
         }
         st.append_session_record(&json!({
             "ts": iso_utc(now2),
@@ -1998,8 +2212,21 @@ impl Engine {
             "outcome": format!("{:?}", outcome),
             "error_class": last.get("error_class").and_then(|v| v.as_str()).unwrap_or(""),
             "channel": last.get("channel").and_then(|v| v.as_str()).unwrap_or(""),
+            "settle_tx": last.get("settle_tx").and_then(|v| v.as_str()).unwrap_or(""),
+            "cooperative": last.get("cooperative").cloned().unwrap_or(json!(null)),
+            "balance_before": balance_before,
+            "balance_after": balance_after.or_else(|| last.get("balance_after")
+                .and_then(crate::util::json_f64)
+                .and_then(crate::util::nonnegative_amount)),
+            "mintfleet_vouchers_before": snap.get("mintfleet_vouchers_before")
+                .and_then(crate::util::json_f64)
+                .and_then(crate::util::nonnegative_amount),
+            "mintfleet_vouchers_after": mf_v,
+            "nonsettled_fee_today": st.nonsettled_fee_today(now2),
+            "stderr_tail": session::stderr_tail(&res.stderr, 20, 2000),
             "wrapper_exit": res.rc,
             "sizing_reason": req.sizing_reason,
+            "attempt_id": attempt_id,
         }));
         st.put(
             "last_spend_decision",
@@ -2324,8 +2551,43 @@ impl Engine {
                 .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "queued"))
                 .unwrap_or(false);
             if !queued {
+                // /limits unreadable backoff (300s after 3
+                // consecutive failures): failures are not cached,
+                // so without this every shot refetched a down
+                // endpoint. Queued polls exempt (above).
+                let backoff_until: i64 =
+                    st.get("faucet_limits_backoff_until").parse().unwrap_or(0);
+                if now < backoff_until {
+                    let wait = (backoff_until - now).min(300);
+                    return (
+                        format!("faucet: /limits unreadable backoff — waiting {}s, no shot", wait),
+                        wait,
+                    );
+                }
                 let limits = self.cached_json("faucet-limits", 60, faucet::LIMITS_URL, 15);
                 let funded = limits.as_ref().and_then(faucet::parse_limits_funded);
+                match funded {
+                    Some(_) => st.put("faucet_limits_fail_count", "0"),
+                    None => {
+                        let count: u32 =
+                            st.get("faucet_limits_fail_count").parse().unwrap_or(0) + 1;
+                        if let Some(backoff) = faucet::limits_unreadable_backoff(count) {
+                            st.put("faucet_limits_fail_count", "0");
+                            st.put(
+                                "faucet_limits_backoff_until",
+                                &(now + backoff).to_string(),
+                            );
+                            return (
+                                format!(
+                                    "faucet: /limits unreadable {}x consecutive — backing off {}s, no shot",
+                                    count, backoff
+                                ),
+                                backoff,
+                            );
+                        }
+                        st.put("faucet_limits_fail_count", &count.to_string());
+                    }
+                }
                 if let Some(f) = funded {
                     let mut state = self.faucet_funded_state.lock().unwrap();
                     match *state {
@@ -2763,13 +3025,23 @@ pub fn identity_cache_fresh(verified_at: i64, now: i64, ttl_secs: i64) -> bool {
     verified_at > 0 && now >= verified_at && now - verified_at < ttl_secs
 }
 
+/// MintFleet mirror fallback: usable only when the mirror is
+/// <=300s old and the value is a valid non-negative amount.
+/// Older/negative/missing = unknown (None), never zero/stale.
+pub fn mintfleet_fallback(value: Option<f64>, updated_at: i64, now: i64) -> Option<f64> {
+    if updated_at <= 0 || now - updated_at > 300 {
+        return None;
+    }
+    value.and_then(crate::util::nonnegative_amount)
+}
+
 /// CLI balance output: `free <planck>` -> FLOP (master cli_balance).
 pub fn parse_cli_balance(stdout: &str) -> Option<f64> {
     let mut it = stdout.split_whitespace();
     while let Some(tok) = it.next() {
         if tok == "free" {
             let raw: f64 = it.next()?.parse().ok()?;
-            return Some(raw / 1e18);
+            return crate::util::nonnegative_amount(raw / 1e18);
         }
     }
     None
@@ -2785,7 +3057,7 @@ pub fn parse_flopscan_balance(d: &Value) -> Option<f64> {
         .or_else(|| d.get("free"))
         .or_else(|| d.get("total"))
         .and_then(crate::util::json_f64)?;
-    Some(if v > 10_000.0 { v / 1e18 } else { v })
+    crate::util::nonnegative_amount(if v > 10_000.0 { v / 1e18 } else { v })
 }
 
 /// Flopscan vouchers: (streams, recent, total units). Error body or
@@ -2871,8 +3143,17 @@ mod tests {
             Some(41.91)
         );
         assert_eq!(parse_flopscan_balance(&json!({"free": 0})), Some(0.0));
+        assert_eq!(parse_flopscan_balance(&json!({"free": -0.0})), Some(0.0));
+        assert_eq!(parse_flopscan_balance(&json!({"free": -5})), None, "negative = unknown");
+        assert_eq!(parse_cli_balance("free -100\n"), None);
         assert_eq!(parse_flopscan_balance(&json!({"error": "era-t"})), None);
         assert_eq!(parse_flopscan_balance(&json!({})), None);
+        // MintFleet fallback age gate <=300s
+        assert_eq!(mintfleet_fallback(Some(1.5), 1000, 1300), Some(1.5));
+        assert_eq!(mintfleet_fallback(Some(1.5), 1000, 1301), None, "stale mirror = unknown");
+        assert_eq!(mintfleet_fallback(Some(1.5), 0, 1000), None);
+        assert_eq!(mintfleet_fallback(Some(-1.5), 1000, 1100), None);
+        assert_eq!(mintfleet_fallback(None, 1000, 1100), None);
     }
     #[test]
     fn voucher_parser_unknown_never_zero() {
@@ -2891,15 +3172,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
+            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
+            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
+            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides

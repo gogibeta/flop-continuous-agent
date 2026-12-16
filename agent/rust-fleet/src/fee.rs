@@ -29,6 +29,28 @@ pub struct FeeSnapshot {
     pub ts: i64,
 }
 
+/// Why a fee estimate refused: AboveCap = a FRESH source quoted a
+/// fee above the cap (exact fee/mult known — waiting for a dip is
+/// rational); Stale = no fresh source at all (source down/stale —
+/// waiting for data, not a dip). Logs must not conflate them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FeeRefusal {
+    AboveCap { fee: f64, mult: Option<f64> },
+    Stale,
+}
+impl FeeRefusal {
+    pub fn label(&self) -> String {
+        match self {
+            FeeRefusal::AboveCap { fee, mult } => format!(
+                "fee above cap: fee={:.6} mult={}",
+                fee,
+                mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into())
+            ),
+            FeeRefusal::Stale => "fee stale/unavailable (no fresh source)".to_string(),
+        }
+    }
+}
+
 /// live_fee_estimate: fresh live-pick quote first (<=pick_max_age, fee in
 /// (0, fee_max]), else MintFleet multiplier (<=mf_max_age). Empty = refuse.
 pub fn live_fee_estimate(
@@ -39,6 +61,21 @@ pub fn live_fee_estimate(
     mf_max_age: i64,
     now: i64,
 ) -> Option<FeeSnapshot> {
+    live_fee_estimate_diagnosed(live_pick, mintfleet, fee_max, pick_max_age, mf_max_age, now).ok()
+}
+
+/// Same acceptance as live_fee_estimate, but a refusal says why:
+/// AboveCap{fee,mult} when a fresh source quoted above the cap,
+/// Stale when no fresh source exists. Acceptance unchanged.
+pub fn live_fee_estimate_diagnosed(
+    live_pick: Option<(&Value, i64)>,
+    mintfleet: Option<(&Value, i64)>,
+    fee_max: f64,
+    pick_max_age: i64,
+    mf_max_age: i64,
+    now: i64,
+) -> Result<FeeSnapshot, FeeRefusal> {
+    let mut above_cap: Option<FeeRefusal> = None;
     if let Some((d, age)) = live_pick {
         if age <= pick_max_age {
             if let Some(fee) = d
@@ -46,12 +83,15 @@ pub fn live_fee_estimate(
                 .and_then(crate::util::json_f64)
             {
                 if fee > 0.0 && fee <= fee_max {
-                    return Some(FeeSnapshot {
+                    return Ok(FeeSnapshot {
                         fee,
                         mult: None,
                         source: format!("live-pick age={}s", age),
                         ts: now,
                     });
+                }
+                if fee > fee_max {
+                    above_cap = Some(FeeRefusal::AboveCap { fee, mult: None });
                 }
             }
         }
@@ -65,18 +105,20 @@ pub fn live_fee_estimate(
             {
                 let fee = fee_from_mult(mult);
                 if fee <= fee_max {
-                    return Some(FeeSnapshot {
+                    return Ok(FeeSnapshot {
                         fee,
                         mult: Some(mult),
                         source: format!("mintfleet age={}s mult={:.4}", age, mult),
                         ts: now,
                     });
                 }
-                return None; // fresh but above cap: master prints nothing
+                // Fresh but above cap (mult known: exact label wins
+                // over a live-pick quote without a multiplier).
+                return Err(FeeRefusal::AboveCap { fee, mult: Some(mult) });
             }
         }
     }
-    None
+    Err(above_cap.unwrap_or(FeeRefusal::Stale))
 }
 
 /// fresh_fee_recheck: fee-sniper state file (ok, age<=60) else tight
@@ -108,6 +150,28 @@ pub fn fresh_fee_recheck(
         s.source = "tight-live-fee<=60s".to_string();
         s
     })
+}
+
+/// Diagnosed recheck: same acceptance as fresh_fee_recheck; on
+/// refusal, AboveCap vs Stale from the tight sources. A fresh
+/// sniper-state fee above fee_max still returns Ok (unchanged:
+/// downstream fee_too_high/ratio gates refuse with the exact fee).
+pub fn fresh_fee_recheck_diagnosed(
+    fee_state: Option<&Value>,
+    live_pick: Option<(&Value, i64)>,
+    mintfleet: Option<(&Value, i64)>,
+    fee_max: f64,
+    now: i64,
+) -> Result<FeeSnapshot, FeeRefusal> {
+    if let Some(s) = fresh_fee_recheck(fee_state, live_pick, mintfleet, fee_max, now) {
+        return Ok(s);
+    }
+    // Sniper state itself fresh+ok but fee above cap is handled
+    // above (Ok); here it was stale/not-ok, so diagnose tight.
+    match live_fee_estimate_diagnosed(live_pick, mintfleet, fee_max, 60, 60, now) {
+        Ok(s) => Ok(s),
+        Err(r) => Err(r),
+    }
 }
 
 /// fresh_fee_multiplier: sniper state (age<=90) else MintFleet (age<=300).
@@ -283,6 +347,43 @@ mod tests {
         assert!(fresh_fee_recheck(Some(&bad), None, None, 1.0, 1010).is_none());
         assert_eq!(fresh_fee_multiplier(Some(&state), None, 1090), Some(7.5));
         assert_eq!(fresh_fee_multiplier(Some(&state), None, 1091), None);
+    }
+    #[test]
+    fn fee_refusal_above_cap_vs_stale() {
+        // fresh MintFleet 100x, cap 1.0: AboveCap with exact fee+mult
+        let mf = json!({"feeMultiplier": 100.0});
+        let r = live_fee_estimate_diagnosed(None, Some((&mf, 10)), 1.0, 180, 300, 1000).unwrap_err();
+        assert_eq!(r, FeeRefusal::AboveCap { fee: fee_from_mult(100.0), mult: Some(100.0) });
+        assert!(r.label().contains("fee=1.203600"), "{}", r.label());
+        assert!(r.label().contains("mult=100.00x"), "{}", r.label());
+        // fresh live-pick above cap, no mintfleet: AboveCap, mult unknown
+        let pick = json!({"network_open_fee_flop_now": 1.18});
+        assert_eq!(
+            live_fee_estimate_diagnosed(Some((&pick, 10)), None, 1.0, 180, 300, 1000).unwrap_err(),
+            FeeRefusal::AboveCap { fee: 1.18, mult: None }
+        );
+        // stale sources: Stale, not AboveCap
+        assert_eq!(
+            live_fee_estimate_diagnosed(Some((&pick, 999)), Some((&mf, 999)), 1.0, 180, 300, 1000).unwrap_err(),
+            FeeRefusal::Stale
+        );
+        assert_eq!(
+            live_fee_estimate_diagnosed(None, None, 1.0, 180, 300, 1000).unwrap_err(),
+            FeeRefusal::Stale
+        );
+        // fresh pick above cap but fresh mintfleet within cap: accepted
+        let mf10 = json!({"feeMultiplier": 10.0});
+        assert!(live_fee_estimate_diagnosed(Some((&pick, 10)), Some((&mf10, 10)), 1.0, 180, 300, 1000).is_ok());
+        // recheck diagnosed: stale sniper + fresh above-cap tight source
+        let state = json!({"fee":0.09,"mult":7.5,"ts":1000,"ok":true});
+        assert_eq!(
+            fresh_fee_recheck_diagnosed(Some(&state), None, Some((&mf, 10)), 1.0, 2000).unwrap_err(),
+            FeeRefusal::AboveCap { fee: fee_from_mult(100.0), mult: Some(100.0) }
+        );
+        assert_eq!(
+            fresh_fee_recheck_diagnosed(Some(&state), None, None, 1.0, 2000).unwrap_err(),
+            FeeRefusal::Stale
+        );
     }
     #[test]
     fn sniper_fail_closed() {

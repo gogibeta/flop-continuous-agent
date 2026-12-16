@@ -617,6 +617,7 @@ mod tests {
             sdk_fee_max: 1.0,
             sdk_ceiling_mult: 85.0,
             funded_sdk_approved: false,
+            max_parallel: 1,
             env: BTreeMap::new(),
         }
     }
