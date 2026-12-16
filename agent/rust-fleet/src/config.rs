@@ -239,6 +239,7 @@ pub struct FleetConfig {
     pub dashboard_bind: String,
     pub loop_interval_secs: u64,
     pub rpc_url: String,
+    pub rpc_urls: Vec<String>, // FLOP_RPC_URLS pool, benchmarked q30min
     pub guards: Guards,
     pub agents: Vec<AgentConfig>,
 }
@@ -532,6 +533,7 @@ mod tests {
             dashboard_bind: "127.0.0.1".into(),
             loop_interval_secs: 120,
             rpc_url: "wss://flop-testnet-rpc.publicnode.com".into(),
+            rpc_urls: Vec::new(),
             guards: Guards::default(),
             agents: vec![],
         };
@@ -626,6 +628,7 @@ mod tests {
             dashboard_bind: "127.0.0.1".into(),
             loop_interval_secs: 120,
             rpc_url: String::new(),
+            rpc_urls: Vec::new(),
             guards: Guards::default(),
             agents: vec![mk(1, "5AAA"), mk(2, "5BBB")],
         };

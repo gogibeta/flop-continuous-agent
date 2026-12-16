@@ -541,15 +541,17 @@ fn model_rank(slug: &str) -> i64 {
         }
         false
     };
-    if has("14b") {
+    // Gn/token (regime B voucher=compute*price): 32B 66 > 14B 30 >
+    // 8B 17 > 4B 9 > 1.7B 4 — rank by compute value per attempt.
+    if has("32b") {
         0
-    } else if has("4b") {
+    } else if has("14b") {
         1
-    } else if s.contains("1.7b") || s.contains("1_7b") {
-        2
-    } else if has("32b") {
-        3
     } else if has("8b") {
+        2
+    } else if has("4b") {
+        3
+    } else if s.contains("1.7b") || s.contains("1_7b") {
         4
     } else {
         5

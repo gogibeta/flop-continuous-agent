@@ -6,9 +6,9 @@ wins and this file is stale.
 
 ## How a prompt is chosen
 
-- 3 fixed prompts, rotated deterministically:
-  `PROMPT_POOL[attempts_today % 3]` — same selection on catalog,
-  signed-offer and live-pick paths (`engine.rs`).
+- 18 diverse prompts, per-agent offset:
+  `PROMPT_POOL[(attempts_today + agent_num*7) % 18]` — fleet/parallel
+  sessions never send identical prompts in the same window.
 - Prompt token estimate for escrow sizing: `chars / 4`.
 - Passed to bridges via the `PROMPT` environment variable only — never
   argv, never logged in command files.
@@ -21,8 +21,9 @@ wins and this file is stale.
 Verified live (see `agent/bridges/run-settled-session.sh` header):
 `--max-tokens 4096` makes offer sessions fail matching, and
 ~3500-word prompts hang miner close and strand escrow; 96 tokens
-truncates replies. The working point is a ~900-word analysis request
-with 1536 output tokens — long enough to earn on real compute, short
+truncates replies. Regime B (voucher=compute Gn x ~2e-8): Gn/token 32B 66 > 14B 30 >
+8B 17 > 4B 9, model rank follows Gn. Working point is a ~1,300-word
+structured analysis request with 1536 output tokens — long enough to earn on real compute, short
 enough to settle. Prompts must be real jobs, not fake loops.
 
 ## The pool

@@ -69,6 +69,7 @@ pub struct SpendCtx {
     pub measured_value: Option<f64>, // median voucher delta when regime B
     pub prompt_tokens: f64,
     pub attempts: u32,
+    pub prompt_idx: usize,
     pub mult: Option<f64>,
     pub now: i64,
     pub parallel: usize,
@@ -652,7 +653,7 @@ impl Engine {
                 "--network".into(),
                 "testnet".into(),
                 "--rpc".into(),
-                self.cfg.rpc_url.clone(),
+                crate::rpc_pool::current(&self.cfg.rpc_url),
                 "balance".into(),
                 st.cfg.address.clone(),
             ],
@@ -1329,8 +1330,9 @@ impl Engine {
             escrow_cap: g.escrow_cap,
             regime_ratio: self.sizing_regime(st).0,
             measured_value: self.sizing_regime(st).1,
-            prompt_tokens: (PROMPT_POOL[(attempts.count as usize) % PROMPT_POOL.len()].len() as f64) / 4.0,
+            prompt_tokens: (PROMPT_POOL[((attempts.count as usize) + (st.cfg.num as usize)*7) % PROMPT_POOL.len()].len() as f64) / 4.0,
             attempts: attempts.count,
+            prompt_idx: ((attempts.count as usize) + (st.cfg.num as usize)*7) % PROMPT_POOL.len(),
             mult,
             now,
             parallel,
@@ -1605,8 +1607,8 @@ impl Engine {
                 fee_estimate: ctx.fee,
                 duration: session_duration(g, Some(live_dur as f64)),
                 via: "offer".into(),
-                rpc: self.cfg.rpc_url.clone(),
-                prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
+                rpc: crate::rpc_pool::current(&self.cfg.rpc_url),
+                prompt: PROMPT_POOL[ctx.prompt_idx % PROMPT_POOL.len()].to_string(),
                 sdk_path: ctx.sdk_path,
                 sizing_reason: sizing.reason.clone(),
             };
@@ -1694,8 +1696,8 @@ impl Engine {
             fee_estimate: ctx.fee,
             duration: 1200,
             via: "force".into(),
-            rpc: if pick.rpc.is_empty() { self.cfg.rpc_url.clone() } else { pick.rpc.clone() },
-            prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
+            rpc: if pick.rpc.is_empty() { crate::rpc_pool::current(&self.cfg.rpc_url) } else { pick.rpc.clone() },
+            prompt: PROMPT_POOL[ctx.prompt_idx % PROMPT_POOL.len()].to_string(),
                 sdk_path: ctx.sdk_path,
                 sizing_reason: sizing.reason.clone(),
         };
@@ -1814,8 +1816,8 @@ impl Engine {
                 fee_estimate: ctx.fee,
                 duration: session_duration(g, Some(live_dur as f64)),
                 via: "offer".into(),
-                rpc: self.cfg.rpc_url.clone(),
-                prompt: PROMPT_POOL[(ctx.attempts as usize) % PROMPT_POOL.len()].to_string(),
+                rpc: crate::rpc_pool::current(&self.cfg.rpc_url),
+                prompt: PROMPT_POOL[ctx.prompt_idx % PROMPT_POOL.len()].to_string(),
                 sdk_path: ctx.sdk_path,
                 sizing_reason: sizing.reason.clone(),
             };
@@ -1935,7 +1937,7 @@ impl Engine {
             "--network".into(),
             "testnet".into(),
             "--rpc".into(),
-            self.cfg.rpc_url.clone(),
+            crate::rpc_pool::current(&self.cfg.rpc_url),
             "session".into(),
             "offers".into(),
             "--miner".into(),
@@ -2408,7 +2410,7 @@ impl Engine {
             };
         }
         let rpc = reclaim_native::HttpRpc {
-            url: reclaim_native::https_rpc_url(&self.cfg.rpc_url),
+            url: reclaim_native::https_rpc_url(&crate::rpc_pool::current(&self.cfg.rpc_url)),
             transport: self.transport.as_ref(),
         };
         let run = reclaim_native::run_reclaim_native(agent, &rpc, mode, 60);
@@ -3172,15 +3174,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, excluded_miners: BTreeSet::new() };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides
