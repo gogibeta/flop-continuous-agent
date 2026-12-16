@@ -1,7 +1,7 @@
 //! Dashboard HTTP server (std TCP, threaded): Basic Auth with the existing
 //! salt$sha256(salt+password) hash format, /, /api/live, /api/fleet,
 //! /api/logs — payload-compatible with serve-dashboard-auth.py. 11 tabs:
-//! fleet overview + one per agent (01..10) rendered from status.json data.
+//! fleet overview + one tab per discovered agent (any count) rendered from status.json data.
 //! Password/hash are never printed.
 use crate::http::{CurlTransport, Transport};
 use crate::util::{base64_decode, ct_eq, now_epoch, read_trim, sha256_hex};
@@ -51,10 +51,32 @@ pub fn check_auth(header: Option<&str>, salt: &str, digest: &str) -> bool {
     ct_eq(&sha256_hex(format!("{}{}", salt, pw).as_bytes()), digest)
 }
 
+
+/// Next faucet claim estimate (17 Dec 2026 redesign): earliest epoch
+/// the agent may next receive a grant, from persisted state only.
+/// blocked_until (ip-budget park / cooldown) wins; else last_grant
+/// + 86400s per-agent cooldown; else eligible now. Treasury-empty
+/// (last result low_balance) does not move the epoch — grant waits
+/// on treasury flip + priority stagger, reason says so. Never invents.
+pub fn next_claim(last_grant: i64, blocked_until: i64, treasury_empty: bool, now: i64) -> (i64, &'static str) {
+    if blocked_until > now {
+        (blocked_until, "parked: ip-budget/cooldown until")
+    } else if last_grant > 0 && last_grant + 86400 > now {
+        (last_grant + 86400, "per-agent 24h cooldown ends")
+    } else if treasury_empty {
+        (now, "eligible now — waiting treasury refill, priority stagger on flip")
+    } else {
+        (now, "eligible now — claim loop shooting")
+    }
+}
+fn state_i64(base: &Path, name: &str) -> i64 {
+    read_trim(&base.join("state").join(name)).parse().unwrap_or(0)
+}
+
 pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
     let mut agents = Vec::new();
     let (mut total_bal, mut total_vouch, mut up) = (0.0f64, 0.0f64, 0u32);
-    for n in 1..=10u32 {
+    for n in crate::config::discover_agent_nums(root) {
         let base = crate::config::FleetConfig::agent_dir(root, n);
         if !base.is_dir() {
             continue; // removed agent: no phantom tab/row
@@ -95,6 +117,39 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
                 a["next_threshold"] = json!(st.get("next_threshold").and_then(|v| v.as_str()).unwrap_or(""));
                 a["next_threshold_flop"] = st.get("next_threshold_flop").cloned().unwrap_or(json!(null));
                 a["generated_utc"] = json!(st.get("generated_utc").and_then(|v| v.as_str()).unwrap_or(""));
+                // Redesign fields: attempts, refill, next claim, fee.
+                let today = crate::util::date_utc(now);
+                a["attempts_today"] = json!(if read_trim(&base.join("state/last_spend_date")) == today {
+                    read_trim(&base.join("state/spend_count_today")).parse::<u32>().unwrap_or(0)
+                } else { 0 });
+                a["attempts_max"] = json!(24);
+                a["refill_unlocked"] = json!(st.get("mintfleet_refill_unlocked").and_then(|v| v.as_str()).unwrap_or("unknown"));
+                a["fee_mult"] = json!(read_trim(&base.join("state/fee_multiplier_normalized")).parse::<f64>().ok());
+                a["fee_flop"] = json!(read_trim(&base.join("state/fee_estimate")).parse::<f64>().ok());
+                let last_grant = state_i64(&base, "last_grant");
+                let blocked = state_i64(&base, "faucet_blocked_until");
+                let treasury_empty = a["faucet"].as_str().unwrap_or("").contains("low_balance");
+                let (nc_epoch, nc_reason) = next_claim(last_grant, blocked, treasury_empty, now);
+                a["last_grant_epoch"] = json!(if last_grant > 0 { json!(last_grant) } else { json!(null) });
+                a["next_claim_epoch"] = json!(nc_epoch);
+                a["next_claim_iso"] = json!(crate::util::iso_utc(nc_epoch));
+                a["next_claim_reason"] = json!(nc_reason);
+                a["treasury_empty"] = json!(treasury_empty);
+                a["priority_today"] = json!(crate::faucet::faucet_priority(n, now.div_euclid(86400)));
+                if n == 1 {
+                    // Agent-01 detailed tab payload.
+                    a["detail"] = json!({
+                        "last_session": st.get("last_session").cloned().unwrap_or(json!({})),
+                        "reclaim_queue": st.get("reclaim_queue").cloned().unwrap_or(json!({})),
+                        "reclaim_known_channels": st.get("reclaim_known_channels").cloned().unwrap_or(json!(0)),
+                        "escrow_sizing_reason": read_trim(&base.join("state/last_escrow_sizing")),
+                        "escrow_sizing": std::fs::read_to_string(base.join("state/escrow_sizing.json")).ok()
+                            .and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({})),
+                        "session_records": tail_lines(&base.join("state/session_records.jsonl"), 12).iter()
+                            .filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect::<Vec<_>>(),
+                        "cheapest_offers": st.get("cheapest_offers").cloned().unwrap_or(json!({})),
+                    });
+                }
                 let age = crate::util::file_age_secs(&sp, now);
                 a["age_secs"] = json!(age);
                 // 40 min: a 1200s session + wrapper does not rewrite status
@@ -114,8 +169,14 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
         }
         agents.push(a);
     }
+    let fee_state: Value = std::fs::read_to_string(root.join("flop-fee-state.json")).ok()
+        .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
     json!({
         "ts": now, "total": agents.len(), "agents": agents, "up": up,
+        "fee": {"fee_flop": fee_state.get("fee").cloned().unwrap_or(json!(null)),
+                "mult": fee_state.get("mult").cloned().unwrap_or(json!(null)),
+                "ts": fee_state.get("ts").cloned().unwrap_or(json!(null))},
+        "rpc_pool": crate::rpc_pool::ranking_json(),
         "total_balance": (total_bal * 1e6).round() / 1e6,
         "total_vouchers": (total_vouch * 100.0).round() / 100.0,
     })
@@ -295,7 +356,7 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// 11-tab index: Fleet + Agent 01..10, data from /api/fleet + status files.
+/// Index: Fleet + one tab per discovered agent (any count), data from /api/fleet + status files.
 /// If a generated dashboard/index.html exists it is served instead (static
 /// compatibility with dashboard.py output).
 pub fn render_index(cfg: &DashboardConfig, now: i64) -> String {
@@ -508,6 +569,15 @@ mod tests {
         assert_eq!(a3["vouchers"], json!(null), "negative clamps to unknown");
         assert_eq!(p["total_balance"], 21.0);
         assert_eq!(p["total_vouchers"], 5.0);
+    }
+    #[test]
+    fn next_claim_logic() {
+        let now = 1_800_000_000i64;
+        assert_eq!(next_claim(0, now + 3600, false, now), (now + 3600, "parked: ip-budget/cooldown until"));
+        assert_eq!(next_claim(now - 3600, 0, false, now).0, now - 3600 + 86400);
+        assert_eq!(next_claim(now - 90000, 0, true, now).0, now);
+        assert!(next_claim(0, 0, true, now).1.contains("treasury"));
+        assert!(next_claim(0, 0, false, now).1.contains("shooting"));
     }
     #[test]
     fn tail_lines_reads_only_tail() {

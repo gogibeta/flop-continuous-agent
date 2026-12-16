@@ -482,11 +482,25 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
 /// agents with empty identity/balance). Template installs create
 /// exactly the dirs they want (AGENT_COUNT), so existing-dir
 /// discovery is the fleet definition.
+/// Any agent count: scan root for flop-agent (=01) and
+/// flop-agent-NN dirs; no hardcoded fleet size (5 live, 10 template,
+/// any N for other operators).
+pub fn discover_agent_nums(root: &Path) -> Vec<u32> {
+    let mut nums = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            if !e.path().is_dir() { continue; }
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == "flop-agent" { nums.push(1); }
+            else if let Some(rest) = name.strip_prefix("flop-agent-") {
+                if let Ok(n) = rest.parse::<u32>() { if n >= 2 { nums.push(n); } }
+            }
+        }
+    }
+    nums.sort_unstable(); nums.dedup(); nums
+}
 pub fn discover_agents(root: &Path, env: &BTreeMap<String, String>) -> Vec<AgentConfig> {
-    (1..=10)
-        .filter(|n| FleetConfig::agent_dir(root, *n).is_dir())
-        .map(|n| discover_agent(root, n, env))
-        .collect()
+    discover_agent_nums(root).iter().map(|n| discover_agent(root, *n, env)).collect()
 }
 
 pub fn process_env_map() -> BTreeMap<String, String> {
