@@ -4,6 +4,7 @@
 //! status + dashboard.py), faucet driver (node/shadow/native per agent), hourly
 //! scan+reclaim. Spend/claim/reclaim execution is gated: staging /
 //! dry-run / no-spend never invoke the wrapper or bridges for real.
+use crate::balance_mode::{self, BalanceMode, ModeResolution};
 use crate::candidates::*;
 use crate::config::{AgentConfig, FleetConfig};
 use crate::faucet;
@@ -61,6 +62,7 @@ pub struct SpendCtx {
     pub ratio_floor: f64,
     pub target: f64,
     pub low: bool,
+    pub starter: bool, // onboarding_stage=starter: bootstrap-sized first session
     pub sdk_path: bool,
     pub escrow_cap: f64, // effective cap for this path (5 funded SDK, else <=2.5)
     pub regime_ratio: Option<f64>, // median voucherDelta/escrow, own settles
@@ -115,7 +117,7 @@ impl SpendCtx {
                 identified_value: escrow,
                 gn: 0.0,
                 paid_per_gn: 0.0,
-                reason: format!("low-balance[escrow={:.6} live_min={:.3}]", escrow, live_min),
+                reason: format!("{}[escrow={:.6} live_min={:.3}]", if self.starter { "starter-bootstrap" } else { "low-balance" }, escrow, live_min),
             };
         }
         adaptive_escrow(
@@ -615,12 +617,10 @@ impl Engine {
     pub fn offer_scan(&self, st: &AgentState, low_scan: bool, now: i64) -> (SpendInputs, Value) {
         // Per-agent effective cap: funded SDK agents scan to 5.0,
         // everyone else (incl. low-balance) to <=2.5.
-        let sdk_scan = st.balance().map(|b| {
-            session::sdk_path_eligible(
-                self.session_sdk_mode(&st.cfg), b, low_scan,
-                self.cfg.guards.bootstrap_balance_below,
-            )
-        }).unwrap_or(false);
+        // SDK scan cap only in resolved funded-sdk mode (approved +
+        // session flag + mode-balance>=3); balance alone never does.
+        let sdk_scan = self.current_mode(st).map(|m| m.is_sdk()).unwrap_or(false)
+            && !low_scan;
         let cap = effective_escrow_cap(st.cfg.escrow_cap, sdk_scan);
         // flopmesh offers / miners
         let fm = self.cached_json("flopmesh-offers", 30, "https://flopmesh.com/api/session-offers", 30);
@@ -840,6 +840,65 @@ impl Engine {
             agent.env.get("FLOP_SESSION_MODE").map(|s| s.as_str()),
         )
     }
+    /// Resolve + persist the wallet lifecycle BalanceMode ONCE per
+    /// cycle (17 Dec 2026): state/balance_mode.json is the single
+    /// source every later decision this cycle reads. Mode balance =
+    /// free + known locked escrow; unknown locked amounts freeze
+    /// downgrades (funded-sdk hard-off below 3.0 always fires).
+    pub fn resolve_balance_mode(&self, st: &AgentState, now: i64) -> ModeResolution {
+        let prev = st.get_json("balance_mode.json")
+            .and_then(|v| v.get("mode").and_then(|m| m.as_str()).and_then(BalanceMode::parse));
+        let (locked_known, locked_unknown) = balance_mode::locked_escrow(&st.known_channels());
+        let refill = st.get("mintfleet_refill_unlocked") == "true";
+        let r = balance_mode::resolve(
+            prev,
+            st.balance(),
+            locked_known,
+            locked_unknown,
+            st.cfg.funded_sdk_approved,
+            self.session_sdk_mode(&st.cfg),
+        );
+        let stage = self.onboarding_stage(st);
+        st.put_json("balance_mode.json", &balance_mode::resolution_json(
+            &r, st.cfg.funded_sdk_approved, self.session_sdk_mode(&st.cfg),
+            refill, &stage, st.cfg.escrow_cap, st.cfg.sdk_fee_max,
+            st.cfg.sdk_ceiling_mult, now,
+        ));
+        st.put("balance_mode", r.mode.label());
+        if prev != Some(r.mode) || r.frozen {
+            st.log("INFO", &format!(
+                "balance-mode: {} -> {} ({}) refill_unlocked={} onboarding={}",
+                prev.map(|p| p.label()).unwrap_or("none"), r.mode.label(), r.reason,
+                refill, stage
+            ), now);
+        }
+        r
+    }
+    pub fn current_mode(&self, st: &AgentState) -> Option<BalanceMode> {
+        st.get_json("balance_mode.json")
+            .and_then(|v| v.get("mode").and_then(|m| m.as_str()).and_then(BalanceMode::parse))
+    }
+    /// Onboarding stage: fresh generated wallets start "starter"
+    /// (setup.sh writes state/onboarding_stage); existing/imported
+    /// wallets have no file and are "graduated". First settled
+    /// session graduates a starter (execute_session).
+    pub fn onboarding_stage(&self, st: &AgentState) -> String {
+        let v = st.get("onboarding_stage");
+        if v == "starter" { "starter".into() } else { "graduated".into() }
+    }
+    /// Low/bootstrap sizing for this cycle. refill_unlocked named
+    /// explicitly: graduated wallets (refill unlocked) keep the
+    /// current behaviour — low-balance sizing OFF even below 3.0.
+    /// Starter onboarding forces bootstrap sizing (0.5 floor /
+    /// 0.6 prefer, CLI) for the first session whatever the starter
+    /// grant balance is, until first settle.
+    fn low_sizing(&self, st: &AgentState, balance: f64) -> (bool, bool) {
+        let starter = self.onboarding_stage(st) == "starter";
+        let refill_unlocked_graduated = st.get("mintfleet_refill_unlocked") == "true";
+        let low = starter
+            || low_balance_eligible(st.cfg.low_balance_enabled, refill_unlocked_graduated, balance);
+        (low, starter)
+    }
     /// Effective guards for one agent on one path: per-agent cap,
     /// >2.5 honoured only when sdk_path (funded SDK-direct).
     fn agent_guards(&self, agent: &AgentConfig, sdk_path: bool) -> crate::config::Guards {
@@ -852,29 +911,18 @@ impl Engine {
         g
     }
     /// Regime detector state: own settled voucher deltas.
-    /// Returns (median ratio delta/escrow, median delta when the
-    /// median ratio shows regime B). Samples in
-    /// state/escrow_sizing.json, last 10.
+    /// Returns regime_from_samples over state/escrow_sizing.json
+    /// (last-3 median; see guards.rs for the 17 Dec flip).
     fn sizing_regime(&self, st: &AgentState) -> (Option<f64>, Option<f64>) {
         let samples = st.get_json("escrow_sizing.json")
             .and_then(|v| v.get("samples").and_then(|s| s.as_array().cloned()))
             .unwrap_or_default();
-        let mut ratios: Vec<f64> = samples.iter()
-            .filter_map(|s| s.get("ratio").and_then(crate::util::json_f64)).collect();
-        if ratios.is_empty() {
-            return (None, None);
-        }
-        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median_ratio = ratios[ratios.len() / 2];
-        let measured = if median_ratio < 0.9 {
-            let mut deltas: Vec<f64> = samples.iter()
-                .filter_map(|s| s.get("delta").and_then(crate::util::json_f64)).collect();
-            deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            deltas.get(deltas.len() / 2).copied()
-        } else {
-            None
-        };
-        (Some(median_ratio), measured)
+        let pairs: Vec<(f64, f64)> = samples.iter()
+            .filter_map(|s| Some((
+                s.get("ratio").and_then(crate::util::json_f64)?,
+                s.get("delta").and_then(crate::util::json_f64)?,
+            ))).collect();
+        regime_from_samples(&pairs)
     }
     fn record_sizing_sample(&self, st: &AgentState, escrow: f64, delta: f64, now: i64) {
         if escrow <= 0.0 || delta <= 0.0 {
@@ -921,14 +969,9 @@ impl Engine {
             Some(b) => b,
             None => return true,
         };
-        let refill = st.get("mintfleet_refill_unlocked") == "true";
-        let low = low_balance_eligible(st.cfg.low_balance_enabled, refill, balance);
-        let sdk_path = session::sdk_path_eligible(
-            self.session_sdk_mode(&st.cfg),
-            balance,
-            low,
-            self.cfg.guards.bootstrap_balance_below,
-        );
+        let (low, starter) = self.low_sizing(st, balance);
+        let sdk_path = !starter && balance >= balance_mode::FUNDED_ENTER_AT
+            && self.current_mode(st).map(|m| m.is_sdk()).unwrap_or(false);
         let g = self.agent_guards(&st.cfg, sdk_path);
         let fee = match self.fee_snapshot_for(now, g.fee_max) {
             Some(f) => f.fee,
@@ -942,7 +985,11 @@ impl Engine {
             return true;
         }
         let floor = escrow_floor(&self.cfg.guards, low);
-        let reserve = effective_reserve(&self.cfg.guards, Some(balance));
+        let reserve = if starter {
+            self.cfg.guards.bootstrap_reserve
+        } else {
+            effective_reserve(&self.cfg.guards, Some(balance))
+        };
         balance - fee - reserve < floor
     }
 
@@ -950,11 +997,11 @@ impl Engine {
         let st = AgentState::new(agent.clone());
         self.verify_identity(&st, now);
         self.refresh_balance(&st, now);
+        // Wallet lifecycle mode: resolved once per cycle, persisted,
+        // read by precheck/scan/spend/sniper/dashboard this cycle.
+        self.resolve_balance_mode(&st, now);
         self.resolve_sizing_pending(&st, now);
-        let refill = st.get("mintfleet_refill_unlocked") == "true";
-        let low_scan = st.balance().map(|b| {
-            low_balance_eligible(st.cfg.low_balance_enabled, refill, b)
-        }).unwrap_or(false);
+        let low_scan = st.balance().map(|b| self.low_sizing(&st, b).0).unwrap_or(false);
         let (inputs, cheapest) = if self.spend_precheck_blocked(&st, now) {
             // Spend impossible this cycle: keep last cheapest snapshot
             // for status/dashboard, spend_plan still logs the refusal.
@@ -1122,15 +1169,13 @@ impl Engine {
             Some(b) => b,
             None => return refuse(st, "balance unread"),
         };
-        let refill = st.get("mintfleet_refill_unlocked") == "true";
-        let low = low_balance_eligible(st.cfg.low_balance_enabled, refill, balance);
+        let (low, starter) = self.low_sizing(st, balance);
         let mult = self.fee_multiplier(now);
-        let sdk_path = session::sdk_path_eligible(
-            self.session_sdk_mode(&st.cfg),
-            balance,
-            low,
-            g.bootstrap_balance_below,
-        );
+        // Funded-sdk only via resolved mode (approved own run-loop +
+        // session_open_mode=sdk + mode-balance>=3), hard-off below
+        // 3.0 free balance exactly, never for starter onboarding.
+        let mode = self.current_mode(st).unwrap_or_else(|| self.resolve_balance_mode(st, now).mode);
+        let sdk_path = mode.is_sdk() && !starter && balance >= balance_mode::FUNDED_ENTER_AT;
         // Effective caps for this path (funded SDK: escrow<=5,
         // fee<=agent sdk_fee_max, mult<=agent sdk ceiling; else
         // escrow<=2.5, fee<=1.0, >=49x refused).
@@ -1143,7 +1188,9 @@ impl Engine {
         let fee = fee_snap.fee;
         // Funded reserve also covers a timeout reclaim at the current
         // multiplier (kvzuobai); identical to plain reserve <=79.9x.
-        let reserve = if low {
+        let reserve = if starter {
+            g.bootstrap_reserve
+        } else if low {
             effective_reserve(g, Some(balance))
         } else {
             funded_reserve(g, balance, mult)
@@ -1156,8 +1203,9 @@ impl Engine {
         st.log(
             "INFO",
             &format!(
-                "spend: balance={} reserve={:.6} live_fee~{} source={} escrow_floor={} ratio_floor={:.6} low_balance={} attempts_today={}/{} escrow_cap={} spend_target={:.6} mult={} open_mode={} fee_max={} sdk_ceiling={}x",
+                "spend: balance={} reserve={:.6} live_fee~{} source={} escrow_floor={} ratio_floor={:.6} low_balance={} mode={} starter={} attempts_today={}/{} escrow_cap={} spend_target={:.6} mult={} open_mode={} fee_max={} sdk_ceiling={}x",
                 balance, reserve, esc6(fee), fee_snap.source, floor, ratio, low as u8,
+                mode.label(), starter as u8,
                 attempts.count, g.max_attempts_per_day, g.escrow_cap, target,
                 mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()),
                 if sdk_path { "sdk" } else { "cli49" }, g.fee_max, g.sdk_ceiling_mult_refuse
@@ -1184,6 +1232,7 @@ impl Engine {
             ratio_floor: ratio,
             target,
             low,
+            starter,
             sdk_path,
             escrow_cap: g.escrow_cap,
             regime_ratio: self.sizing_regime(st).0,
@@ -1842,6 +1891,12 @@ impl Engine {
         let last = st.get_json("last_session.json").unwrap_or(json!({}));
         st.put("last_escrow_sizing", &req.sizing_reason);
         let outcome = session::classify_outcome(&snap, &last, res.rc, mf_v, mf_refill);
+        if outcome == Outcome::Settled && self.onboarding_stage(st) == "starter" {
+            // First settle graduates onboarding: auto mode by balance
+            // from next cycle (starter bootstrap sizing ends).
+            st.put("onboarding_stage", "graduated");
+            st.log("INFO", "onboarding: starter -> graduated (first settled session)", now);
+        }
         if outcome == Outcome::Settled {
             let before = snap.get("voucher_units_before").and_then(crate::util::json_f64);
             let delta = match (before, mf_v) {
@@ -1939,6 +1994,7 @@ impl Engine {
             "fee_estimate": req.fee_estimate,
             "mult": mult,
             "sdk_path": req.sdk_path,
+            "balance_mode": st.get("balance_mode"),
             "outcome": format!("{:?}", outcome),
             "error_class": last.get("error_class").and_then(|v| v.as_str()).unwrap_or(""),
             "channel": last.get("channel").and_then(|v| v.as_str()).unwrap_or(""),
@@ -2835,15 +2891,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
+            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
+            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
+            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, mult: None, now: 0 };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides
