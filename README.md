@@ -78,6 +78,15 @@ watchdog in tmux. From then on everything is automatic:
   `echo off > <agent>/state/multi_turn_mode`. Friends/CLI/low-balance
   always single-turn. Prompt pool: 48 initial + 24 follow-ups
   (`agent/rust-fleet/src/prompt_pool.rs`, `prompts/session-prompts.md`).
+  Research prompt generator (optional): set `HMS_API_KEY` in
+  `.env` and a free OpenAI-compatible API
+  (`agent/bridges/prompt-gen.mjs`) writes the initial prompt from
+  the pool topic and each follow-up from the miner's last reply —
+  capped-timeout (initial ~100s pre-open; follow-up 30s/attempt,
+  only with >600s channel life left), auto-retry, and the pool
+  above as fallback on any failure, so a saturated API can never
+  block or strand a channel. Session JSON reports
+  `prompt_sources`. No key = pool prompts exactly as before.
 - **Fee-dip sniper** wakes low-balance wallets when the open fee
   falls to <=0.24 so fresh wallets can afford their first settle.
 - **Reclaim / automatic refund** (every discovered agent): per-cycle

@@ -39,8 +39,19 @@
 // only, never argv/logged). PROMPT = first prompt (compat).
 // Output: identical JSON shape to the single-turn bridge plus
 // verified_turns / aggregate_gn / per_turn_gn / turns_requested
-// / stopped_reason. Dry run: --dry-run prints options (prompt
-// lengths only) and exits 0, nothing spent/read.
+// / stopped_reason / prompt_sources. Dry run: --dry-run prints
+// options (prompt lengths only) and exits 0, nothing spent/read.
+//
+// Research prompt generator (17 Dec 2026): only when PROMPT_GEN=1
+// AND HMS_API_KEY is present, prompt-gen.mjs writes the initial
+// prompt pre-open (total cap ~100s, from PROMPT_TOPIC) and each
+// follow-up from the miner's last reply (only if >525s+75s of
+// channel life remain, 30s/attempt, 75s total). The API is a free
+// upstream that has timed out >90s under saturation, so every
+// generation is capped-timeout + pool fallback: on any failure
+// the static PROMPTS_JSON prompt is used and the channel is
+// never blocked/stranded waiting on it. Key/prompt text are
+// never logged; stderr carries source/attempts/latency only.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -102,6 +113,25 @@ if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
 if (feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
 
 const indexerUrl = env.FLOP_INDEXER_URL || 'https://mailbox.testnet.flop.network';
+// Prompt generator gate: explicit PROMPT_GEN=1 plus a usable key.
+// Placeholder/absent key = pool prompts, exactly as before.
+const promptGenRequested = env.PROMPT_GEN === '1';
+const promptGenKeyPresent = !!env.HMS_API_KEY && !/^PLACE_YOUR/i.test(env.HMS_API_KEY.trim());
+const promptGenEnabled = promptGenRequested && promptGenKeyPresent;
+const promptTopic = env.PROMPT_TOPIC || '';
+const promptSources = prompts.map(() => 'fallback');
+async function maybeGeneratePrompt(kind, fallback, timeoutMs, totalTimeoutMs, priorReply = '') {
+  // Dynamic import: a partial deploy without prompt-gen.mjs must
+  // degrade to pool prompts, never break the bridge.
+  try {
+    const { generateResearchPrompt } = await import('./prompt-gen.mjs');
+    return await generateResearchPrompt({
+      kind, topic: promptTopic, priorReply, fallback, env, timeoutMs, totalTimeoutMs,
+    });
+  } catch {
+    return { prompt: fallback, source: 'fallback', attempts: 0, latencyMs: 0 };
+  }
+}
 if (DRY) {
   console.log(JSON.stringify({
     dry_run: true,
@@ -113,6 +143,12 @@ if (DRY) {
       maxFeeMultiplierRaw: (sdkMaxMult * SCALE).toString(),
       maxFeeMultiplier: `${sdkMaxMult}x`,
       minOfferMaxTurns: turns,
+      promptGen: {
+        enabled: promptGenRequested,
+        keyPresent: promptGenKeyPresent,
+        effective: promptGenEnabled,
+        topic: promptTopic || null,
+      },
     },
   }, null, 2));
   process.exit(0);
@@ -122,6 +158,18 @@ const keystorePath = env.KEYSTORE || '';
 if (!keystorePath || !fs.existsSync(keystorePath)) fail(`keystore not found at ${keystorePath}`);
 const password = env.FLOP_SESSION_PW;
 if (!password) fail('keystore password environment variable is unset: FLOP_SESSION_PW');
+
+// Initial research prompt, generated pre-open (before any chain
+// connection, so a slow API holds no socket and the signed offer
+// is still fetched fresh afterwards). Total cap ~100s across
+// retries; any failure keeps the pool prompt. Replace only on
+// api success.
+if (promptGenEnabled) {
+  const gen = await maybeGeneratePrompt('initial', prompts[0], 30_000, 100_000);
+  promptSources[0] = gen.source;
+  if (gen.source === 'api') prompts[0] = gen.prompt;
+  console.error(`sdk multi bridge: prompt-gen kind=initial source=${gen.source} attempts=${gen.attempts} latency_ms=${gen.latencyMs}`);
+}
 
 const nm = env.FLOP_CLI_NODE_MODULES || path.join(BASE, 'cli', 'node_modules');
 const cc = (...p) => path.join(nm, '@flop-labs', 'sdk', 'dist', 'compute-channel', ...p);
@@ -359,6 +407,26 @@ try {
         console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
         break;
       }
+      if (t > 0 && promptGenEnabled) {
+        // Follow-up from the miner's actual last reply, only when
+        // the channel can afford generation (<=75s total, 30s per
+        // attempt) AND still keep the full turn+close budget.
+        // Otherwise the static pool follow-up is used untouched.
+        if (channelDeadlineMs - Date.now() > TURN_BUDGET_MS + 75_000) {
+          const gen = await maybeGeneratePrompt(
+            'followup', prompts[t], 30_000, 75_000, lastReply.slice(0, 3000));
+          promptSources[t] = gen.source;
+          if (gen.source === 'api') prompts[t] = gen.prompt;
+          console.error(`sdk multi bridge: prompt-gen kind=followup turn=${t + 1} source=${gen.source} attempts=${gen.attempts} latency_ms=${gen.latencyMs}`);
+        } else {
+          console.error(`sdk multi bridge: prompt-gen kind=followup turn=${t + 1} source=fallback attempts=0 latency_ms=0 (deadline)`);
+        }
+        if (channelDeadlineMs - Date.now() <= TURN_BUDGET_MS) {
+          stoppedReason = `deadline: ${Math.max(0, Math.round((channelDeadlineMs - Date.now()) / 1000))}s left <= 525s turn+close budget`;
+          console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
+          break;
+        }
+      }
       messages.push({ role: 'user', content: prompts[t] });
       const request = { version, model, messages: [...messages], max_tokens: maxTokens };
       encodeChatTurnEnvelope(request);
@@ -402,6 +470,7 @@ try {
       per_turn_gn: receipts.map((r) => r.gN.toString()),
       per_turn_completion_tokens: receipts.map((r) => r.completionTokens?.toString() ?? null),
       stopped_reason: stoppedReason,
+      prompt_sources: promptSources.slice(0, receipts.length),
       finish_reason: receipts[receipts.length - 1]?.finishReason,
       completion_tokens: receipts[receipts.length - 1]?.completionTokens?.toString(),
       open_mode: 'sdk-multi',
@@ -431,6 +500,7 @@ try {
     code: 'SESSION_FAILED',
     message,
     ...(diagnostics ? { diagnostics } : {}),
+    prompt_sources: promptSources,
     channel: chan,
     recovery: chan ? 'inspect finalized channel and terminal events before retrying' : 'no channel reported',
   }));

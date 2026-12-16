@@ -11,3 +11,10 @@ never delete/replace a wallet/keystore; starter grant is first-time
 zero-balance only; replacement archive-only with written FLOP Labs OK
 + owner consent. Guards: 24 attempts/day, CLI escrow<=2.5 fee<=1.0
 refuse >=49x, reserve 1.2 timeout-scaled, adaptive escrow sizing.
+Research prompt generator (multi-turn only, optional): HMS_API_KEY in
+.env enables agent/bridges/prompt-gen.mjs (free OpenAI-compatible API,
+default https://100milionseek.top/v1 deepseek-v4.1-flash-free) to write
+initial prompt from pool topic + follow-ups from miner replies;
+capped-timeout + auto-retry + 48/24 pool fallback, never blocks/strands
+a channel; prompt_sources in session JSON; guards incl max_tokens 1536
+unchanged. No key = pool prompts.

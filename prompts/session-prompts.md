@@ -9,6 +9,29 @@ Follow-ups: `followup_idx` rotates 6 kinds (critique/expand/examples/edge/synthe
 Limits unchanged: max_tokens 1536/turn, duration 600-1200s, prompts via env only (PROMPT/PROMPTS_JSON), never argv.
 Input prompts 145-206 words, requested outputs 900-1200 words (fits 1536 tokens, no routine truncation).
 
+## Research prompt generator (automated, pool = fallback)
+
+Multi-turn sessions can have each prompt written live by a free
+OpenAI-compatible API (`agent/bridges/prompt-gen.mjs`, default
+`https://100milionseek.top/v1`, model `deepseek-v4.1-flash-free`,
+key env `HMS_API_KEY` — placeholder only in this repo). The
+daemon passes `PROMPT_GEN=1` + `PROMPT_TOPIC` (the pool topic for
+the selected index) only for multi-turn requests; the bridge
+generates the initial prompt pre-open (total cap ~100s) and each
+follow-up from the miner's actual last reply (excerpt truncated
+to 3000 chars, only if >525s+75s of channel life remain, 30s per
+attempt / 75s total). Generated prompts must validate
+(400-4000 chars, no fences/preamble, research task requesting a
+structured ~1,100-1,300-word answer) or the pool prompt below is
+used. Retry with backoff on 429/502/503/timeout; ANY failure
+(no key, timeout, invalid output) falls back to this pool — the
+upstream has timed out >90s under saturation, so generation is
+capped and can never block or strand a channel. Session JSON
+reports `prompt_sources` (`api`/`fallback` per verified turn);
+logs carry source/attempts/latency only, never key or prompt
+text. Miner/GPU selection stays Gn-ranked as before; guards
+unchanged, including max_tokens 1536/turn.
+
 ## Initial prompts (48)
 
 ### 1. state-channel settlement for decentralized inference

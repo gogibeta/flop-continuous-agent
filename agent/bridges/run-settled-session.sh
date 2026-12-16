@@ -59,6 +59,13 @@ SDK_BRIDGE="${SDK_BRIDGE:-$FLOP_DIR/run-session-sdk.mjs}"
 # run-session-sdk-multi.mjs (ChannelSession.chatTurn loop, signed
 # offer maxTurns>=TURNS). TURNS=1/absent = single-turn bridge
 # (rollback). Prompts travel via PROMPTS_JSON env only, never argv.
+# Research prompt generator (17 Dec 2026): HMS_API_KEY /
+# HMS_BASE_URL / HMS_MODEL / PROMPT_GEN / PROMPT_TOPIC reach the
+# multi bridge through the inherited exported environment ONLY.
+# They are deliberately NOT in the CMD array below: CMD is echoed
+# on dry-run and written verbatim to command.txt, so a key placed
+# there would leak to disk/logs. `env` without -i passes exported
+# variables through, which is the whole mechanism.
 TURNS="${TURNS:-1}"
 SDK_MULTI_BRIDGE="${SDK_MULTI_BRIDGE:-$FLOP_DIR/run-session-sdk-multi.mjs}"
 RPC="${RPC:-}"
@@ -318,6 +325,12 @@ FLOP_SESSION_PW="$(cat "$PASSWORD_FILE")"
 # Bridge takes the prompt via env only (never argv/command.txt).
 [ "$SESSION_OPEN_MODE" = "sdk" ] && export PROMPT
 [ "$TURNS" != "1" ] && export PROMPTS_JSON
+# Prompt-generator env: inherited values re-exported for the
+# bridge child. Never added to CMD, so dry-run output and
+# command.txt (both print CMD verbatim) cannot contain the key.
+if [ "$TURNS" != "1" ]; then
+  export HMS_API_KEY HMS_BASE_URL HMS_MODEL PROMPT_GEN PROMPT_TOPIC
+fi
 # Parallel open serialization marker (daemon holds wallet_tx.lock
 # until 60s past this file, then releases for inference overlap).
 [ -n "${SESSION_ATTEMPT_ID:-}" ] && : > "$FLOP_DIR/state/session_opening-$SESSION_ATTEMPT_ID" 2>/dev/null || true

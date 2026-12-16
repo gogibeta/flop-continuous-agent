@@ -2154,6 +2154,23 @@ impl Engine {
         env.insert("TURNS".into(), req.turns.to_string());
         env.insert("PROMPTS_JSON".into(), serde_json::to_string(&req.prompts).unwrap_or_else(|_| "[]".into()));
         env.insert("PROMPT_IDX".into(), req.prompt_idx.to_string());
+        // Research prompt generator (17 Dec 2026): multi-turn only.
+        // The bridge generates the initial prompt from this topic
+        // and follow-ups from the miner's replies, capped-timeout
+        // with the pool prompts above as fallback. HMS_API_KEY is
+        // NOT set here: it stays in the daemon's inherited env
+        // (prompt-gen-env.sh sourced by start-rust.sh) and flows
+        // daemon -> wrapper -> bridge without ever entering an
+        // env map, argv, log line, or command.txt. No key in the
+        // daemon env = bridge uses pool prompts unchanged.
+        // Single-turn requests are untouched.
+        if req.turns > 1 {
+            env.insert("PROMPT_GEN".into(), "1".into());
+            env.insert(
+                "PROMPT_TOPIC".into(),
+                PROMPT_TOPICS[req.prompt_idx % PROMPT_TOPICS.len()].to_string(),
+            );
+        }
         env.insert("SESSION_ATTEMPT_ID".into(), attempt_id.clone());
         // Per-wallet tx serialization (Phase 3): session-open and
         // native/Node reclaim share the account nonce. Reclaim holds

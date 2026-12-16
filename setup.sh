@@ -23,15 +23,17 @@ REPO="$PWD"
 
 # .env provides defaults; variables already set in the environment win
 # (so SETUP_DRY_RUN=1 FLEET_ROOT=/tmp/x bash setup.sh stays in /tmp).
-_PRESET=""
-for _v in FLEET_ROOT AGENT_COUNT DASHBOARD_PASSWORD DASHBOARD_PORT DASHBOARD_PUBLIC_PORT FLOP_RPC_URL FLOP_RPC_URLS SKIP_BUILD; do
-  eval "_PRESET=\"$_PRESET $_v=\${$_v-}\""
+# Associative preset map: values with spaces (a dashboard
+# password, an HMS key) must survive the .env round-trip intact;
+# the old space-joined string truncated them at the first space.
+declare -A _PRESET=()
+for _v in FLEET_ROOT AGENT_COUNT DASHBOARD_PASSWORD DASHBOARD_PORT DASHBOARD_PUBLIC_PORT FLOP_RPC_URL FLOP_RPC_URLS SKIP_BUILD HMS_API_KEY HMS_BASE_URL HMS_MODEL; do
+  _PRESET[$_v]=${!_v:-}
 done
 if [ -f .env ]; then set -a; # shellcheck disable=SC1091
   . ./.env; set +a; fi
-for _kv in $_PRESET; do
-  _k=${_kv%%=*}; _val=${_kv#*=}
-  [ -n "$_val" ] && eval "$_k=\"$_val\""
+for _v in "${!_PRESET[@]}"; do
+  [ -n "${_PRESET[$_v]}" ] && printf -v "$_v" '%s' "${_PRESET[$_v]}"
 done
 
 FLEET_ROOT="${FLEET_ROOT:-/opt}"
@@ -207,7 +209,7 @@ for N in $(seq 1 "$AGENT_COUNT"); do
 
   # bridge scripts the daemon shells out to (session open, dashboard
   # generation, reclaim fallback) — identity placeholders filled in
-  for f in run-settled-session.sh run-session-sdk.mjs run-session-sdk-multi.mjs reclaim-timeout.mjs \
+  for f in run-settled-session.sh run-session-sdk.mjs run-session-sdk-multi.mjs prompt-gen.mjs reclaim-timeout.mjs \
            claim-async-faucet.mjs find-channel-by-tx.mjs; do
     [ -f "agent/bridges/$f" ] && cp "agent/bridges/$f" "$D/$f"
   done
@@ -306,6 +308,30 @@ chmod 600 "$A1/.dashboard_pw_hash"
 # ---------- 6. Start scripts + launch ----------
 say "Start scripts"
 cp agent/rust-fleet/deploy/rollback-to-shell.sh "$BIN_DIR/" 2>/dev/null || true
+# Research prompt generator env (17 Dec 2026): HMS_API_KEY from
+# .env (never committed) is written to a mode-600 env file that
+# start-rust.sh sources into the daemon; it flows daemon ->
+# wrapper -> multi bridge via inherited env only (never argv,
+# logs, or command.txt). No key / placeholder = pool prompts.
+# Values are %q-quoted so any key bytes survive sourcing safely.
+if [ -n "${HMS_API_KEY:-}" ]; then
+  case "$HMS_API_KEY" in
+    PLACE_YOUR*) HMS_API_KEY="" ;;
+  esac
+fi
+if [ -n "${HMS_API_KEY:-}" ]; then
+  {
+    printf 'export HMS_API_KEY=%q\n' "$HMS_API_KEY"
+    printf 'export HMS_BASE_URL=%q\n' "${HMS_BASE_URL:-https://100milionseek.top/v1}"
+    printf 'export HMS_MODEL=%q\n' "${HMS_MODEL:-deepseek-v4.1-flash-free}"
+  } > "$BIN_DIR/prompt-gen-env.sh"
+  echo "prompt-gen-env.sh written (mode 600; key from .env, not printed)"
+else
+  printf '# No HMS_API_KEY in .env — research prompt generator off, pool prompts used.\n# Set HMS_API_KEY in .env and re-run setup.sh to enable.\n' \
+    > "$BIN_DIR/prompt-gen-env.sh"
+  echo "prompt-gen-env.sh placeholder (no HMS_API_KEY; pool prompts)"
+fi
+chmod 600 "$BIN_DIR/prompt-gen-env.sh"
 cat > "$BIN_DIR/start-rust.sh" <<EOF
 #!/usr/bin/env bash
 # Start Rust fleet (idempotent): daemon + dashboards + watchdog.
@@ -313,7 +339,7 @@ set -u
 BIN=$BIN
 cd $A1 || exit 1
 ensure() { tmux has-session -t "=\$1" 2>/dev/null || tmux new-session -d -s "\$1" "\$2"; }
-ensure flop-rust "cd $A1 && AGENT_COUNT=$AGENT_COUNT DASHBOARD_PORT=$DASHBOARD_PORT DASHBOARD_PUBLIC_PORT=$DASHBOARD_PUBLIC_PORT CONFIRM_SPEND=yes \$BIN run --root $FLEET_ROOT --confirm-spend >> logs/flop-rust-\\\$(date -u +%F).log 2>&1"
+ensure flop-rust "cd $A1 && [ -f $BIN_DIR/rpc-env.sh ] && . $BIN_DIR/rpc-env.sh; [ -f $BIN_DIR/prompt-gen-env.sh ] && . $BIN_DIR/prompt-gen-env.sh; AGENT_COUNT=$AGENT_COUNT DASHBOARD_PORT=$DASHBOARD_PORT DASHBOARD_PUBLIC_PORT=$DASHBOARD_PUBLIC_PORT CONFIRM_SPEND=yes \$BIN run --root $FLEET_ROOT --confirm-spend >> logs/flop-rust-\\\$(date -u +%F).log 2>&1"
 ensure flop-dash "cd $A1 && AGENT_COUNT=$AGENT_COUNT \$BIN dashboard --root $FLEET_ROOT --port $DASHBOARD_PORT --bind 127.0.0.1 >> logs/dashboard-$DASHBOARD_PORT.log 2>&1"
 ensure flop-dash-pub "cd $A1 && AGENT_COUNT=$AGENT_COUNT \$BIN dashboard --root $FLEET_ROOT --port $DASHBOARD_PUBLIC_PORT --bind 0.0.0.0 >> logs/dashboard-$DASHBOARD_PUBLIC_PORT.log 2>&1"
 ensure flop-watchdog "cd $A1 && AGENT_COUNT=$AGENT_COUNT DASHBOARD_PORT=$DASHBOARD_PORT DASHBOARD_PUBLIC_PORT=$DASHBOARD_PUBLIC_PORT FLOP_RUST_MODE=1 FLOP_FLEETD_BIN=\$BIN \$BIN watchdog --execute --root $FLEET_ROOT >> logs/watchdog-rust-\\\$(date -u +%F).log 2>&1"
