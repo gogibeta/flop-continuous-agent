@@ -471,7 +471,7 @@ impl AgentState {
         let now = crate::util::now_epoch();
         let records: Vec<Value> = std::fs::read_to_string(&path).unwrap_or_default()
             .lines().rev().take(20).filter_map(|l| serde_json::from_str(l).ok()).collect();
-        let balance = self.get("balance_flop").parse::<f64>().ok();
+        let balance = records.first().and_then(|r| r.get("balance_after")).and_then(|v| v.as_f64());
         let parked = self.get("parked_escrow_flop").parse::<f64>().unwrap_or(0.0);
         let health = crate::health::detect(&records, balance, parked, self.nonsettled_fee_today(now), now);
         let _ = atomic_write_fast(&self.cfg.state_dir().join("health.json"),

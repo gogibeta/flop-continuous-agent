@@ -377,7 +377,7 @@ try {
       }
       if (cause && cause.name === 'FinalizedTransactionError') throw cause;
       channelId = expectedId;
-      throw new Error(`offer open outcome unknown; reconcile this channel at finality before retrying (channel ${u8aToHex(expectedId)})`, { cause });
+      throw new Error(`offer open outcome unknown; reconcile this channel at finality before retrying (channel ${u8aToHex(expectedId)}) cause=${msg.slice(0,240)}`, { cause });
     }
   }
   if (!openedTx) throw new Error(`all ${Math.min(3, signedList.length)} offers invalid-tx (ancient birth); no channel submitted`, { cause: lastCause });
