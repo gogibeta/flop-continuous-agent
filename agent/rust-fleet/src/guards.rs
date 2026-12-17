@@ -64,46 +64,6 @@ pub fn funded_reserve(g: &Guards, balance: f64, mult: Option<f64>) -> f64 {
 /// path (agent-01/06, user-approved 16 Dec 2026). CLI/low-balance
 /// paths stay capped at 2.5 even if run-loop.sh says 5, so a friend
 /// can never inherit the funded cap by config copy-paste.
-/// Reclaim-fee reserve (17 Dec 2026 repo-owner bug report §2.1):
-/// when escrow is already parked in known channels, a new spend
-/// must leave enough FREE balance to pay one reclaim at a
-/// conservative multiplier, in EVERY mode. The old below-3
-/// reserve dropped to 0.05, so a wallet could spend itself to
-/// 0.05 free with 4.374 parked and then never afford the ~0.15
-/// reclaim fee at 12x (deadlock until passive timeout / <=3x).
-/// Conservative multiplier = max(25x, 1.5x current), capped at
-/// the 100x funded ceiling: fees can rise between open and
-/// reclaim, so reserving only today's fee recreates the trap.
-/// Bootstrap/starter sizing is exempt ONLY when nothing is
-/// parked (known_count == 0 -> 0.0 here; caller keeps base
-/// reserve). Unknown multiplier fails conservative (49x).
-pub fn reclaim_conservative_mult(mult: Option<f64>) -> f64 {
-    match mult {
-        Some(m) if m.is_finite() && m > 0.0 => (m * 1.5).clamp(25.0, 100.0),
-        _ => 49.0,
-    }
-}
-pub fn reclaim_fee_reserve(known_count: usize, mult: Option<f64>) -> f64 {
-    if known_count == 0 {
-        0.0
-    } else {
-        TIMEOUT_FEE_COEFF * reclaim_conservative_mult(mult)
-    }
-}
-/// Reserve for a spend: base mode reserve, raised to cover one
-/// reclaim whenever escrow is parked. Post-spend free balance
-/// (balance - escrow - fee) must stay >= this value; every
-/// affordable/target computation already subtracts `reserve`.
-pub fn spend_reserve(base: f64, known_count: usize, mult: Option<f64>) -> f64 {
-    base.max(reclaim_fee_reserve(known_count, mult))
-}
-/// Multiplier at/below which a reclaim fee fits `free` under the
-/// relief budget (fee <= 0.99*free): mult_needed for dashboards.
-/// None when free is unknown/non-positive.
-pub fn reclaim_mult_needed(free: Option<f64>) -> Option<f64> {
-    free.filter(|b| b.is_finite() && *b > 0.0)
-        .map(|b| 0.99 * b / TIMEOUT_FEE_COEFF)
-}
 pub fn effective_escrow_cap(configured: f64, sdk_path: bool) -> f64 {
     if sdk_path { configured.min(27.0) } else { configured.min(2.5) }
 }
@@ -221,10 +181,21 @@ pub const NETWORK_PAID_PER_GN_MEDIAN: f64 = 1.74e-4;
 pub const NETWORK_PAID_PER_GN_P25: f64 = 1.23e-4;
 pub const NETWORK_PAID_PER_GN_P75: f64 = 2.59e-4;
 pub const SIZING_MARGIN: f64 = 1.025;
+/// Regime-B live-min ceiling (17 Dec 2026 live bug): sizing had
+/// collapsed to identified ~0.002, but a miner whose LIVE
+/// minEscrow was 5.0 (snapshot min was low) dragged escrow to
+/// 5.125 — 68% of agent-01's balance for a ~0.001 voucher.
+/// In measured regime B, a candidate whose live_min exceeds the
+/// existing non-funded cap 2.5 must be SKIPPED (no attempt
+/// burn), never escrowed up to. Regime A unchanged.
+pub const REGIME_B_LIVE_MIN_CAP: f64 = 2.5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EscrowSizing {
     pub escrow: f64,
+    /// True only in measured regime B when live_min exceeds
+    /// REGIME_B_LIVE_MIN_CAP: caller must skip the candidate.
+    pub excessive_live_min: bool,
     pub identified_value: f64,
     pub gn: f64,
     pub paid_per_gn: f64,
@@ -282,36 +253,8 @@ pub fn adaptive_escrow(
     regime_ratio: Option<f64>,
     measured_value: Option<f64>,
 ) -> EscrowSizing {
-    adaptive_escrow_turns(g, balance, fee, reserve, ratio_floor, live_min,
-        model_slug, prompt_tokens, paid_per_gn, regime_ratio, measured_value, 1)
-}
-
-/// Multi-turn adaptive escrow (17 Dec 2026): escrow covers the
-/// WHOLE channel, so identified compute scales with total Gn —
-/// prompt_tokens is the sum over all turns sent and output is
-/// turns x max_tokens (1536/turn hard guard unchanged). Regime-B
-/// measured value (voucher delta of a 1-turn settle) scales by
-/// turns, since voucher ~= Gn x coefficient. Ceiling 27, ratio
-/// floor, funded floor and +2.5% margin are unchanged; sizing
-/// still collapses to the ratio floor under regime B.
-#[allow(clippy::too_many_arguments)]
-pub fn adaptive_escrow_turns(
-    g: &Guards,
-    balance: f64,
-    fee: f64,
-    reserve: f64,
-    ratio_floor: f64,
-    live_min: f64,
-    model_slug: &str,
-    prompt_tokens: f64,
-    paid_per_gn: Option<f64>,
-    regime_ratio: Option<f64>,
-    measured_value: Option<f64>,
-    turns: usize,
-) -> EscrowSizing {
-    let turns = turns.clamp(1, 3);
     let params = model_params_b(model_slug).unwrap_or(14.0);
-    let tokens = prompt_tokens.max(0.0) + turns as f64 * g.max_tokens as f64;
+    let tokens = prompt_tokens.max(0.0) + g.max_tokens as f64;
     let gn = 2.0 * params * tokens;
     let rate = paid_per_gn
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -319,7 +262,7 @@ pub fn adaptive_escrow_turns(
         .clamp(NETWORK_PAID_PER_GN_P25, NETWORK_PAID_PER_GN_P75);
     let network_value = gn * rate;
     let (identified, regime) = match (regime_ratio, measured_value) {
-        (Some(r), Some(v)) if r < 0.9 && v > 0.0 => (v * turns as f64, "measured-regime-B"),
+        (Some(r), Some(v)) if r < 0.9 && v > 0.0 => (v, "measured-regime-B"),
         (Some(r), _) if r >= 0.9 => (network_value, "voucher=escrow"),
         _ => (network_value, "network-value"),
     };
@@ -336,12 +279,13 @@ pub fn adaptive_escrow_turns(
     };
     EscrowSizing {
         escrow,
+        excessive_live_min: regime == "measured-regime-B" && live_min > REGIME_B_LIVE_MIN_CAP,
         identified_value: identified,
         gn,
         paid_per_gn: rate,
         reason: format!(
-            "adaptive[{} model={} params={}B turns={} tokens={:.0} gn={:.0} rate={:.3e} identified={:.3} +2.5% live_min={:.3} cap={} ceiling={:.3} -> escrow={:.6}]",
-            regime, model_slug, params, turns, tokens, gn, rate, identified, live_min,
+            "adaptive[{} model={} params={}B tokens={:.0} gn={:.0} rate={:.3e} identified={:.3} +2.5% live_min={:.3} cap={} ceiling={:.3} -> escrow={:.6}]",
+            regime, model_slug, params, tokens, gn, rate, identified, live_min,
             g.escrow_cap, ceiling, escrow
         ),
     }
@@ -499,31 +443,6 @@ pub fn reclaim_defer(balance: Option<f64>, mult: Option<f64>, oldest_age_secs: O
         _ => false,
     }
 }
-/// Extreme-multiplier reclaim deferral for below-3 wallets
-/// (repo-owner report §2.2: two reclaim submits at ~0.88 each
-/// burned a low wallet). Below 3.0 free, defer while the
-/// multiplier is extreme (>70x) AND the estimated fee would
-/// exceed 25% of the parked escrow it recovers (fee cap vs
-/// recovered). Unknown parked amount at extreme mult also
-/// defers below-3: never burn most of a small wallet blind.
-/// At/below 70x, or when parked >> fee, reclaim proceeds under
-/// the relief budget (fee <= 0.99*free, see reclaim_native).
-pub fn reclaim_defer_below3(
-    balance: Option<f64>,
-    mult: Option<f64>,
-    parked_known: Option<f64>,
-) -> bool {
-    match (balance, mult) {
-        (Some(b), Some(m)) if b < 3.0 && m > RECLAIM_DEFER_MULT => {
-            let fee_est = TIMEOUT_FEE_COEFF * m;
-            match parked_known {
-                Some(p) if p > 0.0 => fee_est > 0.25 * p,
-                _ => true,
-            }
-        }
-        _ => false,
-    }
-}
 /// Busy thresholds on every path (in_progress>=5 / waiting>=10).
 pub fn miner_busy(in_progress: Option<i64>, waiting: Option<i64>, g: &Guards) -> bool {
     in_progress.map(|v| v >= g.live_pick_max_in_progress).unwrap_or(false)
@@ -579,24 +498,6 @@ impl FailTracker {
     }
     pub fn paused(&self, now: i64) -> bool {
         now < self.paused_until
-    }
-    /// Fee-aware pause (repo-owner report §4.6): a consecutive-
-    /// failure pause must not sleep through a fee dip — the dip
-    /// is exactly the cheap window the pause was waiting for.
-    /// When the fresh fee is at/below the dip threshold, clear
-    /// the pause (and probe state) so this cycle may spend.
-    /// Returns true when a live pause was cleared.
-    pub fn clear_pause_on_dip(&mut self, fee: Option<f64>, now: i64) -> bool {
-        if self.paused(now)
-            && fee.map(|f| f.is_finite() && f > 0.0 && f <= crate::fee::DIP_FEE).unwrap_or(false)
-        {
-            self.paused_until = 0;
-            self.consec = 0;
-            self.probe_pending = false;
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -844,47 +745,26 @@ pub fn probe_ok(resp: Option<&Value>, expected_model: &str) -> bool {
     true
 }
 
-/// Expanded prompt pool (48 initial + 24 follow-ups, 17 Dec 2026
-/// multi-turn): defined in prompt_pool.rs, re-exported here so
-/// existing `crate::guards::*` call sites keep working.
-pub use crate::prompt_pool::{
-    followup_idx, initial_prompt_idx, next_free_prompt_idx, prompt_tokens_estimate,
-    render_followup, render_followup_with_excerpt, session_prompt_tokens, session_prompts,
-    FOLLOWUP_KINDS, FOLLOWUP_OUTPUT_WORDS, FOLLOWUP_POOL, PROMPT_OUTPUT_WORDS, PROMPT_POOL,
-    PROMPT_TOPICS,
-};
-
-/// Multi-turn mode from state/multi_turn_mode (17 Dec 2026).
-/// Exact values only; anything else (incl. missing) = single-turn
-/// rollback default. `canary2`/`canary3`: multi-turn, parallel
-/// forced 1 (first live proof). `on2`/`on3`: multi-turn with the
-/// normal funded parallel allowance. Effective ONLY on the
-/// funded-sdk path for a FUNDED_SDK_APPROVED agent — friends,
-/// CLI, low-balance and bootstrap always stay single-turn, so a
-/// flag copied to a friend can never enable it. One counted
-/// attempt per channel regardless of turns (attempt accounting
-/// is per session open, unchanged).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MultiTurn {
-    pub turns: usize, // 1 = single-turn
-    pub canary: bool,
-}
-impl MultiTurn {
-    pub fn single() -> Self { MultiTurn { turns: 1, canary: false } }
-    pub fn is_multi(&self) -> bool { self.turns > 1 }
-}
-pub fn resolve_multi_turn(flag: Option<&str>, sdk_path: bool, funded_sdk_approved: bool) -> MultiTurn {
-    if !sdk_path || !funded_sdk_approved {
-        return MultiTurn::single();
-    }
-    match flag.map(|s| s.trim()) {
-        Some("canary2") => MultiTurn { turns: 2, canary: true },
-        Some("canary3") => MultiTurn { turns: 3, canary: true },
-        Some("on2") => MultiTurn { turns: 2, canary: false },
-        Some("on3") => MultiTurn { turns: 3, canary: false },
-        _ => MultiTurn::single(),
-    }
-}
+pub const PROMPT_POOL: [&str; 18] = [
+    "Write a structured analysis of about 1,300 words on state-channel settlement and off-chain payment channels in decentralized inference networks. Use numbered sections covering: commitment schemes, HTLC/voucher metering, dispute windows, finality vs throughput, griefing vectors, mitigations. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on verifiable compute and deterministic inference metering in peer-to-peer GPU networks. Use numbered sections covering: token accounting, attestation vs optimistic verification, latency overhead, Sybil defenses, fee markets. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on mesh routing, NAT traversal and congestion control for AI inference workloads. Use numbered sections covering: DHT/gossip discovery, relay economics, backpressure, tail latency, fault-tolerant failover. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on database index design for time-series workloads at scale. Use numbered sections covering: B-tree vs LSM trade-offs, compaction, write amplification, query planning, caching layers. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on incident response for a distributed system with cascading failures. Use numbered sections covering: detection, blast-radius control, rollback strategy, communication, postmortem structure. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on compiler optimization passes for a small language. Use numbered sections covering: IR design, constant folding, dead-code elimination, register allocation, correctness proofs. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on threat modeling for a self-hosted home server. Use numbered sections covering: attack surface, authentication, network segmentation, backups, monitoring, update policy. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on the economics of open-source infrastructure funding. Use numbered sections covering: maintainer burnout, sponsorship models, foundation governance, sustainability metrics. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on designing a rate limiter for a public API. Use numbered sections covering: token bucket vs sliding window, distributed counters, fairness, abuse patterns, observability. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on migrating a monolith to modular services without downtime. Use numbered sections covering: strangler pattern, data ownership, contract testing, deployment sequencing, rollback. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on how vaccines train the immune system. Use numbered sections covering: antigen presentation, memory cells, herd effects, adjuvants, waning immunity. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on the history and engineering of suspension bridges. Use numbered sections covering: load paths, cable materials, aerodynamics, inspection, notable failures and lessons. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on soil health and regenerative agriculture practices. Use numbered sections covering: microbial networks, cover crops, water retention, carbon measurement, yield trade-offs. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on designing a personal knowledge management system. Use numbered sections covering: capture, organization, retrieval, spaced repetition, tool lock-in risks. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on the physics of ocean tides and coastal flooding. Use numbered sections covering: lunar forcing, resonance, storm surge, forecasting models, mitigation engineering. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on evaluating a startup business model critically. Use numbered sections covering: unit economics, moats, distribution, churn, capital efficiency, failure modes. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on accessibility engineering for web applications. Use numbered sections covering: semantic HTML, keyboard navigation, screen readers, contrast, testing workflows. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+    "Write a structured analysis of about 1,300 words on how GPS positioning actually works. Use numbered sections covering: trilateration, clock errors, atmospheric delay, multipath, augmentation systems. Include one comparison table and end with a prioritized checklist of concrete recommendations. Be specific and quantitative where possible; no generic filler.",
+];
 
 #[cfg(test)]
 mod tests {
@@ -1036,29 +916,17 @@ mod tests {
         assert!(sj.escrow > 15.0 && sj.escrow < 16.5, "{}", sj.reason);
         let sb27 = adaptive_escrow(&g27, 100.0, 1.1, 1.5, 2.2, 0.01, "qwen/qwen3-14b", 1600.0, None, r, m);
         assert!((sb27.escrow - 2.2).abs() < 1e-9, "{}", sb27.reason);
+        assert!(!sb27.excessive_live_min);
+        // 17 Dec live bug: regime B + live_min 5.0 must flag skip,
+        // not escrow 5.125; regime A with same live_min is fine;
+        // regime B live_min 1.25 (seen live, settles) is fine.
+        let sx = adaptive_escrow(&g27, 7.516341, 0.05, 1.2, 0.6, 5.0, "qwen/qwen3-14b", 2032.0, None, r, m);
+        assert!(sx.excessive_live_min, "{}", sx.reason);
+        let sxa = adaptive_escrow(&g27, 100.0, 0.05, 1.2, 0.6, 5.0, "qwen/qwen3-14b", 2032.0, None, Some(1.0), None);
+        assert!(!sxa.excessive_live_min, "{}", sxa.reason);
+        let sxb = adaptive_escrow(&g27, 7.516341, 0.05, 1.2, 0.6, 1.25, "qwen/qwen3-14b", 2032.0, None, r, m);
+        assert!(!sxb.excessive_live_min, "{}", sxb.reason);
     }
-
-    #[test]
-    fn multi_turn_flag_and_sizing() {
-        // Flag exact values, funded-sdk approved only.
-        assert_eq!(resolve_multi_turn(Some("canary2\n"), true, true), MultiTurn { turns: 2, canary: true });
-        assert_eq!(resolve_multi_turn(Some("on3"), true, true).turns, 3);
-        assert_eq!(resolve_multi_turn(Some("off"), true, true).turns, 1);
-        assert_eq!(resolve_multi_turn(None, true, true).turns, 1);
-        assert_eq!(resolve_multi_turn(Some("canary2"), false, true).turns, 1, "cli/friend never multi");
-        assert_eq!(resolve_multi_turn(Some("canary2"), true, false).turns, 1, "unapproved never multi");
-        assert_eq!(resolve_multi_turn(Some("CANARY2"), true, true).turns, 1, "exact value only");
-        // Sizing scales with total Gn, ceiling 27 unchanged.
-        let mut g27 = g(); g27.escrow_cap = 27.0;
-        let one = adaptive_escrow_turns(&g27, 74.58, 0.1, 1.2, 0.6, 0.5, "qwen/qwen3-14b", 300.0, None, None, None, 1);
-        let two = adaptive_escrow_turns(&g27, 74.58, 0.1, 1.2, 0.6, 0.5, "qwen/qwen3-14b", 600.0, None, None, None, 2);
-        assert!(two.gn > one.gn * 1.9 && two.escrow > one.escrow, "2-turn identified > 1-turn");
-        assert!(two.reason.contains("turns=2"));
-        // Regime B still collapses to ratio floor (measured x turns tiny).
-        let rb = adaptive_escrow_turns(&g27, 12.09, 0.07, 1.2, 0.6, 0.46, "qwen/qwen3-14b", 600.0, None, Some(0.0016), Some(0.001), 2);
-        assert!((rb.escrow - 0.6).abs() < 1e-9, "regime-B floor, got {}", rb.escrow);
-    }
-
     #[test]
     fn attempts_rollover_and_pause() {
         let a = Attempts::today("2026-12-13", "24", "2026-12-14");
@@ -1087,40 +955,6 @@ mod tests {
         t.note(&g(), Outcome::Settled, 1000 + 7200);
         assert_eq!(t.consec, 0);
         assert!(!t.probe_pending);
-    }
-    #[test]
-    #[test]
-    fn reclaim_reserve_all_modes_and_dip_clear() {
-        // nothing parked: bootstrap exempt (reserve 0 from reclaim)
-        assert_eq!(reclaim_fee_reserve(0, Some(100.0)), 0.0);
-        assert_eq!(spend_reserve(0.05, 0, Some(100.0)), 0.05);
-        // parked at 12x: conservative 25x floor -> 0.3754, beats 0.05
-        assert!((reclaim_fee_reserve(2, Some(12.0)) - 0.3754).abs() < 1e-9);
-        assert!((spend_reserve(0.05, 2, Some(12.0)) - 0.3754).abs() < 1e-9);
-        // parked at 33x: 49.5x conservative
-        assert!((reclaim_conservative_mult(Some(33.0)) - 49.5).abs() < 1e-9);
-        // cap at 100x; unknown mult conservative 49x
-        assert_eq!(reclaim_conservative_mult(Some(500.0)), 100.0);
-        assert_eq!(reclaim_conservative_mult(None), 49.0);
-        assert!((spend_reserve(1.2, 1, Some(100.0)) - 1.5016).abs() < 1e-9);
-        // mult needed: 0.0526 free fits fee only below ~3.47x
-        assert!((reclaim_mult_needed(Some(0.0526)).unwrap() - 3.468).abs() < 0.01);
-        assert_eq!(reclaim_mult_needed(Some(0.0)), None);
-        assert_eq!(reclaim_mult_needed(None), None);
-        // below-3 extreme-mult deferral vs recovered
-        assert!(reclaim_defer_below3(Some(1.0), Some(100.0), Some(2.5)), "fee 1.50 > 25% of 2.5");
-        assert!(!reclaim_defer_below3(Some(1.0), Some(100.0), Some(10.0)), "parked >> fee proceeds");
-        assert!(!reclaim_defer_below3(Some(1.0), Some(50.0), Some(0.5)), "not extreme");
-        assert!(!reclaim_defer_below3(Some(5.0), Some(100.0), Some(0.5)), "funded uses reclaim_defer");
-        assert!(reclaim_defer_below3(Some(0.5), Some(100.0), None), "unknown parked, extreme: defer");
-        // pause clears on dip only
-        let mut t = FailTracker { consec: 0, paused_until: 5000, probe_pending: true };
-        assert!(!t.clear_pause_on_dip(Some(0.50), 1000), "no dip, pause holds");
-        assert!(t.paused(1000));
-        assert!(t.clear_pause_on_dip(Some(0.24), 1000), "dip clears");
-        assert!(!t.paused(1000) && !t.probe_pending);
-        let mut t2 = FailTracker { consec: 0, paused_until: 5000, probe_pending: false };
-        assert!(!t2.clear_pause_on_dip(None, 1000), "unknown fee never clears");
     }
     #[test]
     fn path_gating_budgets_and_deferral() {
