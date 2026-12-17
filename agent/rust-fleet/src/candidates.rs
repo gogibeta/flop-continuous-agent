@@ -487,19 +487,50 @@ pub fn candidate_gate(c: &Candidate, cap: f64) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// 32B promotion gate (AirdropKor 2.42x Gn/token, #93): a 32B
+/// miner is preferred ONLY when reliability/capacity/context
+/// pass — settle rate>=50% on >=500 settled, paid within 30m,
+/// calibration cap known >=20000, min escrow <=1.0 (escrow
+/// toward min). Unproven 32B (incl. cap~190 broken-calibration
+/// cluster) ranks below 14B, never promoted blindly. Catalog
+/// now: 27/49 32B pass reliability+cap.
+pub fn is_32b(c: &Candidate) -> bool {
+    c.model_slug.to_lowercase().contains("32b")
+}
+pub fn passes_32b(c: &Candidate, now: i64) -> bool {
+    is_32b(c)
+        && c.settle_rate.map(|r| r >= 0.50).unwrap_or(false)
+        && c.settled_count >= 500.0
+        && recent_fresh(c, now)
+        && c.cap_gflops.map(|v| v >= 20_000.0).unwrap_or(false)
+        && c.min_escrow <= 1.0
+}
+/// Model tier: 0 passing 32B, 1 14B, 2 unproven 32B, 3 other.
+pub fn model_tier(c: &Candidate, now: i64) -> i64 {
+    if passes_32b(c, now) {
+        0
+    } else if c.is_14b() {
+        1
+    } else if is_32b(c) {
+        2
+    } else {
+        3
+    }
+}
 fn recent_fresh(c: &Candidate, now: i64) -> bool {
     c.recent_paid_at
         .map(|t| t > 0.0 && now as f64 - t <= 1800.0)
         .unwrap_or(false)
 }
-/// Funded sort (master sort_key): mailbox-present, duration>=1200, 14B,
+/// Funded sort: mailbox-present, duration>=1200, model tier
+/// (passing 32B > 14B > unproven 32B > other, #93),
 /// recent-fresh, settle rate, chosen-normal escrow, min escrow, duration.
 pub fn sort_funded(cands: &mut [Candidate], now: i64) {
     cands.sort_by(|a, b| {
         b.mailbox_present
             .cmp(&a.mailbox_present)
             .then((b.max_duration >= 1200).cmp(&(a.max_duration >= 1200)))
-            .then(b.is_14b().cmp(&a.is_14b()))
+            .then(model_tier(a, now).cmp(&model_tier(b, now)))
             .then(recent_fresh(b, now).cmp(&recent_fresh(a, now)))
             .then(
                 b.settle_rate
@@ -625,10 +656,9 @@ pub fn sort_low_offer(cands: &mut [Candidate], now: i64) {
 /// (engine gates known <1000 out of long entirely); then
 /// duration>=3600, minEscrow<=1.6, settle rate, escrow.
 pub fn sort_long_offer(cands: &mut [Candidate], _now: i64) {
-    let model_tier = |c: &Candidate| -> i64 {
-        let s = c.model_slug.to_lowercase();
-        if s.contains("14b") { 0 } else if s.contains("32b") { 1 } else { 2 }
-    };
+    // #93: passing 32B first (2.42x Gn/token), then 14B, then
+    // unproven 32B, then other — same gate as funded sort.
+    let model_tier = |c: &Candidate| -> i64 { model_tier(c, _now) };
     let cap_tier = |c: &Candidate| -> i64 {
         match c.cap_gflops {
             Some(v) if v >= 1000.0 => 0,
@@ -961,6 +991,32 @@ mod tests {
         assert_eq!(cands[0].miner, "m14");
         sort_low(&mut cands, 1_765_000_000);
         assert_eq!(cands[0].miner, "mcheap");
+    }
+    #[test]
+    fn sort_32b_only_when_passing() {
+        // #93 AirdropKor: passing 32B > 14B > unproven 32B.
+        let (mb, fm) = fixture();
+        let base = merge_candidates(&mb, &fm, None, None, 2.5, false);
+        let m14 = base.iter().find(|c| c.miner == "m14").unwrap().clone();
+        let now = 1_765_000_000i64;
+        let mut good32 = m14.clone();
+        good32.miner = "m32good".into();
+        good32.model_slug = "qwen/qwen3-32b-fp8".into();
+        good32.settle_rate = Some(0.64);
+        good32.settled_count = 2194.0;
+        good32.recent_paid_at = Some(now as f64 - 60.0);
+        good32.cap_gflops = Some(71588.0);
+        good32.min_escrow = 0.5;
+        let mut bad32 = good32.clone();
+        bad32.miner = "m32bad".into();
+        bad32.cap_gflops = Some(190.0); // broken-calibration cluster
+        assert!(passes_32b(&good32, now));
+        assert!(!passes_32b(&bad32, now));
+        let mut cands = vec![bad32, m14, good32];
+        sort_funded(&mut cands, now);
+        assert_eq!(cands[0].miner, "m32good");
+        assert_eq!(cands[1].miner, "m14");
+        assert_eq!(cands[2].miner, "m32bad");
     }
     #[test]
     fn gates_and_live_offer() {

@@ -131,11 +131,26 @@ impl SpendCtx {
         // regime-B measured delta scales with turns (capped 3x:
         // samples may already be multi-turn, never blind-huge).
         let measured = self.measured_value.map(|v| v * (self.turns.min(3) as f64));
-        adaptive_escrow(
+        let mut sizing = adaptive_escrow(
             g, self.balance, self.fee, self.reserve, self.ratio_floor,
             live_min, model_slug, self.prompt_tokens, paid_per_gn,
             self.regime_ratio, measured,
-        )
+        );
+        // Escrow toward min (ugoz, #93): short multi-turn
+        // (canary8) expected Gn ~2M => voucher ~0.04, tariff
+        // payable << escrow; escrow above 1.0 is pure lockup/
+        // reclaim risk. Cap at max(1.0, live_min, ratio_floor)
+        // — never below live min, floor, or fee ratio. Refill
+        // keys on miner-paid (>=0.425), not escrow size, and
+        // payable is tariff-capped far below 1.0 at canary Gn.
+        if (2..=8).contains(&self.turns) {
+            let cap = 1.0f64.max(live_min).max(self.ratio_floor);
+            if sizing.escrow > cap {
+                sizing.reason = format!("{} escrow_capped_canary={:.6} (ugoz toward-min)", sizing.reason, cap);
+                sizing.escrow = cap;
+            }
+        }
+        sizing
     }
     pub fn affordable(&self, g: &crate::config::Guards, escrow: f64) -> bool {
         !fee_too_high(g, escrow, Some(self.fee))
@@ -1426,6 +1441,37 @@ impl Engine {
                 },
             );
         }
+        // Network 2h paid-share preflight (Kriptolia, #93):
+        // share of mailbox miners with a paid settlement in the
+        // last 2h. Live baseline ~80% (page-1 sample 17 Dec);
+        // defer only on a collapsed network (<10% of >=50
+        // sampled miners) — visibility otherwise, no burn.
+        {
+            let mut miners_seen = std::collections::BTreeSet::new();
+            let mut paid_recent = 0usize;
+            for row in &inputs.mailbox {
+                let facts = row.get("onChainFacts").cloned().unwrap_or(Value::Null);
+                let miner = row.get("offer").and_then(|o| o.get("miner")).and_then(|v| v.as_str()).unwrap_or("");
+                if miner.is_empty() || !miners_seen.insert(miner.to_string()) {
+                    continue;
+                }
+                let at = facts.get("recentPaidSettlementAt").and_then(crate::util::json_f64).unwrap_or(0.0);
+                let at_s = if at > 1e12 { at / 1000.0 } else { at };
+                if at_s > 0.0 && now as f64 - at_s <= 2.0 * 3600.0 {
+                    paid_recent += 1;
+                }
+            }
+            let sampled = miners_seen.len();
+            let share = if sampled > 0 { paid_recent as f64 / sampled as f64 } else { 1.0 };
+            if sampled > 0 {
+                st.put("network_paid_share_2h", &format!("{:.3} ({}/{})", share, paid_recent, sampled));
+            }
+            if sampled >= 50 && share < 0.10 {
+                return refuse(st, &format!(
+                    "network paid-share preflight: {:.1}% of {} mailbox miners paid in 2h (<10%, collapsed network, no attempt burned)",
+                    share * 100.0, sampled));
+            }
+        }
         if known_count > 0 && balance - fee - reserve < escrow_floor(g, low) {
             let (_, parked_total, _, _) = st.parked_summary();
             return refuse(st, &format!(
@@ -1607,11 +1653,12 @@ impl Engine {
         let outcomes = st.miner_outcomes();
         miner_cooled(&st.cooled_miners(), miner, now)
             || miner_blacklisted(&self.cfg.guards, outcomes.get(miner), now)
+            || miner_stage_blacklisted(outcomes.get(miner), now)
             || miner_demoted(outcomes.get(miner), now)
     }
     /// Flopscan miner gate with master cooldowns: hard skip cools
     /// 120m, soft skip (refunds/saturation/capacity) cools 10m.
-    fn gate_ok_cool(&self, st: &AgentState, miner: &str, now: i64, label: &str) -> bool {
+    fn gate_ok_cool(&self, st: &AgentState, miner: &str, now: i64, label: &str, endpoint: &str) -> bool {
         // 30s shared cache: same miner is gated by several agents/
         // paths in one cycle; freshness matches the mailbox snapshot.
         let miner_json = self.cached_json(
@@ -1633,9 +1680,11 @@ impl Engine {
                 false
             }
             MinerGate::NeverAck => {
-                // PendingAck >=15min: persistent 6h cooldown.
-                st.log("WARN", &format!("spend: {} miner {} never-ack (PendingAck>=15m) — cooling 360m", label, miner), now);
+                // PendingAck >=15min: persistent 6h cooldown,
+                // plus server-neighbour domain 6h (#93).
+                st.log("WARN", &format!("spend: {} miner {} never-ack (PendingAck>=15m) — cooling 360m + domain {}", label, miner, endpoint_domain(endpoint)), now);
                 st.cool_miner(miner, NEVER_ACK_COOLDOWN_MINS, now);
+                st.cool_domain(&endpoint_domain(endpoint), 360.0, now);
                 false
             }
         }
@@ -1644,8 +1693,9 @@ impl Engine {
         if self.probe(endpoint, model) {
             true
         } else {
-            st.log("WARN", &format!("spend: {} miner {} not ready — cooling 45m", label, miner), now);
+            st.log("WARN", &format!("spend: {} miner {} not ready — cooling 45m + domain {} 360m", label, miner, endpoint_domain(endpoint)), now);
             st.cool_miner(miner, self.cfg.guards.probe_cool_mins, now);
+            st.cool_domain(&endpoint_domain(endpoint), 360.0, now);
             false
         }
     }
@@ -1666,6 +1716,10 @@ impl Engine {
             }
             if self.registry.in_use_by_other(miner, &st.cfg.address, ctx.now) {
                 st.log("INFO", &format!("spend: catalog miner {} fleet-in-use — next choice", miner), ctx.now);
+                continue;
+            }
+            if st.domain_cooled(&choice.origin, ctx.now) {
+                st.log("INFO", &format!("spend: catalog miner {} server-neighbour domain {} cooled — next choice", miner, endpoint_domain(&choice.origin)), ctx.now);
                 continue;
             }
             if miner_busy(choice.in_progress, choice.waiting, g) {
@@ -1691,7 +1745,7 @@ impl Engine {
                 continue;
             }
             gated += 1;
-            if !self.gate_ok_cool(st, miner, ctx.now, "catalog") {
+            if !self.gate_ok_cool(st, miner, ctx.now, "catalog", &choice.origin) {
                 continue;
             }
             if !self.probe_ok_cool(st, &choice.origin, "qwen/qwen3-14b", miner, ctx.now, "catalog") {
@@ -1718,7 +1772,7 @@ impl Engine {
             let sizing = ctx.escrow_sizing(g, choice.min_escrow, live_min, "qwen/qwen3-14b", None);
             // Regime-B long: fixed escrow band (1.6 funded / 1.0
             // low), tariff guard in bridge stops turns payable>escrow.
-            let escrow = if is_long_turns(ctx.turns) { long_escrow_for(ctx.turns, ctx.sdk_path, ctx.balance, ctx.fee, ctx.reserve) } else { sizing.escrow };
+            let escrow = if is_long_turns(ctx.turns) { long_escrow_for(ctx.turns, ctx.sdk_path, ctx.balance, ctx.fee, ctx.reserve, live_min) } else { sizing.escrow };
             if sizing.excessive_live_min && !is_long_turns(ctx.turns) {
                 st.log("INFO", &format!("spend: catalog miner {} skipped — regime-B live_min={} exceeds cap, no attempt burned", miner, live_min), ctx.now);
                 continue;
@@ -1843,7 +1897,11 @@ impl Engine {
             st.log("INFO", &format!("spend: live-pick miner {} fleet-in-use — offer path", pick.miner), ctx.now);
             return None;
         }
-        if !self.gate_ok_cool(st, &pick.miner, ctx.now, "live-pick") {
+        if st.domain_cooled(&pick.endpoint, ctx.now) {
+            st.log("INFO", &format!("spend: live-pick miner {} server-neighbour domain {} cooled — offer path", pick.miner, endpoint_domain(&pick.endpoint)), ctx.now);
+            return None;
+        }
+        if !self.gate_ok_cool(st, &pick.miner, ctx.now, "live-pick", &pick.endpoint) {
             return None;
         }
         if !self.probe_ok_cool(st, &pick.endpoint, &pick.model, &pick.miner, ctx.now, "live-pick") {
@@ -1928,6 +1986,9 @@ impl Engine {
             if self.registry.in_use_by_other(&cand.miner, &st.cfg.address, ctx.now) {
                 continue;
             }
+            if st.domain_cooled(&cand.endpoint, ctx.now) {
+                continue;
+            }
             if miner_busy(cand.in_progress, cand.waiting, g) {
                 st.log("INFO", &format!("spend: offer miner {} busy in_progress={:?} waiting={:?} — next candidate", cand.miner, cand.in_progress, cand.waiting), ctx.now);
                 continue;
@@ -1949,7 +2010,7 @@ impl Engine {
                 continue;
             }
             gated += 1;
-            if !self.gate_ok_cool(st, &cand.miner, ctx.now, "offer") {
+            if !self.gate_ok_cool(st, &cand.miner, ctx.now, "offer", &cand.endpoint) {
                 continue;
             }
             if !self.probe_ok_cool(st, &cand.endpoint, &cand.model_slug, &cand.miner, ctx.now, "offer") {
@@ -1977,7 +2038,7 @@ impl Engine {
             // Regime-B long escrow: 1.6 funded / 1.0 low (bridge
             // tariff guard cumulativeGn*2e-8*1.025<=escrow stops
             // turns; top replicable 30 turns settled at 0.813).
-            let escrow = if is_long_turns(ctx.turns) { long_escrow_for(ctx.turns, ctx.sdk_path, ctx.balance, ctx.fee, ctx.reserve) } else { sizing.escrow };
+            let escrow = if is_long_turns(ctx.turns) { long_escrow_for(ctx.turns, ctx.sdk_path, ctx.balance, ctx.fee, ctx.reserve, live_min) } else { sizing.escrow };
             if sizing.excessive_live_min && !is_long_turns(ctx.turns) {
                 st.log("INFO", &format!("spend: offer miner {} skipped — regime-B live_min={} exceeds cap, no attempt burned", cand.miner, live_min), ctx.now);
                 continue;
@@ -2057,6 +2118,63 @@ impl Engine {
     fn prepare_session(&self, st: &AgentState, ctx: &SpendCtx, mut req: SessionRequest) -> Option<SessionRequest> {
         let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
         let g = &g_owned;
+        // Capacity re-read before open (Kriptolia, #93): fresh
+        // flopscan miner read bypassing the 30s gate cache —
+        // zero-capacity / swamped / overbooked state can change
+        // between candidate scan and open. Abort counts no
+        // attempt; fetch failure stays fail-open (probe +
+        // live-offer already gated). Also settle-rate-aware
+        // sizing: planned turns capped to what the pallet cap
+        // rate can settle inside the channel; <2 turns skips.
+        if !self.cfg.staging {
+            let fresh = self.transport
+                .get(&format!("https://testnet.flopscan.io/api/miners/{}", req.miner), 15)
+                .and_then(|r| if r.status == 200 || r.status == 0 { r.json() } else { None });
+            if let Some(mj) = fresh {
+                let now = now_epoch();
+                let cap_read = capacity_of(&mj, now * 1000);
+                st.put("last_capacity_read", &format!(
+                    "miner={} cap={:.0} session_rate={:.0} zero_share={:.2} open={} paid2h={:.2} committed={:.0} in_flight={:.0}",
+                    req.miner, cap_read.miner_cap, cap_read.session_cap_rate,
+                    cap_read.zero_cap_share, cap_read.open_count, cap_read.paid_share_2h,
+                    cap_read.committed, cap_read.in_flight));
+                let blocked = capacity_blocked(&cap_read, mj.get("calibration").is_some());
+                let gate = miner_gate(g, Some(&mj), now * 1000);
+                if blocked.is_some() || gate != MinerGate::Ok {
+                    let why = blocked.unwrap_or("flopscan gate re-read");
+                    st.log("INFO", &format!(
+                        "spend: capacity re-read abort miner {} ({}) session_rate={:.0} zero_share={:.2} open={} paid2h={:.2} — no attempt counted",
+                        req.miner, why, cap_read.session_cap_rate, cap_read.zero_cap_share,
+                        cap_read.open_count, cap_read.paid_share_2h), now);
+                    st.cool_miner(&req.miner, 10.0, now);
+                    self.registry.release(&req.miner, &st.cfg.address, now);
+                    return None;
+                }
+                if req.turns > 1 {
+                    if let Some(cap_turns) = settleable_turn_cap(
+                        cap_read.session_cap_rate, req.duration as i64, &req.model, req.context_tokens)
+                    {
+                        let quick240 = (cap_read.session_cap_rate * 240.0
+                            / gn_per_turn_est(&req.model, req.context_tokens)).floor() as usize;
+                        if cap_turns < 2 {
+                            st.log("INFO", &format!(
+                                "spend: settleable sizing skip miner {} session_rate={:.0} duration={} cap_turns={} quick240_turns={} — expected Gn cannot settle, no attempt counted",
+                                req.miner, cap_read.session_cap_rate, req.duration, cap_turns, quick240), now);
+                            st.cool_miner(&req.miner, 10.0, now);
+                            self.registry.release(&req.miner, &st.cfg.address, now);
+                            return None;
+                        }
+                        if cap_turns < req.turns {
+                            st.log("INFO", &format!(
+                                "spend: settleable sizing miner {} turns {}->{} session_rate={:.0} duration={} quick240_turns={} (pallet cap rate x blocks)",
+                                req.miner, req.turns, cap_turns, cap_read.session_cap_rate, req.duration, quick240), now);
+                            req.turns = cap_turns;
+                            req.sizing_reason = format!("{} settleable_turn_cap={} session_rate={:.0}", req.sizing_reason, cap_turns, cap_read.session_cap_rate);
+                        }
+                    }
+                }
+            }
+        }
         let recheck_diag = self.fee_recheck_diagnosed(now_epoch(), g.fee_max);
         let recheck = recheck_diag.clone().ok();
         // Fail-closed recheck (15 Dec race fixes): a missing fresh fee
@@ -2446,23 +2564,39 @@ impl Engine {
             }
             Outcome::Failed => {
                 let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
+                let stage = failure_stage(ec,
+                    last.get("verified_turns").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    last.get("channel").and_then(|v| v.as_str()).unwrap_or(""));
                 // >60s engaged reply (255s text turn) is not a
                 // blacklist failure for slowness; never-ack counts.
                 if counts_toward_blacklist(now2 - now, ec) {
-                    st.record_miner_outcome(&req.miner, false, now2);
+                    st.record_miner_outcome_stage(&req.miner, false, stage, now2);
                 }
                 st.note_outcome(g, outcome, now2, false);
                 if is_never_ack_error(ec) {
-                    st.log("WARN", &format!("spend: miner {} never-ack ({}) — cooling 360m", req.miner, ec), now2);
+                    st.log("WARN", &format!("spend: miner {} never-ack ({}) — cooling 360m + domain 360m", req.miner, ec), now2);
                     st.cool_miner(&req.miner, NEVER_ACK_COOLDOWN_MINS, now2);
+                    st.cool_domain(&endpoint_domain(&req.endpoint), 360.0, now2);
                 } else {
                     st.cool_miner(&req.miner, g.miner_cool_mins, now2);
+                    if stage == "settle" {
+                        st.cool_domain(&endpoint_domain(&req.endpoint), 360.0, now2);
+                    }
                 }
             }
             Outcome::Preopen => {
                 let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
                 if ec == "no_live_offer" || ec == "nonce_used" {
                     st.cool_miner(&req.miner, g.preopen_cool_mins, now2);
+                }
+                // 503 instant cooldown (ugoz, #93): discovery 503
+                // cools the miner 30m immediately, no same-round
+                // retry (backtest: 4x 503, 1 same-miner retry).
+                if ec == "discovery_503" {
+                    st.log("WARN", &format!("spend: miner {} discovery_503 — instant cooldown 30m", req.miner), now2);
+                    st.cool_miner(&req.miner, 30.0, now2);
+                    // No outcome record: 503 may be discovery
+                    // infra, not the miner (one 503 record settled).
                 }
                 // Proven pre-open fee-ceiling refusal (no channel, no
                 // tx): the multiplier moved between recheck and open.
@@ -2487,15 +2621,22 @@ impl Engine {
                 // when it counts toward blacklist (slow >60s engaged
                 // replies exempt, never-ack always counts + 6h cool).
                 let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
+                let stage = failure_stage(ec,
+                    last.get("verified_turns").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    last.get("channel").and_then(|v| v.as_str()).unwrap_or(""));
                 if counts_toward_blacklist(now2 - now, ec) {
-                    st.record_miner_outcome(&req.miner, false, now2);
+                    st.record_miner_outcome_stage(&req.miner, false, stage, now2);
                 }
                 st.note_outcome(g, outcome, now2, false);
                 if is_never_ack_error(ec) {
-                    st.log("WARN", &format!("spend: miner {} never-ack ({}) — cooling 360m", req.miner, ec), now2);
+                    st.log("WARN", &format!("spend: miner {} never-ack ({}) — cooling 360m + domain 360m", req.miner, ec), now2);
                     st.cool_miner(&req.miner, NEVER_ACK_COOLDOWN_MINS, now2);
+                    st.cool_domain(&endpoint_domain(&req.endpoint), 360.0, now2);
                 } else {
                     st.cool_miner(&req.miner, g.miner_cool_mins, now2);
+                    if stage == "settle" {
+                        st.cool_domain(&endpoint_domain(&req.endpoint), 360.0, now2);
+                    }
                 }
             }
         }
@@ -2514,6 +2655,12 @@ impl Engine {
             "path": req.label,
             "via": req.via,
             "miner": req.miner,
+            "endpoint": req.endpoint,
+            "endpoint_domain": endpoint_domain(&req.endpoint),
+            "failure_stage": if outcome == Outcome::Settled { "settled" } else {
+                failure_stage(last.get("error_class").and_then(|v| v.as_str()).unwrap_or(""),
+                    last.get("verified_turns").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    last.get("channel").and_then(|v| v.as_str()).unwrap_or("")) },
             "model": req.model,
             "escrow": req.escrow,
             "fee_estimate": req.fee_estimate,
@@ -3552,15 +3699,21 @@ pub fn long_context_tokens(turns: usize) -> usize {
 /// Top replicable settle: 14B 30 turns, 39.8M Gn, 0.796
 /// voucher, escrow 0.813 — 1.6 leaves tariff headroom, bridge
 /// stops turns when cumulativeGn*2e-8*1.025 would exceed it.
-pub fn long_escrow(sdk_path: bool) -> f64 { if sdk_path { 1.6 } else { 1.0 } }
+pub fn long_escrow(sdk_path: bool) -> f64 { if sdk_path { 1.0 } else { 0.8 } }
 /// 100+ turn escrow: tariff guard caps Gn at escrow/2.05e-8, so
 /// 1.6 stops ~78M Gn (~40-70 turns). Scale to 2.5 (friends cap)
 /// at >=100 wanted, 2.0 at >=64, capped by balance-fee-reserve;
 /// below 1.0 affordable returns 1.0 so affordability gate skips.
-pub fn long_escrow_for(turns: usize, sdk_path: bool, balance: f64, fee: f64, reserve: f64) -> f64 {
-    let _ = turns; let target = long_escrow(sdk_path); // reachable Gn (cap/time) << 78M tariff cap of 1.6; 2.5 was waste
-    let affordable = balance - fee - reserve;
-    if affordable < 1.0 { 1.0 } else { target.min(affordable) }
+pub fn long_escrow_for(turns: usize, sdk_path: bool, balance: f64, fee: f64, reserve: f64, live_min: f64) -> f64 {
+    // Escrow toward min (ugoz, #93): 1.0 funded / 0.8 low,
+    // raised only to the live minEscrow when the offer demands
+    // it. Reachable Gn (cap/time) tariff payable << 0.8; the
+    // old 1.6/2.5 was lockup + reclaim exposure, not voucher.
+    // Unaffordable returns the full amount so the affordability
+    // gate skips the candidate with no attempt burned.
+    let _ = turns;
+    let _ = (balance, fee, reserve);
+    long_escrow(sdk_path).max(live_min)
 }
 /// Long offer gate: 14B primary / 32B opportunistic (params
 /// >=14), offer maxTurns>=64, maxDuration>=3600,
@@ -3793,8 +3946,8 @@ mod tests {
         assert_eq!(long_context_tokens(24), 24_000);
         assert_eq!(long_context_tokens(128), 24_000);
         assert_eq!(long_context_tokens(8), 16_000);
-        assert_eq!(long_escrow(true), 1.6);
-        assert_eq!(long_escrow(false), 1.0);
+        assert_eq!(long_escrow(true), 1.0);
+        assert_eq!(long_escrow(false), 0.8);
         assert!(long_offer_ok(14.0, 64, 3600, 1.6, Some(4000.0)));
         assert!(long_offer_ok(32.0, 1024, 3600, 0.49, None), "32B opportunistic, unknown cap allowed");
         assert!(!long_offer_ok(8.0, 1024, 3600, 0.49, Some(5000.0)), "8B not long");
@@ -3816,8 +3969,9 @@ mod tests {
         assert_eq!(resolve_multi_turn("canary2", BalanceMode::FundedSdk, 64.0, false, false, true), (2, true));
         assert_eq!(resolve_multi_turn("canary17", BalanceMode::FundedSdk, 64.0, false, false, true), (17, true));
         assert_eq!(resolve_multi_turn("canary17", BalanceMode::Bootstrap, 2.45, false, false, false), (17, true), "long explicit any agent, escrow 1.0 low");
-        assert_eq!(long_escrow_for(128, true, 64.0, 0.32, 1.2), 1.6);
-        assert_eq!(long_escrow_for(128, false, 3.34, 0.32, 1.2), 1.0);
+        assert_eq!(long_escrow_for(128, true, 64.0, 0.32, 1.2, 0.5), 1.0);
+        assert_eq!(long_escrow_for(128, false, 3.34, 0.32, 1.2, 0.5), 0.8);
+        assert_eq!(long_escrow_for(128, true, 64.0, 0.32, 1.2, 1.6), 1.6, "live min raises escrow");
         assert_eq!(resolve_multi_turn("off", BalanceMode::FundedSdk, 64.0, false, false, true), (1, false), "explicit rollback only");
         assert_eq!(effective_turns(8, 1200, 1024), 8);
         assert_eq!(effective_turns(8, 900, 1024), 3);
