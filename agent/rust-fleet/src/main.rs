@@ -12,6 +12,7 @@ mod faucet;
 mod faucet_native;
 mod fee;
 mod guards;
+mod health;
 mod http;
 mod keystore;
 mod ops;

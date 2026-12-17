@@ -144,7 +144,11 @@ const is429 = (m) => /429|rps limit|too many connections|rate.?limit/i.test(Stri
 const rpcHost = (u) => { try { return new URL(u).host; } catch { return 'rpc'; } };
 function rpcList(primary) {
   const pool = String(env.FLOP_RPC_URLS || '').split(',').map((x) => x.trim()).filter(Boolean);
-  return [...new Set([primary, ...pool, 'wss://flop-testnet-rpc.publicnode.com', 'wss://testnet.flop.network'].filter(Boolean))];
+  const all = [...new Set([primary, ...pool, 'wss://flop-testnet-rpc.publicnode.com', 'wss://testnet.flop.network'].filter(Boolean))];
+  // GetBlock RPS 429 kills SDK-internal queries mid-open (live
+  // 17 Dec); latency gap vs PublicNode is ~15ms, prefer stable.
+  const rank = (u) => /publicnode/.test(u) ? 0 : /dwellir/.test(u) ? 1 : /getblock/.test(u) ? 3 : 2;
+  return all.sort((a, b) => rank(a) - rank(b));
 }
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 async function retry429(fn, label, tries = 5) {
@@ -334,34 +338,49 @@ try {
   // here is pre-open (attempt refunded, no fee).
   let headBlock = 0n;
   try { headBlock = BigInt(String(await retry429(() => client.api.query.system.number(), 'head'))); } catch {}
-  const signed = offers.filter(({ offer }) => !offer.forward
-    && sameAccount(offer.miner, miner)
+  const mine = offers.filter(({ offer }) => sameAccount(offer.miner, miner));
+  const signedList = mine.filter(({ offer }) => !offer.forward
     && u8aEq(offer.modelHash, identity.modelHash) && offer.precision === identity.precision
     && offer.minEscrow <= maxFlopRaw
     && offer.maxTurns >= (isLong ? 64 : turns)
     && offer.maxDuration >= rt.maxDuration
-    && (headBlock === 0n || BigInt(offer.expiry ?? 0) > headBlock + 600n))
-    .sort((a, b) => Number(BigInt(b.offer.expiry ?? 0) - BigInt(a.offer.expiry ?? 0)))[0];
+    && (headBlock === 0n || BigInt(offer.expiry ?? 0) > headBlock + 60n))
+    .sort((a, b) => {
+      const pa = BigInt(a.offer.pricePerGn ?? 0), pb = BigInt(b.offer.pricePerGn ?? 0);
+      if (pa !== pb) return pa < pb ? -1 : 1;
+      return Number(BigInt(b.offer.expiry ?? 0) - BigInt(a.offer.expiry ?? 0));
+    });
+  const signed = signedList[0];
   if (!signed) {
-    throw new Error(`no live signed offer matches the miner, model, escrow, duration and maxTurns>=${turns}; verify the offer source or wait for fresh terms. No channel was submitted`);
+    const diag = mine.map(({ offer }) => `fwd=${!!offer.forward} model=${u8aEq(offer.modelHash, identity.modelHash)} prec=${offer.precision}/${identity.precision} minEsc=${offer.minEscrow} maxTurns=${offer.maxTurns} maxDur=${offer.maxDuration}/${rt.maxDuration} expiry=${offer.expiry} head=${headBlock}`).join(' | ');
+    console.error(`sdk multi bridge: offer reject diag miner_offers=${mine.length} ${diag.slice(0, 900)}`);
+    throw new Error(`no live signed offer matches the miner, model, escrow, duration and maxTurns>=${isLong ? 64 : turns}; verify the offer source or wait for fresh terms. No channel was submitted`);
   }
-  const accepted = {
-    agent: rt.agentAddress, offer: signed.offer, measuredRoot: identity.measuredRoot,
-    decodePolicyHash: identity.decodePolicyHash, agentKey: key.publicKey, escrow: maxFlopRaw,
-  };
-  const open = {
-    ...accepted, minerSignature: signed.minerSignature,
-    agentSignature: signOfferAcceptance(rt.genesisHash, accepted, key),
-  };
-  const expectedId = channelIdV1(rt.genesisHash, decodeAddress(rt.agentAddress), decodeAddress(miner), signed.offer.nonce);
-  let openedTx;
-  try {
-    openedTx = await rt.chain.openChannelWithOffer(open);
-  } catch (cause) {
-    if (cause && cause.name === 'FinalizedTransactionError') throw cause;
-    channelId = expectedId;
-    throw new Error(`offer open outcome unknown; reconcile this channel at finality before retrying (channel ${u8aToHex(expectedId)})`, { cause });
+  // Try up to 3 offers: ancient-birth/invalid-tx is proven
+  // never-included, safe to retry next offer (live 17 Dec).
+  let openedTx = null; let lastCause = null;
+  for (const cand of signedList.slice(0, 3)) {
+    const accepted = {
+      agent: rt.agentAddress, offer: cand.offer, measuredRoot: identity.measuredRoot,
+      decodePolicyHash: identity.decodePolicyHash, agentKey: key.publicKey, escrow: maxFlopRaw,
+    };
+    const open = { ...accepted, minerSignature: cand.minerSignature,
+      agentSignature: signOfferAcceptance(rt.genesisHash, accepted, key) };
+    const expectedId = channelIdV1(rt.genesisHash, decodeAddress(rt.agentAddress), decodeAddress(miner), cand.offer.nonce);
+    try { openedTx = await rt.chain.openChannelWithOffer(open); break; }
+    catch (cause) {
+      lastCause = cause;
+      const msg = String(cause?.message || cause);
+      if (/ancient birth|Invalid Transaction/i.test(msg)) {
+        console.error(`sdk multi bridge: offer nonce=${cand.offer.nonce} invalid-tx (${msg.slice(0,120)}), trying next offer`);
+        continue;
+      }
+      if (cause && cause.name === 'FinalizedTransactionError') throw cause;
+      channelId = expectedId;
+      throw new Error(`offer open outcome unknown; reconcile this channel at finality before retrying (channel ${u8aToHex(expectedId)})`, { cause });
+    }
   }
+  if (!openedTx) throw new Error(`all ${Math.min(3, signedList.length)} offers invalid-tx (ancient birth); no channel submitted`, { cause: lastCause });
   channelId = openedTx.channelId;
   const channelHex = u8aToHex(channelId);
   console.error(`sdk multi bridge: channel ${channelHex} opened, offer maxTurns=${signed.offer.maxTurns}`);

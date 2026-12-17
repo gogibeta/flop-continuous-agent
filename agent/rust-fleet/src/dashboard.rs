@@ -152,6 +152,7 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
                 a["attempts_max"] = json!(crate::config::discover_agent(root, n, &env).max_attempts_per_day);
                 // Multi-turn default all agents (17 Dec user order).
                 a["multi_turn_mode"] = json!(read_trim(&base.join("state/multi_turn_mode")));
+                a["health"] = std::fs::read_to_string(base.join("state/health.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({"status":"unknown","problems":[]}));
                 a["multi_turn_default"] = json!(read_trim(&base.join("state/multi_turn_default")));
                 // Regime-B long ladder state (17-30 explicit only).
                 a["regime_b_long"] = json!("ladder canary17@24k -> canary24@32k -> canary30@32-36k; 14B primary/32B opportunistic; escrow 1.6 funded/1.0 low; on30 only after canary30 proof");

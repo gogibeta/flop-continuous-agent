@@ -462,8 +462,27 @@ impl AgentState {
     pub fn append_session_record(&self, rec: &Value) {
         use std::io::Write;
         let path = self.cfg.state_dir().join("session_records.jsonl");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let _ = writeln!(f, "{}", rec);
+        }
+        // Automated problem detection (17 Dec): scan last 20
+        // records, write state/health.json for dashboard + 2h
+        // check, auto-pause on settle-failure pattern.
+        let now = crate::util::now_epoch();
+        let records: Vec<Value> = std::fs::read_to_string(&path).unwrap_or_default()
+            .lines().rev().take(20).filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let balance = self.get("balance_flop").parse::<f64>().ok();
+        let parked = self.get("parked_escrow_flop").parse::<f64>().unwrap_or(0.0);
+        let health = crate::health::detect(&records, balance, parked, self.nonsettled_fee_today(now), now);
+        let _ = atomic_write_fast(&self.cfg.state_dir().join("health.json"),
+            serde_json::to_string_pretty(&health).unwrap().as_bytes());
+        if health["auto_pause"].as_bool().unwrap_or(false)
+            && self.get("spend_paused_until").parse::<i64>().unwrap_or(0) <= now {
+            self.put("spend_paused_until", &(now + 3600).to_string());
+            self.put("spend_probe_pending", "1");
+            self.log("WARN", "health: settle-failure pattern (>=3 verified-unsettled/20) — auto-pause spend 1h, reclaim recovers escrow", now);
+        } else if health["status"].as_str() != Some("ok") {
+            self.log("WARN", &format!("health: {} {}", health["status"], health["problems"]), now);
         }
     }
     pub fn log(&self, level: &str, msg: &str, now: i64) {
