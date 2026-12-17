@@ -325,12 +325,20 @@ try {
   const seed = randomAsU8a(32);
   const key = SessionKey.fromSeed(seed);
   const offers = await rt.offers(identity);
-  const signed = offers.find(({ offer }) => !offer.forward
+  // Expiry gate (17 Dec cap200 first fire): near-expiry offers
+  // failed open on-chain and burned the open fee. Require expiry
+  // headroom and prefer the longest-lived matching offer; refusal
+  // here is pre-open (attempt refunded, no fee).
+  let headBlock = 0n;
+  try { headBlock = BigInt(String(await retry429(() => client.api.query.system.number(), 'head'))); } catch {}
+  const signed = offers.filter(({ offer }) => !offer.forward
     && sameAccount(offer.miner, miner)
     && u8aEq(offer.modelHash, identity.modelHash) && offer.precision === identity.precision
     && offer.minEscrow <= maxFlopRaw
     && offer.maxTurns >= (isLong ? 64 : turns)
-    && offer.maxDuration >= rt.maxDuration);
+    && offer.maxDuration >= rt.maxDuration
+    && (headBlock === 0n || BigInt(offer.expiry ?? 0) > headBlock + 600n))
+    .sort((a, b) => Number(BigInt(b.offer.expiry ?? 0) - BigInt(a.offer.expiry ?? 0)))[0];
   if (!signed) {
     throw new Error(`no live signed offer matches the miner, model, escrow, duration and maxTurns>=${turns}; verify the offer source or wait for fresh terms. No channel was submitted`);
   }
