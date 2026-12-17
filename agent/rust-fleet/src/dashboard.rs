@@ -155,7 +155,10 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
                 a["health"] = std::fs::read_to_string(base.join("state/health.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({"status":"unknown","problems":[]}));
                 a["multi_turn_default"] = json!(read_trim(&base.join("state/multi_turn_default")));
                 // Regime-B long ladder state (17-30 explicit only).
-                a["regime_b_long"] = json!("ladder canary17@24k -> canary24@32k -> canary30@32-36k; 14B primary/32B opportunistic; escrow 1.6 funded/1.0 low; on30 only after canary30 proof");
+                a["regime_b_long"] = json!("canary8 gate; passing-32B>14B>unproven-32B; escrow toward min 1.0 funded/0.8 low (live_min raises); settleable cap-rate sizing; capacity re-read before open");
+                a["network_paid_share_2h"] = json!(read_trim(&base.join("state/network_paid_share_2h")));
+                a["last_capacity_read"] = json!(read_trim(&base.join("state/last_capacity_read")));
+                a["cooled_domains"] = std::fs::read_to_string(base.join("state/cooled_domains.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}));
                 a["refill_unlocked"] = json!(st.get("mintfleet_refill_unlocked").and_then(|v| v.as_str()).unwrap_or("unknown"));
                 a["fee_mult"] = json!(read_trim(&base.join("state/fee_multiplier_normalized")).parse::<f64>().ok());
                 a["fee_flop"] = json!(read_trim(&base.join("state/fee_estimate")).parse::<f64>().ok());

@@ -585,6 +585,13 @@ pub struct MinerOutcome {
     pub failed: u32,
     pub last: String,
     pub last_utc: String,
+    /// Stage-separated failures (ugoz, MISTAKES #93): open /
+    /// turn / settle counted separately; a settle-stage failure
+    /// (verified work, miner evidence/close duty) is weighted
+    /// heavier than an open-stage refusal.
+    pub open_failed: u32,
+    pub turn_failed: u32,
+    pub settle_failed: u32,
 }
 pub fn parse_miner_outcomes(v: &Value) -> BTreeMap<String, MinerOutcome> {
     let mut out = BTreeMap::new();
@@ -605,6 +612,9 @@ pub fn parse_miner_outcomes(v: &Value) -> BTreeMap<String, MinerOutcome> {
                         .and_then(|x| x.as_str())
                         .unwrap_or("")
                         .to_string(),
+                    open_failed: e.get("open_failed").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    turn_failed: e.get("turn_failed").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    settle_failed: e.get("settle_failed").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                 },
             );
         }
@@ -620,6 +630,76 @@ pub fn miner_blacklisted(g: &Guards, e: Option<&MinerOutcome>, now: i64) -> bool
                 .unwrap_or(false)
         }
         _ => false,
+    }
+}
+/// Failure stage (ugoz stage-separated blacklist, #93):
+/// settle = verified turns served but not settled, or explicit
+/// TOPLOC/close-stall classes (miner evidence duty); open =
+/// never-ack / preopen / discovery classes; turn = channel
+/// opened, no verified turn. Unknown classes with a channel
+/// are turn-stage; without, open-stage.
+pub fn failure_stage(error_class: &str, verified_turns: f64, channel: &str) -> &'static str {
+    if matches!(error_class, "toploc_evidence_missing" | "coop_close_stalled")
+        || verified_turns > 0.0
+    {
+        "settle"
+    } else if is_never_ack_error(error_class)
+        || matches!(
+            error_class,
+            "discovery_503" | "no_live_offer" | "fee_ceiling" | "nonce_used"
+        )
+        || error_class.starts_with("preflight_")
+        || channel.is_empty()
+    {
+        "open"
+    } else {
+        "turn"
+    }
+}
+/// Stage blacklist (#93): 0 settled in 24h and (settle>=2 or
+/// open>=3 or turn>=3). Settle-stage threshold is lower: the
+/// miner took verified work and did not close it. Backtest on
+/// 127 records: would have blocked 0 later picks (miners rarely
+/// repeat) — guardrail, not a proven saver.
+pub fn miner_stage_blacklisted(e: Option<&MinerOutcome>, now: i64) -> bool {
+    match e {
+        Some(e) if e.settled == 0 && !e.last_utc.is_empty() => {
+            (e.settle_failed >= 2 || e.open_failed >= 3 || e.turn_failed >= 3)
+                && parse_iso(&e.last_utc)
+                    .map(|t| now - t < 86_400)
+                    .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+/// Server-neighbour key (Kriptolia, #93): endpoint registrable
+/// domain, so edge-07/edge-54.tensormesh.app share a key (same
+/// operator fleet; backtest: 8 same-domain picks <6h after a
+/// hard failure, 0 settled). Shared-suffix hosts (sslip.io,
+/// nip.io, surf.computer) keep the full host — the suffix is
+/// not an operator. Empty when unparseable.
+pub fn endpoint_domain(endpoint: &str) -> String {
+    let host = endpoint
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(['/', ':', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    if host.is_empty() || !host.contains('.') {
+        return String::new();
+    }
+    for suffix in ["sslip.io", "nip.io", "surf.computer"] {
+        if host.ends_with(suffix) {
+            return host;
+        }
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() >= 2 {
+        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        host
     }
 }
 /// Own-history demotion (16 Dec opt): settle rate <50% after 2+
@@ -672,6 +752,111 @@ pub enum MinerGate {
     HardSkip,
     SoftSkip,
     NeverAck, // PendingAck >=15min in recent sessions: cool 6h
+}
+/// Live capacity read from the flopscan miner JSON (Kriptolia
+/// capacity re-read + ugoz calibration cap>0, #93). Per-session
+/// cap rate is the pallet snapshotCap rate seen on recent
+/// sessions (miner cap / concurrency slots: sampled divisors
+/// 16/32/64); settleable Gn = rate x elapsed blocks at close.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Capacity {
+    pub miner_cap: f64,
+    pub session_cap_rate: f64,
+    pub zero_cap_share: f64,
+    pub recent: usize,
+    pub open_count: usize,
+    pub paid_share_2h: f64,
+    pub committed: f64,
+    pub in_flight: f64,
+}
+pub fn capacity_of(r: &Value, now_ms: i64) -> Capacity {
+    let cal = r.get("calibration").cloned().unwrap_or(Value::Null);
+    let miner_cap = cal
+        .get("capGflopsPerSec")
+        .and_then(crate::util::json_f64)
+        .or_else(|| cal.get("gnMax").and_then(crate::util::json_f64))
+        .unwrap_or(0.0);
+    let sess = r
+        .get("work")
+        .and_then(|w| w.get("recentSessions"))
+        .or_else(|| r.get("recentSessions"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut rates: Vec<f64> = sess
+        .iter()
+        .filter_map(|x| x.get("capGflopsPerSec").and_then(crate::util::json_f64))
+        .collect();
+    let zero = rates.iter().filter(|v| **v <= 0.0).count();
+    let zero_cap_share = if rates.is_empty() { 0.0 } else { zero as f64 / rates.len() as f64 };
+    rates.retain(|v| *v > 0.0);
+    rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let session_cap_rate = rates.get(rates.len() / 2).copied().unwrap_or(0.0);
+    let ts = |x: &Value| -> f64 {
+        let v = x.get("updatedAt").and_then(crate::util::json_f64).unwrap_or(0.0);
+        if v > 0.0 && v < 1e12 { v * 1000.0 } else { v }
+    };
+    let open_count = sess
+        .iter()
+        .filter(|x| matches!(x.get("status").and_then(|v| v.as_str()).unwrap_or("").to_lowercase().as_str(), "open" | "pendingack" | "pending_ack"))
+        .count();
+    let recent2h: Vec<&Value> = sess.iter().filter(|x| ts(x) > 0.0 && now_ms as f64 - ts(x) < 2.0 * 3600e3).collect();
+    let paid = recent2h.iter().filter(|x| x.get("paymentStatus").and_then(|v| v.as_str()) == Some("PAID")).count();
+    Capacity {
+        miner_cap,
+        session_cap_rate,
+        zero_cap_share,
+        recent: sess.len(),
+        open_count,
+        paid_share_2h: if recent2h.is_empty() { 1.0 } else { paid as f64 / recent2h.len() as f64 },
+        committed: r.get("work").and_then(|w| w.get("committed")).and_then(crate::util::json_f64).unwrap_or(0.0),
+        in_flight: r.get("work").and_then(|w| w.get("inFlight")).and_then(crate::util::json_f64).unwrap_or(0.0),
+    }
+}
+/// Zero-capacity / overbooked / swamped gate (#93). Only fires
+/// on present data; a failed API read stays fail-open upstream.
+/// - calibration present but cap==0 (ugoz #3947): never settles.
+/// - >=50% of recent sessions snapshotCap==0: zero-capacity.
+/// - swamped: >=40 of last 50 still open and <15% paid in 2h.
+/// - overbooked: committed x session rate > 1.5x miner cap.
+pub fn capacity_blocked(c: &Capacity, calibration_present: bool) -> Option<&'static str> {
+    if calibration_present && c.miner_cap <= 0.0 {
+        return Some("calibration cap=0");
+    }
+    if c.recent >= 10 && c.zero_cap_share >= 0.5 {
+        return Some("zero-capacity sessions >=50%");
+    }
+    if c.open_count >= 40 && c.paid_share_2h < 0.15 {
+        return Some("swamped: open>=40 paid2h<15%");
+    }
+    if c.committed > 0.0 && c.session_cap_rate > 0.0 && c.miner_cap > 0.0
+        && c.committed * c.session_cap_rate > 1.5 * c.miner_cap
+    {
+        return Some("overbooked: committed x rate > 1.5x cap");
+    }
+    None
+}
+/// Expected Gn per turn by model/context (measured: 14B@16k
+/// settled canary 262k/turn; AirdropKor 32B = 2.42x Gn/token).
+pub fn gn_per_turn_est(model_slug: &str, context_tokens: usize) -> f64 {
+    let params = model_params_b(model_slug).unwrap_or(14.0);
+    let factor = if params >= 30.0 { 2.42 } else { params / 14.0 };
+    300_000.0 * factor * (context_tokens as f64 / 16_000.0).max(0.5)
+}
+/// Settle-rate-aware turn cap (Kriptolia pallet cap, #93):
+/// expected Gn must fit cap_rate x (duration-300) blocks, the
+/// bridge settleable ceiling (300 blocks evidence reserve).
+/// Returns None when rate unknown (no sizing change), else the
+/// max turns that can settle; caller skips when <2. The
+/// stricter cap_rate x 240 variant bound 50/57 historical
+/// wanted-turn picks (proxy) — too strict as a gate, kept as
+/// the logged quick-settle preference number only.
+pub fn settleable_turn_cap(session_cap_rate: f64, duration_secs: i64, model_slug: &str, context_tokens: usize) -> Option<usize> {
+    if session_cap_rate <= 0.0 || duration_secs <= 300 {
+        return None;
+    }
+    let settleable = session_cap_rate * (duration_secs - 300) as f64;
+    Some((settleable / gn_per_turn_est(model_slug, context_tokens)).floor() as usize)
 }
 pub fn miner_gate(g: &Guards, r: Option<&Value>, now_ms: i64) -> MinerGate {
     let r = match r {
@@ -782,6 +967,12 @@ pub fn miner_gate(g: &Guards, r: Option<&Value>, now_ms: i64) -> MinerGate {
         if reserved > 0.0 && cap - reserved < g.capacity_free_min_gn {
             return MinerGate::SoftSkip;
         }
+    }
+    // #93 capacity gates (zero-cap / swamped / overbooked /
+    // calibration cap=0) on the same flopscan read.
+    let cap_read = capacity_of(r, now_ms);
+    if capacity_blocked(&cap_read, r.get("calibration").is_some()).is_some() {
+        return MinerGate::SoftSkip;
     }
     MinerGate::Ok
 }
@@ -1110,15 +1301,15 @@ mod tests {
     #[test]
     fn miner_demotion_and_tier() {
         let now = crate::util::parse_iso("2026-12-16T12:00:00Z").unwrap();
-        let bad = MinerOutcome { settled: 1, failed: 2, last: "failed".into(), last_utc: "2026-12-16T11:00:00Z".into() };
+        let bad = MinerOutcome { settled: 1, failed: 2, last: "failed".into(), last_utc: "2026-12-16T11:00:00Z".into(), ..Default::default() };
         assert!(miner_demoted(Some(&bad), now), "<50% after 2+ tries, 2h cool");
         assert_eq!(miner_history_tier(Some(&bad)), 2);
         let stale = MinerOutcome { last_utc: "2026-12-16T09:59:59Z".into(), ..bad.clone() };
         assert!(!miner_demoted(Some(&stale), now), "cooldown expired");
-        let good = MinerOutcome { settled: 3, failed: 1, last: "settled".into(), last_utc: "2026-12-16T11:00:00Z".into() };
+        let good = MinerOutcome { settled: 3, failed: 1, last: "settled".into(), last_utc: "2026-12-16T11:00:00Z".into(), ..Default::default() };
         assert!(!miner_demoted(Some(&good), now));
         assert_eq!(miner_history_tier(Some(&good)), 0);
-        let one = MinerOutcome { settled: 0, failed: 1, last: "failed".into(), last_utc: "2026-12-16T11:00:00Z".into() };
+        let one = MinerOutcome { settled: 0, failed: 1, last: "failed".into(), last_utc: "2026-12-16T11:00:00Z".into(), ..Default::default() };
         assert!(!miner_demoted(Some(&one), now), "one try is not a pattern");
         assert_eq!(miner_history_tier(Some(&one)), 1);
         assert_eq!(miner_history_tier(None), 1);
@@ -1126,7 +1317,7 @@ mod tests {
     #[test]
     fn blacklist_and_cooldown() {
         let now = crate::util::parse_iso("2026-12-14T00:00:00Z").unwrap();
-        let e = MinerOutcome { settled: 0, failed: 3, last: "failed".into(), last_utc: "2026-12-13T12:00:00Z".into() };
+        let e = MinerOutcome { settled: 0, failed: 3, last: "failed".into(), last_utc: "2026-12-13T12:00:00Z".into(), ..Default::default() };
         assert!(miner_blacklisted(&g(), Some(&e), now));
         let old = MinerOutcome { last_utc: "2026-12-12T23:59:59Z".into(), ..e.clone() };
         assert!(!miner_blacklisted(&g(), Some(&old), now));
@@ -1161,6 +1352,43 @@ mod tests {
         assert!(!probe_ok(Some(&serde_json::json!({"ready":false})), ""));
         assert!(!probe_ok(None, ""));
         assert!(!probe_ok(Some(&serde_json::json!({"ready":true,"genesisHash":"0xdead"})), ""));
+    }
+    #[test]
+    fn stage_blacklist_and_domain() {
+        // #93 ugoz stage-separated + Kriptolia neighbour domain.
+        assert_eq!(failure_stage("toploc_evidence_missing", 0.0, "0x1"), "settle");
+        assert_eq!(failure_stage("opened", 8.0, "0x1"), "settle");
+        assert_eq!(failure_stage("discovery_503", 0.0, ""), "open");
+        assert_eq!(failure_stage("ack_timeout", 0.0, "0x1"), "open");
+        assert_eq!(failure_stage("opened", 0.0, "0x1"), "turn");
+        let now = parse_iso("2026-12-17T12:00:00Z").unwrap();
+        let settle2 = MinerOutcome { settled: 0, failed: 2, settle_failed: 2, last_utc: "2026-12-17T11:00:00Z".into(), ..Default::default() };
+        assert!(miner_stage_blacklisted(Some(&settle2), now));
+        let settle1 = MinerOutcome { settle_failed: 1, ..settle2.clone() };
+        assert!(!miner_stage_blacklisted(Some(&settle1), now));
+        let settled = MinerOutcome { settled: 1, ..settle2.clone() };
+        assert!(!miner_stage_blacklisted(Some(&settled), now));
+        assert_eq!(endpoint_domain("https://edge-07.f.tensormesh.app"), "tensormesh.app");
+        assert_eq!(endpoint_domain("https://m21.flopmesh.com:443/x"), "flopmesh.com");
+        assert_eq!(endpoint_domain("https://62-169-158-229.sslip.io"), "62-169-158-229.sslip.io");
+        assert_eq!(endpoint_domain(""), "");
+    }
+    #[test]
+    fn capacity_gates_and_settleable_sizing() {
+        // #93 Kriptolia/ugoz: cap=0, zero-cap, swamped, overbooked.
+        let base = Capacity { miner_cap: 74862.0, session_cap_rate: 4159.0, zero_cap_share: 0.0, recent: 50, open_count: 10, paid_share_2h: 0.5, committed: 7.0, in_flight: 100.0 };
+        assert_eq!(capacity_blocked(&base, true), None);
+        assert!(capacity_blocked(&Capacity { miner_cap: 0.0, ..base }, true).is_some());
+        assert_eq!(capacity_blocked(&Capacity { miner_cap: 0.0, ..base }, false), None, "no calibration data = fail-open");
+        assert!(capacity_blocked(&Capacity { zero_cap_share: 0.6, ..base }, true).is_some());
+        assert!(capacity_blocked(&Capacity { open_count: 45, paid_share_2h: 0.1, ..base }, true).is_some());
+        assert!(capacity_blocked(&Capacity { committed: 52.0, ..base }, true).is_some(), "52x4159 > 1.5x74862");
+        // canary8 14B@16k: rate 4159 x 900 blocks / 300k = 12 turns, no cut
+        assert_eq!(settleable_turn_cap(4159.0, 1200, "qwen/qwen3-14b", 16000), Some(12));
+        // rate 2237 (32B sample miner): 2237x900/(300k x2.42)=2 turns
+        assert_eq!(settleable_turn_cap(2237.0, 1200, "qwen/qwen3-32b-fp8", 16000), Some(2));
+        assert_eq!(settleable_turn_cap(0.0, 1200, "qwen/qwen3-14b", 16000), None);
+        assert!(gn_per_turn_est("qwen/qwen3-32b-fp8", 16000) > 2.4 * gn_per_turn_est("qwen/qwen3-14b", 16000));
     }
     #[test]
     fn never_ack_and_slow_reply_rules() {

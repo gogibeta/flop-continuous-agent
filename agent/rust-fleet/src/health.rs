@@ -25,6 +25,8 @@ pub fn detect(records: &[Value], balance: Option<f64>, parked: f64, nonsettled_f
     let rpc429 = cnt(&|r| s(r,"error").contains("429") || s(r,"error").contains("rps"));
     let expiry = cnt(&|r| s(r,"error").contains("expir"));
     let no_offer = cnt(&|r| s(r,"error").contains("no live signed offer") || s(r,"error").contains("no_live_offer"));
+    let disc503 = cnt(&|r| s(r,"error_class")=="discovery_503");
+    let settle_stage = cnt(&|r| s(r,"failure_stage")=="settle" && s(r,"outcome")!="settled");
     let open_unknown = cnt(&|r| s(r,"error").contains("open outcome unknown"));
     let settled = cnt(&|r| s(r,"outcome")=="settled");
     let mut problems: Vec<Value> = vec![];
@@ -37,6 +39,8 @@ pub fn detect(records: &[Value], balance: Option<f64>, parked: f64, nonsettled_f
     if expiry >= 2 { add("offer_expiry","warn",format!("{expiry} expiry errors"),"expiry gate head+120, freshest-first sort"); }
     if no_offer >= 5 { add("offer_scarcity","warn",format!("{no_offer} no-live-offer preopens in last 20 (zero burn)"),"miner cooldown rotation; keep cycling"); }
     if open_unknown >= 2 { add("open_unknown","warn",format!("{open_unknown} open-outcome-unknown"),"channel tracked to reclaim, never blind retry"); }
+    if disc503 >= 2 { add("discovery_503","warn",format!("{disc503} discovery 503 in last 20"),"miner instant cooldown 30m, no same-round retry"); }
+    if settle_stage >= 2 { add("settle_stage_failures","warn",format!("{settle_stage} settle-stage failures in last 20"),"stage blacklist settle>=2 + neighbour domain 6h"); }
     if parked > 0.0 { add("parked_escrow","info",format!("{parked:.3} FLOP parked pending reclaim"),"automatic reclaim at timeout within fee budget"); }
     if nonsettled_fee > 1.0 { add("fee_loss_rising","warn",format!("non-settled fees today {nonsettled_fee:.3}"),"fee-loss budget pause at min(2,25% balance)"); }
     match balance { None => add("balance_unread","warn","balance unread (never shown as zero)".into(),"retry next cycle, spend blocked on unknown"),
@@ -44,7 +48,7 @@ pub fn detect(records: &[Value], balance: Option<f64>, parked: f64, nonsettled_f
     let status = if problems.iter().any(|p| p["severity"]=="critical") {"critical"}
         else if problems.iter().any(|p| p["severity"]=="warn") {"warn"} else {"ok"};
     json!({"status":status,"checked_epoch":now,"window":tail.len(),
-      "counts":{"settled":settled,"settle_fail":settle_fail,"toploc":toploc,"ack401":ack401,"rpc429":rpc429,"expiry":expiry,"no_offer":no_offer,"open_unknown":open_unknown},
+      "counts":{"settled":settled,"settle_fail":settle_fail,"toploc":toploc,"ack401":ack401,"rpc429":rpc429,"expiry":expiry,"no_offer":no_offer,"open_unknown":open_unknown,"discovery_503":disc503,"settle_stage":settle_stage},
       "problems":problems,
       "auto_pause": settle_fail>=3})
 }

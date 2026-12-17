@@ -228,6 +228,11 @@ impl AgentState {
             .unwrap_or_default()
     }
     pub fn record_miner_outcome(&self, miner: &str, settled: bool, now: i64) {
+        self.record_miner_outcome_stage(miner, settled, "", now);
+    }
+    /// Stage-separated outcome (ugoz, #93): stage in
+    /// {"open","turn","settle"} increments its own counter.
+    pub fn record_miner_outcome_stage(&self, miner: &str, settled: bool, stage: &str, now: i64) {
         let _lock = FileLock::acquire(
             &self.p("miner_outcomes.lock"),
             Duration::from_secs(10),
@@ -244,6 +249,12 @@ impl AgentState {
             .or_insert_with(|| json!({"settled":0,"failed":0}));
         let key = if settled { "settled" } else { "failed" };
         e[key] = json!(e.get(key).and_then(|v| v.as_u64()).unwrap_or(0) + 1);
+        if !settled && matches!(stage, "open" | "turn" | "settle") {
+            let sk = format!("{}_failed", stage);
+            let v = e.get(&sk).and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+            e[&sk] = json!(v);
+            e["last_stage"] = json!(stage);
+        }
         e["last"] = json!(key);
         e["last_utc"] = json!(iso_utc(now));
         self.put_json("miner_outcomes.json", &d);
@@ -262,6 +273,39 @@ impl AgentState {
             .collect();
         d.insert(miner.to_string(), now as f64 + mins * 60.0);
         self.put_json("cooled_miners.json", &json!(d));
+    }
+    /// Server-neighbour cooldowns (Kriptolia, #93): endpoint
+    /// domain -> until epoch, same shape as cooled_miners.json.
+    pub fn cooled_domains(&self) -> BTreeMap<String, f64> {
+        self.get_json("cooled_domains.json")
+            .map(|v| crate::guards::parse_cooled(&v))
+            .unwrap_or_default()
+    }
+    pub fn cool_domain(&self, domain: &str, mins: f64, now: i64) {
+        if domain.is_empty() {
+            return;
+        }
+        let _lock = FileLock::acquire(&self.p("cooled_domains.lock"), Duration::from_secs(10), 120);
+        let mut d: BTreeMap<String, f64> = self
+            .cooled_domains()
+            .into_iter()
+            .filter(|(_, until)| *until > now as f64)
+            .collect();
+        let until = now as f64 + mins * 60.0;
+        let e = d.entry(domain.to_string()).or_insert(0.0);
+        if until > *e {
+            *e = until;
+        }
+        self.put_json("cooled_domains.json", &json!(d));
+    }
+    pub fn domain_cooled(&self, endpoint: &str, now: i64) -> bool {
+        let domain = crate::guards::endpoint_domain(endpoint);
+        !domain.is_empty()
+            && self
+                .cooled_domains()
+                .get(&domain)
+                .map(|until| *until > now as f64)
+                .unwrap_or(false)
     }
     pub fn known_channels(&self) -> Vec<Value> {
         self.get_json("known_channels.json")
