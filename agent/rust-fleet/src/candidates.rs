@@ -38,6 +38,11 @@ pub struct Candidate {
     /// busy thresholds apply on every path, not just live-pick).
     pub in_progress: Option<i64>,
     pub waiting: Option<i64>,
+    /// Miner calibration capGflopsPerSec when any source row
+    /// carries it (catalog miners; regime-B research 17 Dec:
+    /// cap>=1000 settles ~91% vs ~41% below). None = unknown:
+    /// long mode deprioritises but does not gate on missing data.
+    pub cap_gflops: Option<f64>,
 }
 impl Candidate {
     pub fn is_14b(&self) -> bool {
@@ -96,6 +101,13 @@ pub fn merge_candidates(
     let mut miner_slug: BTreeMap<String, String> = BTreeMap::new();
     let mut hash_slug: BTreeMap<String, String> = BTreeMap::new();
     let mut miner_paid_per_gn: BTreeMap<String, f64> = BTreeMap::new();
+    let mut miner_cap_gflops: BTreeMap<String, f64> = BTreeMap::new();
+    let cap_of = |o: &Value| -> Option<f64> {
+        o.get("capGflopsPerSec").and_then(json_f64)
+            .or_else(|| o.get("calibration").and_then(|c| c.get("capGflopsPerSec")).and_then(json_f64))
+            .or_else(|| o.get("onChainFacts").and_then(|c| c.get("calibration")).and_then(|c| c.get("capGflopsPerSec")).and_then(json_f64))
+            .filter(|v| *v > 0.0)
+    };
     // Catalog endpoints first (broadest discovery).
     if let Some(cm) = catalog_miners {
         for c in rows_of(cm) {
@@ -111,6 +123,9 @@ pub fn merge_candidates(
                         miner_paid_per_gn.insert(miner.clone(), paid / gn);
                     }
                 }
+            }
+            if let Some(cap) = cap_of(&c) {
+                miner_cap_gflops.insert(miner.clone(), cap);
             }
             let model = s(c.get("model"));
             let hash = s(c.get("modelHash"));
@@ -141,6 +156,11 @@ pub fn merge_candidates(
     if let Some(fm) = flopmesh_miners {
         for m in rows_of(fm) {
             let miner = s(m.get("miner"));
+            if !miner.is_empty() {
+                if let Some(cap) = cap_of(&m) {
+                    miner_cap_gflops.insert(miner.clone(), cap);
+                }
+            }
             if miner.is_empty() {
                 continue;
             }
@@ -258,6 +278,7 @@ pub fn merge_candidates(
             in_progress: busy_of(o, &IN_PROGRESS_KEYS).or_else(|| busy_of(i, &IN_PROGRESS_KEYS)),
             waiting: busy_of(o, &WAITING_KEYS).or_else(|| busy_of(i, &WAITING_KEYS)),
             paid_per_gn: miner_paid_per_gn.get(&miner).copied(),
+            cap_gflops: cap_of(o).or_else(|| cap_of(i)).or_else(|| miner_cap_gflops.get(&miner).copied()),
         };
         if cand.min_escrow <= 0.0 || cand.min_escrow > cap || cand.max_duration < 600 {
             // Master drops on snapshot terms before enrich; mailbox terms
@@ -386,6 +407,9 @@ pub fn merge_candidates(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 cand.active = facts.get("active").and_then(|v| v.as_bool());
+                if cand.cap_gflops.is_none() {
+                    cand.cap_gflops = cap_of(r).or_else(|| miner_cap_gflops.get(&miner).copied());
+                }
                 let mb_esc = esc_of(ri.get("minEscrow"));
                 cand.mailbox_min_escrow = Some(mb_esc);
                 if mb_esc < 999.0 {
@@ -594,6 +618,36 @@ pub fn sort_low_offer(cands: &mut [Candidate], now: i64) {
     });
 }
 
+/// Regime-B long sort (17 Dec research): 14B primary (89 offers /
+/// 50 miners at duration3600+maxTurns>=64+minEscrow<=1.6 vs 32B
+/// ~1 miner), 32B opportunistic second, other models last;
+/// capGflopsPerSec>=1000 first, unknown next, known <1000 last
+/// (engine gates known <1000 out of long entirely); then
+/// duration>=3600, minEscrow<=1.6, settle rate, escrow.
+pub fn sort_long_offer(cands: &mut [Candidate], _now: i64) {
+    let model_tier = |c: &Candidate| -> i64 {
+        let s = c.model_slug.to_lowercase();
+        if s.contains("14b") { 0 } else if s.contains("32b") { 1 } else { 2 }
+    };
+    let cap_tier = |c: &Candidate| -> i64 {
+        match c.cap_gflops {
+            Some(v) if v >= 1000.0 => 0,
+            Some(_) => 2,
+            None => 1,
+        }
+    };
+    cands.sort_by(|a, b| {
+        b.mailbox_present.cmp(&a.mailbox_present)
+            .then(model_tier(a).cmp(&model_tier(b)))
+            .then(cap_tier(a).cmp(&cap_tier(b)))
+            .then((b.max_duration >= 3600).cmp(&(a.max_duration >= 3600)))
+            .then((b.min_escrow <= 1.6).cmp(&(a.min_escrow <= 1.6)))
+            .then(b.settle_rate.unwrap_or(0.0).partial_cmp(&a.settle_rate.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.min_escrow.partial_cmp(&b.min_escrow).unwrap_or(std::cmp::Ordering::Equal))
+            .then(b.max_duration.cmp(&a.max_duration))
+    });
+}
+
 /// Best live mailbox offer from CLI `session offers --json` output.
 /// Returns (live_min_escrow, max_duration). Low-balance prefers
 /// affordable escrow; funded prefers duration>=1200 then cheap.
@@ -623,14 +677,14 @@ pub fn best_live_offer_full(cli_json: &Value, low_eligible: bool, min_turns: usi
         if esc <= 0.0 || dur < 600 {
             continue;
         }
-        // Long research channel (48-102 turns): offer must grant
-        // maxDuration>=3000 and minEscrow<=1.6 (escrow 1.6-2.5).
-        if min_turns >= 48 && (dur < 3000 || esc > 1.6) {
+        // Regime-B long channel (17-30 turns, 17 Dec research):
+        // offer must grant maxDuration>=3600 and minEscrow<=1.6.
+        if min_turns >= 17 && (dur < 3600 || esc > 1.6) {
             continue;
         }
         if min_turns > 1 {
             let mt = i.get("maxTurns").and_then(json_f64).unwrap_or(0.0);
-            if min_turns >= 48 && mt < 128.0 { continue; }
+            if min_turns >= 17 && mt < 64.0 { continue; }
             if mt < min_turns as f64 {
                 continue;
             }
@@ -670,6 +724,7 @@ pub struct CatalogChoice {
     pub latency_ms: f64,
     pub in_progress: Option<i64>,
     pub waiting: Option<i64>,
+    pub cap_gflops: Option<f64>,
 }
 pub fn catalog_choices(d: &Value, cap: f64) -> Vec<CatalogChoice> {
     let mut rows: Vec<Value> = Vec::new();
@@ -722,6 +777,9 @@ pub fn catalog_choices(d: &Value, cap: f64) -> Vec<CatalogChoice> {
             latency_ms: c.get("latencyMs").and_then(json_f64).unwrap_or(999_999.0),
             in_progress: busy_of(c, &IN_PROGRESS_KEYS),
             waiting: busy_of(c, &WAITING_KEYS),
+            cap_gflops: c.get("capGflopsPerSec").and_then(json_f64)
+                .or_else(|| c.get("calibration").and_then(|x| x.get("capGflopsPerSec")).and_then(json_f64))
+                .filter(|v| *v > 0.0),
         });
     }
     out.sort_by(|a, b| {
@@ -869,13 +927,14 @@ mod tests {
         // via catalog miners (MISTAKES #53: 1 usable -> 39 with endpoints).
         let (mb, fm) = fixture();
         let catalog = json!({"miners":[
-            {"account":"mnoep","model":"qwen/qwen3-4b","modelHash":"h4",
+            {"account":"mnoep","model":"qwen/qwen3-4b","modelHash":"h4","capGflopsPerSec":73289,
              "endpoints":[{"origin":"https://mnoep.example","status":"ok","model":"qwen/qwen3-4b"}]}
         ]});
         let cands = merge_candidates(&mb, &fm, None, Some(&catalog), 2.5, false);
         let c = cands.iter().find(|c| c.miner == "mnoep").expect("catalog endpoint");
         assert_eq!(c.endpoint, "https://mnoep.example");
         assert!(c.mailbox_present);
+        assert_eq!(c.cap_gflops, Some(73289.0), "catalog capGflopsPerSec carried");
         // flopmesh miners override catalog endpoint (fresher)
         let fm_miners = json!({"data":[{"miner":"mnoep","endpoint":"https://fresh.example","model":"qwen/qwen3-4b","modelHash":"h4"}]});
         let cands = merge_candidates(&mb, &fm, Some(&fm_miners), Some(&catalog), 2.5, false);
@@ -928,6 +987,15 @@ mod tests {
         ]});
         assert_eq!(best_live_offer_turns(&multi, false, 2), Some((0.98, 1200)));
         assert_eq!(best_live_offer_turns(&multi, false, 1), Some((0.46, 1200)));
+        // Regime-B long: duration>=3600, maxTurns>=64, minEscrow<=1.6.
+        let long = serde_json::json!({"data":[
+            {"offer":{"minEscrow":0.49,"maxDuration":1200,"maxTurns":1024}},
+            {"offer":{"minEscrow":0.49,"maxDuration":3600,"maxTurns":32}},
+            {"offer":{"minEscrow":1.7,"maxDuration":3600,"maxTurns":1024}},
+            {"offer":{"minEscrow":0.98,"maxDuration":3600,"maxTurns":64}}
+        ]});
+        assert_eq!(best_live_offer_full(&long, false, 17), Some((0.98, 3600, 64)));
+        assert_eq!(best_live_offer_full(&long, false, 30), Some((0.98, 3600, 64)));
     }
     #[test]
     fn catalog_real_shape_pick_fallbacks() {

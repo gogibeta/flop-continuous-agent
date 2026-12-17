@@ -97,6 +97,7 @@ function agentCard(a){
     <div><div class="k">Mode</div>${esc(a.balance_mode||"unknown")}</div>
     <div><div class="k">Attempts today</div>${esc(a.attempts_today??"-")} / ${esc(a.attempts_max??24)}</div>
     <div><div class="k">Multi-turn (default)</div>${esc(a.multi_turn_default||a.multi_turn_mode||"scaled multi")}</div>
+    <div><div class="k">Regime-B long</div>${esc(a.regime_b_long||"ladder canary17@24k -> canary24@32k -> canary30@32-36k")}</div>
     <div><div class="k">Fee</div>${a.fee_mult!=null?Number(a.fee_mult).toFixed(1)+"x · "+fmt(a.fee_flop,3)+" FLOP":"unknown"}</div>
     <div><div class="k">Caps escrow/fee/ceil</div>${esc(a.effective_escrow_cap??"-")} / ${esc(a.effective_fee_max??"-")} / ${esc(a.effective_ceiling_mult??"-")}x</div>
     <div><div class="k">Next threshold</div>${esc(a.next_threshold||"-")}</div>
@@ -111,12 +112,12 @@ function detail01(a){
   const samples=((d.escrow_sizing||{}).samples||[]).slice(-5).reverse();
   return `<div class="grid">
   <div class="card section"><h2>Sessions (recent)</h2><table><tr><th>Outcome</th><th>Model</th><th>Escrow</th><th>Fee est</th><th>Path</th></tr>
-  ${recs.map(r=>`<tr><td>${esc(r.outcome||"")}</td><td>${esc(r.model||"")}</td><td>${esc(r.escrow??"")}</td><td>${esc(r.fee_estimate??"")}</td><td>${esc(r.path||"")}</td></tr>`).join("")||"<tr><td colspan=5>No session records yet</td></tr>"}</table>
+  ${recs.map(r=>`<tr><td>${esc(r.outcome||"")}</td><td>${esc(r.model||"")}</td><td>${esc(r.escrow??"")}</td><td>${esc(r.fee_estimate??"")}</td><td>${esc(r.path||"")}${r.turns?` · ${esc(r.verified_turns??"?")}/${esc(r.turns)} turns ctx ${esc(r.context_tokens??"-")} Gn/turn ${r.gn_per_turn!=null?Math.round(r.gn_per_turn).toLocaleString():"-"}`:""}</td></tr>`).join("")||"<tr><td colspan=5>No session records yet</td></tr>"}</table>
   <p class="muted">Last session miner <code>${esc(ls.miner||"-")}</code> · model ${esc(ls.model||"-")} · escrow ${esc(ls.escrow_flop??"-")} · cooperative ${esc(ls.cooperative??"-")}</p></div>
   <div class="card section"><h2>Escrow sizing</h2><p><code>${esc(d.escrow_sizing_reason||"-")}</code></p>
   <table><tr><th>Voucher delta</th><th>Escrow</th><th>Ratio</th></tr>
   ${samples.map(s=>`<tr><td>${esc(s.delta)}</td><td>${esc(s.escrow)}</td><td>${esc(Number(s.ratio).toExponential(2))}</td></tr>`).join("")||"<tr><td colspan=3>No samples</td></tr>"}</table>
-  <p class="muted">Regime detector: sizing collapses when voucher/escrow ratio crashes (regime B).</p></div>
+  <p class="muted">Regime B: voucher = Gn x 2e-8 (official, alignment before trading, no maintainer rate/fix/backfill expected). Long ladder canary17@24k -&gt; canary24@32k -&gt; canary30@32-36k; context Gn/turn is the lever.</p></div>
   <div class="card section"><h2>RPC pool (30-min benchmark)</h2>
   <p class="muted">Chosen: <b>${esc(rpc.chosen_host||"pending first benchmark")}</b>${rpc.benchmark_ts?" · "+new Date(rpc.benchmark_ts*1000).toLocaleTimeString():""}</p>
   <table><tr><th>Host</th><th>Median</th><th>Height</th><th>OK</th></tr>

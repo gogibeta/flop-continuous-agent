@@ -9,7 +9,10 @@
   `state/session_open_mode` = `sdk`), `run-session-sdk-multi.mjs`
   (multi-turn DEFAULT every agent: scaled `ChannelSession.chatTurn`
   turns on one signed-offer channel — starter/dip 3, bootstrap 4,
-  funded 8, funded long 48-102 canary-gated;
+  funded 8, regime-B long 17-30 canary ladder
+  (canary17@24k -> canary24@32k -> canary30@32-36k, 14B
+  primary/32B opportunistic, duration3600/maxTurns>=64/
+  minEscrow<=1.6/cap>=1000-if-known, escrow 1.6 funded/1.0 low);
   `state/multi_turn_mode` missing/`on` = scaled multi,
   `canaryN|onN` explicit, `off` = emergency rollback only;
   friends/low under CLI guards escrow<=2.5/fee<=1.0/48x bridge),

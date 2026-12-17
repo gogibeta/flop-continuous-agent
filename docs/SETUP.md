@@ -62,6 +62,14 @@ Dry test without touching a live system:
   first settled session (miner receives >=0.425, escrow >=0.5)
   unlocks refill `max(10, 2x settled)`, cap 1000/day, 24h cooldown.
   Queue-busy/429 responses are normal; nonce rules are handled.
+- Regime-B long mode (explicit flag only, never default):
+  `echo canary17 > <agent>/state/multi_turn_mode` after attempt
+  reset, then canary24, then canary30 (history 24k/32k/36k);
+  14B primary/32B opportunistic signed offer duration3600/
+  maxTurns>=64/minEscrow<=1.6/capGflops>=1000-if-known, escrow
+  1.6 funded / 1.0 low, attempts 24/day. Full `on30` only after
+  canary30 proof. Rollback: `echo on > .../multi_turn_mode`
+  (scaled short multi) or `echo off > ...` (single).
 - Fees: spends refuse at >=49x multiplier / fee >1.0 (CLI path)
   or above the per-agent SDK ceiling / fee gate (funded SDK
   path; defaults 85x/1.0, live funded 100x/1.25) without burning

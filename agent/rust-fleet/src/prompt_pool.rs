@@ -319,13 +319,41 @@ pub fn render_followup_with_excerpt(followup_idx: usize, initial_idx: usize, pri
 }
 
 /// All prompts for one session: initial + (turns-1) rendered
-/// follow-ups. turns is clamped to 1..=102 (long research channels 48-102) by the caller/guard (long multi-turn, deadline-stopped in bridge);
+/// follow-ups. turns is clamped to 1..=30 (regime-B long ladder 17/24/30) by the caller/guard (deadline/latency/tariff-stopped in bridge);
 /// here 0 behaves as 1.
 pub fn session_prompts(initial_idx: usize, turns: usize, agent_num: usize, attempt_seq: usize) -> Vec<String> {
-    let turns = turns.clamp(1, 102);
+    let turns = turns.clamp(1, 30);
     let mut out = vec![PROMPT_POOL[initial_idx % PROMPT_POOL.len()].to_string()];
+    // Regime-B long (17-30 turns): templates repeat after 12, so
+    // turns 13+ carry a distinct research angle each — follow-ups
+    // stay unique, build on the retained history, never verbatim.
+    const LONG_ANGLES: [&str; 18] = [
+        "Now isolate the single assumption your whole argument most depends on, state what evidence would falsify it, and re-derive your main conclusion without it.",
+        "Next, quantify the second-order effects: who gains, who loses, and what behaviour changes once everyone adapts to your recommendation.",
+        "Now stress-test against an adversary who has read your previous answers and optimises specifically to break the mechanism you proposed.",
+        "Next, compare your approach with the strongest historical analogue you have not yet used, and explain where the analogy misleads.",
+        "Now design the measurement plan: exact metrics, sampling cadence, and thresholds that would tell an operator within one week whether this is working.",
+        "Next, work through the failure cascade step by step: first failure, detection lag, blast radius, and the cheapest circuit-breaker at each step.",
+        "Now re-examine costs you treated as fixed: which become variable at 10x scale, and how does that reorder your priorities?",
+        "Next, take the perspective of the smallest participant with the least resources and rewrite the plan so it still works for them.",
+        "Now identify every place your argument relies on trust, reputation, or goodwill, and replace one of them with a verifiable mechanism.",
+        "Next, produce the decision tree an operator faces in the first 24 hours, with the information available at each branch and the cost of waiting.",
+        "Now challenge your own numbers: recompute the key figure with pessimistic inputs and state how much margin remains.",
+        "Next, explore the interaction with regulation and liability: which rule, if enforced strictly, changes the design most?",
+        "Now synthesise everything so far into a ranked implementation sequence, justifying why each step must precede the next.",
+        "Next, write the pre-mortem: it is one year later and this failed publicly; reconstruct the three most plausible causes from today's evidence.",
+        "Now examine timing and sequencing risk: what must be true about the external environment, and what is the plan if it arrives late or early?",
+        "Next, find the hidden coupling between two parts of your design that you treated as independent, and analyse the joint failure mode.",
+        "Now produce the final operator checklist with pass/fail criteria for each item, then audit your own checklist for gaps.",
+        "Finally, state the strongest remaining objection to your whole position in its most persuasive form, answer it, and name what would change your mind.",
+    ];
     for turn in 1..turns {
-        out.push(render_followup(followup_idx(initial_idx, turn, agent_num, attempt_seq), initial_idx));
+        let mut p = render_followup(followup_idx(initial_idx, turn, agent_num, attempt_seq), initial_idx);
+        if turn > 12 {
+            p.push_str("\n\n");
+            p.push_str(LONG_ANGLES[(turn - 13) % LONG_ANGLES.len()]);
+        }
+        out.push(p);
     }
     out
 }
@@ -434,6 +462,12 @@ mod prompt_pool_tests {
         assert_eq!(three.len(), 3);
         assert!(three[1].contains(PROMPT_TOPICS[3]) && three[2].contains(PROMPT_TOPICS[3]));
         assert!(session_prompt_tokens(3, 3, 1, 0) > session_prompt_tokens(3, 1, 1, 0) * 2.0);
+        // Regime-B long: 30 unique follow-ups (24 templates cycle
+        // with turn-numbered research angles, never verbatim repeats).
+        let long = session_prompts(3, 30, 1, 0);
+        assert_eq!(long.len(), 30);
+        let mut uniq = long.clone(); uniq.sort(); uniq.dedup();
+        assert_eq!(uniq.len(), 30, "long follow-ups must be unique");
         let long = (0..500).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
         let r = render_followup_with_excerpt(0, 0, &long);
         assert!(r.contains("w0") && r.contains("w499") && !r.contains("w300"));

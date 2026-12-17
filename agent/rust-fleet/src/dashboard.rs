@@ -153,6 +153,8 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
                 // Multi-turn default all agents (17 Dec user order).
                 a["multi_turn_mode"] = json!(read_trim(&base.join("state/multi_turn_mode")));
                 a["multi_turn_default"] = json!(read_trim(&base.join("state/multi_turn_default")));
+                // Regime-B long ladder state (17-30 explicit only).
+                a["regime_b_long"] = json!("ladder canary17@24k -> canary24@32k -> canary30@32-36k; 14B primary/32B opportunistic; escrow 1.6 funded/1.0 low; on30 only after canary30 proof");
                 a["refill_unlocked"] = json!(st.get("mintfleet_refill_unlocked").and_then(|v| v.as_str()).unwrap_or("unknown"));
                 a["fee_mult"] = json!(read_trim(&base.join("state/fee_multiplier_normalized")).parse::<f64>().ok());
                 a["fee_flop"] = json!(read_trim(&base.join("state/fee_estimate")).parse::<f64>().ok());

@@ -6,7 +6,11 @@ so 24 attempts/day are distinct, parallel slots differ, agents differ, pattern r
 Follow-ups: `followup_idx` rotates 6 kinds (critique/expand/examples/edge/synthesis/applied) x 4 variants;
 `render_followup` substitutes `{topic}`. Multi-turn bridge sends full message history each turn;
 `render_followup_with_excerpt` is the stateless fallback (topic + first-250/last-100-word excerpt).
-Limits unchanged: max_tokens 1536/turn, duration 600-1200s, prompts via env only (PROMPT/PROMPTS_JSON), never argv.
+Limits: max_tokens 1024-1536/turn (daemon sends 1536), short duration 600-1200s,
+regime-B long 17-30 turns on a 3600s channel, prompts via env only (PROMPT/PROMPTS_JSON), never argv.
+Long ladder: canary17@24k history -> canary24@32k -> canary30@32-36k; follow-ups are unique
+(24 templates + 18 distinct long research angles for turns 13+, never verbatim repeats) and build
+on retained history — context Gn/turn (1.0-1.8M on 14B) is the regime-B lever (voucher=Gn*2e-8).
 Input prompts 145-206 words, requested outputs 900-1200 words (fits 1536 tokens, no routine truncation).
 
 ## Research prompt generator (automated, pool = fallback)
