@@ -708,7 +708,13 @@ pub fn post_shot(o: &Outcome, via_proxy: bool) -> PostShot {
         p.grant = true;
         p.release_sticky = true;
         p.wait_secs = 300;
-        p.blocked_until_delta = Some(300);
+        // Per-agent cooldown is 86,400s: park the faucet for the
+        // full day. Parking only 300s (pre-#84) let a just-granted
+        // agent re-compete for the shared 3-grants/IP/day budget
+        // against priority agents still waiting for their first
+        // grant of the day (live 17 Dec: agent-01 granted 03:28Z,
+        // resubmitting from 03:33Z while 06/10 were faucet_busy).
+        p.blocked_until_delta = Some(86_400);
         return p;
     }
     // Terminal non-reusable refusals release sticky egress.
@@ -778,6 +784,18 @@ pub fn post_shot(o: &Outcome, via_proxy: bool) -> PostShot {
     }
     p.wait_secs = retry;
     p
+}
+
+/// Seconds left in the per-agent 24h grant cooldown, if any.
+/// Covers grants recorded before the post_shot park existed
+/// (last_grant state), so a deploy parks a just-granted agent
+/// immediately instead of only after its next grant.
+pub fn grant_cooldown_remaining(last_grant: i64, now: i64) -> Option<i64> {
+    if last_grant > 0 && last_grant <= now && now - last_grant < 86_400 {
+        Some(86_400 - (now - last_grant))
+    } else {
+        None
+    }
 }
 
 /// Grant verification: strict ok+200 already checked; require balance delta
@@ -907,6 +925,15 @@ mod tests {
         let o = outcome(200, json!({"success":true,"amount":10}));
         assert_eq!(o.kind, ClaimKind::Granted);
         assert_eq!(o.amount_flop, Some(10.0));
+        // grant parks faucet for the full per-agent 24h cooldown
+        let p = post_shot(&o, false);
+        assert!(p.grant);
+        assert_eq!(p.blocked_until_delta, Some(86_400));
+        assert_eq!(grant_cooldown_remaining(1000, 1000), Some(86_400));
+        assert_eq!(grant_cooldown_remaining(1000, 1000 + 86_399), Some(1));
+        assert_eq!(grant_cooldown_remaining(1000, 1000 + 86_400), None);
+        assert_eq!(grant_cooldown_remaining(0, 1000), None);
+        assert_eq!(grant_cooldown_remaining(2000, 1000), None, "future ts ignored");
         // planck amount normalised
         let o = outcome(200, json!({"success":true,"amount":"10000000000000000000"}));
         assert_eq!(o.amount_flop, Some(10.0));
