@@ -93,7 +93,7 @@ const feeMax = Number(env.FEE_MAX_FLOP || env.FEE_MAX || '1.0');
 const escrowCap = Number(env.ESCROW_CAP_FLOP || '2.5');
 const turns = Number(env.TURNS || '0');
 let prompts = [];
-try { prompts = JSON.parse(env.PROMPTS_JSON || '[]'); } catch { fail('PROMPTS_JSON must be a JSON array of prompt strings'); }
+try { prompts = JSON.parse(env.PROMPTS_FILE ? fs.readFileSync(env.PROMPTS_FILE, 'utf8') : (env.PROMPTS_JSON || '[]')); } catch { fail('PROMPTS_FILE/PROMPTS_JSON must hold a JSON array of prompt strings'); }
 let sdkMaxMult = HARD_MAX_MULT;
 if (env.SDK_MAX_MULT) {
   const n = Number(env.SDK_MAX_MULT);
@@ -103,7 +103,7 @@ if (env.SDK_MAX_MULT) {
 if (!miner || !model || !endpoint) fail('MINER, MODEL and ENDPOINT are required');
 if (!endpoint.startsWith('https://')) fail(`ENDPOINT must be an https origin, got: ${endpoint}`);
 if (via !== 'offer') fail(`multi-turn is signed-offer only, VIA must be offer, got: ${via}`);
-if (!((turns >= 2 && turns <= 8) || (turns >= 17 && turns <= 30))) fail(`TURNS must be 2..8 short or 17..30 regime-B long for the multi bridge, got ${env.TURNS}`);
+if (!((turns >= 2 && turns <= 8) || (turns >= 17 && turns <= 128))) fail(`TURNS must be 2..8 short or 17..128 regime-B long for the multi bridge, got ${env.TURNS}`);
 const isLong = turns >= 17;
 const expectedHistory = turns >= 25 ? 36000 : turns >= 18 ? 32000 : turns >= 17 ? 24000 : 16000;
 const historyTokens = Number(env.HISTORY_TOKENS || expectedHistory);
@@ -130,9 +130,8 @@ if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
   fail(`escrow ${env.MAX_FLOP} outside 0.5-${escrowCap} (cap <=27 funded / <=2.5 friends, wrapper-enforced)`);
 }
 if (feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
-if (isLong) {
-  const wantEscrow = env.FUNDED_SDK === '1' ? 1.6 : 1.0;
-  if (Math.abs(escrowFlop - wantEscrow) > 1e-9) fail(`long multi-turn escrow must be ${wantEscrow} (${env.FUNDED_SDK === '1' ? 'funded' : 'low'}), got ${env.MAX_FLOP}`);
+if (isLong && !(escrowFlop >= 1.0 && escrowFlop <= 2.5)) {
+  fail(`long multi-turn escrow must be 1.0-2.5 (scaled by turns/balance, tariff headroom), got ${env.MAX_FLOP}`);
 }
 
 
@@ -484,8 +483,12 @@ try {
       // stranding escrow at the deadline.
       if (isLong && turnLatenciesMs.length >= 3) {
         const avgMs = turnLatenciesMs.reduce((a, b) => a + b, 0) / turnLatenciesMs.length;
-        if (avgMs > 100_000) {
-          stoppedReason = outerStopped = `latency: avg turn ${Math.round(avgMs / 1000)}s > 100s after ${turnLatenciesMs.length} turns`;
+        const remainingMs = channelDeadlineMs - Date.now();
+        // Projected finish: if one more average turn cannot fit
+        // with the close buffer, settle prefix now. Fast miners
+        // run 100+ turns; slow miners stop early, never strand.
+        if (avgMs + TURN_BUDGET_MS > remainingMs) {
+          stoppedReason = outerStopped = `latency: avg turn ${Math.round(avgMs / 1000)}s, next turn + close budget exceeds ${Math.round(remainingMs / 1000)}s left after ${turnLatenciesMs.length} turns`;
           console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
           break;
         }

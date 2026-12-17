@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Guards {
-    pub max_attempts_per_day: u32, // 24
+    pub max_attempts_per_day: u32, // default 24; per-agent override <=200 all agents (17 Dec user override; fee-loss/breaker/balance guards bind)
     pub escrow_cap: f64,           // fleet default 2.5; per-agent override <=27.0 (funded SDK only effective >2.5, user 17 Dec Joey-scale)
     pub reserve: f64,              // 1.2 (effective 0.05 while balance < 3)
     pub bootstrap_reserve: f64,    // 0.05
@@ -147,9 +147,9 @@ impl Guards {
     }
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();
-        if self.max_attempts_per_day == 0 || self.max_attempts_per_day > 24 {
+        if self.max_attempts_per_day == 0 || self.max_attempts_per_day > 200 {
             errs.push(format!(
-                "max_attempts_per_day {} outside 1..=24 (user-approved cap)",
+                "max_attempts_per_day {} outside 1..=200 (user-approved cap; other guards bind)",
                 self.max_attempts_per_day
             ));
         }
@@ -211,6 +211,11 @@ pub struct AgentConfig {
     /// default 1). Effective >1 ONLY on funded-sdk path with
     /// funded_sdk_approved; friends/bootstrap/CLI always 1.
     pub max_parallel: usize,
+    /// MAX_SPENDS_PER_DAY in own run-loop.sh only. Default 24;
+    /// live fleet set 200 all agents (17 Dec 2026 user override:
+    /// many sessions now; fee-loss pause, regime breaker,
+    /// balance/reserve/fee gates still bind every attempt).
+    pub max_attempts_per_day: u32,
     pub env: BTreeMap<String, String>,
 }
 impl AgentConfig {
@@ -271,6 +276,7 @@ impl FleetConfig {
     /// directly) so agent-01/06 at 5.0 never raise friends' 2.5.
     pub fn guards_for(&self, agent: &AgentConfig) -> Guards {
         let mut g = self.guards.clone();
+        g.max_attempts_per_day = agent.max_attempts_per_day;
         g.escrow_cap = agent.escrow_cap;
         g.sdk_fee_max = agent.sdk_fee_max;
         g.sdk_ceiling_mult_refuse = agent.sdk_ceiling_mult;
@@ -384,6 +390,11 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
         .get("FUNDED_SDK_APPROVED")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
+    let max_attempts_per_day = run_loop_env
+        .get("MAX_SPENDS_PER_DAY")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|v| *v >= 1 && *v <= 200)
+        .unwrap_or(24);
     let max_parallel = run_loop_env
         .get("MAX_PARALLEL_SESSIONS")
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -397,7 +408,8 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
     // caps had the same shape and were already read pre-merge.
     // Protected keys are restored from run-loop (or removed) after
     // the merge so agent.env can never carry a leaked value.
-    const PROTECTED: [&str; 6] = [
+    const PROTECTED: [&str; 7] = [
+        "MAX_SPENDS_PER_DAY",
         "FLOP_SESSION_MODE",
         "FUNDED_SDK_APPROVED",
         "SPEND_MAX_ESCROW_FLOP",
@@ -479,6 +491,7 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
         sdk_ceiling_mult,
         funded_sdk_approved,
         max_parallel,
+        max_attempts_per_day,
         env,
     }
 }
@@ -664,8 +677,9 @@ mod tests {
         for (num, cap) in [(1u32, "27.0"), (2, "2.5"), (6, "27"), (7, "99")] {
             let dir = FleetConfig::agent_dir(&root, num);
             std::fs::create_dir_all(&dir).unwrap();
+            let att = if num == 1 { "export MAX_SPENDS_PER_DAY=200\n" } else if num == 6 { "export MAX_SPENDS_PER_DAY=200\n" } else { "" };
             let sdk = if num == 1 || num == 6 { "export SDK_FEE_MAX_FLOP=1.25\nexport SDK_MAX_MULT=100\nexport MAX_PARALLEL_SESSIONS=3\n" } else if num == 7 { "export SDK_FEE_MAX_FLOP=9\nexport SDK_MAX_MULT=101\n" } else { "" };
-            std::fs::write(dir.join("run-loop.sh"), format!("export SPEND_MAX_ESCROW_FLOP={}\n{}", cap, sdk)).unwrap();
+            std::fs::write(dir.join("run-loop.sh"), format!("export SPEND_MAX_ESCROW_FLOP={}\n{}{}", cap, att, sdk)).unwrap();
         }
         // Process env trying to set 5 fleet-wide must be ignored for caps.
         let mut proc = BTreeMap::new();
@@ -673,7 +687,11 @@ mod tests {
         proc.insert("SDK_FEE_MAX_FLOP".to_string(), "1.25".to_string());
         proc.insert("SDK_MAX_MULT".to_string(), "100".to_string());
         proc.insert("MAX_PARALLEL_SESSIONS".to_string(), "3".to_string());
+        proc.insert("MAX_SPENDS_PER_DAY".to_string(), "200".to_string());
         assert_eq!(discover_agent(&root, 1, &proc).escrow_cap, 27.0);
+        assert_eq!(discover_agent(&root, 1, &proc).max_attempts_per_day, 200, "agent-01 user cap 200");
+        assert_eq!(discover_agent(&root, 6, &proc).max_attempts_per_day, 200, "friend cap 200 by user override, other guards bind");
+        assert_eq!(discover_agent(&root, 2, &proc).max_attempts_per_day, 24, "process env cannot raise friend");
         assert_eq!(discover_agent(&root, 2, &proc).escrow_cap, 2.5);
         assert_eq!(discover_agent(&root, 6, &proc).escrow_cap, 27.0);
         assert_eq!(discover_agent(&root, 7, &proc).escrow_cap, 2.5, "out-of-range falls back");
@@ -728,6 +746,7 @@ mod tests {
             sdk_ceiling_mult: 85.0,
             funded_sdk_approved: false,
             max_parallel: 1,
+            max_attempts_per_day: 24,
             env: BTreeMap::new(),
         };
         let c = FleetConfig {

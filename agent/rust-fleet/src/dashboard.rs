@@ -149,7 +149,7 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
                 a["attempts_today"] = json!(if read_trim(&base.join("state/last_spend_date")) == today {
                     read_trim(&base.join("state/spend_count_today")).parse::<u32>().unwrap_or(0)
                 } else { 0 });
-                a["attempts_max"] = json!(24);
+                a["attempts_max"] = json!(crate::config::discover_agent(root, n, &env).max_attempts_per_day);
                 // Multi-turn default all agents (17 Dec user order).
                 a["multi_turn_mode"] = json!(read_trim(&base.join("state/multi_turn_mode")));
                 a["multi_turn_default"] = json!(read_trim(&base.join("state/multi_turn_default")));

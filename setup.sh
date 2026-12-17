@@ -164,6 +164,13 @@ for N in $(seq 1 "$AGENT_COUNT"); do
   eval "APPROVED_IN=\${AGENT_${NN}_FUNDED_SDK_APPROVED:-}"
   AGENT_APPROVED="${APPROVED_IN:-0}"
   case "$AGENT_APPROVED" in 0|1) ;; *) die "AGENT_${NN}_FUNDED_SDK_APPROVED must be 0 or 1, got $AGENT_APPROVED";; esac
+  # Attempts/day: default 24; override up to 200 all agents
+  # (user override 17 Dec 2026; fee-loss/breaker/balance bind).
+  eval "ATT_IN=\${AGENT_${NN}_MAX_SPENDS_PER_DAY:-}"
+  AGENT_ATTEMPTS="${ATT_IN:-${MAX_SPENDS_PER_DAY:-24}}"
+  ATT_MAX=200
+  python3 -c "import sys; v=int(sys.argv[1]); sys.exit(0 if 1 <= v <= int(sys.argv[2]) else 1)" "$AGENT_ATTEMPTS" "$ATT_MAX" \
+    || die "AGENT_${NN}_MAX_SPENDS_PER_DAY must be 1-$ATT_MAX, got $AGENT_ATTEMPTS"
   eval "PAR_IN=\${AGENT_${NN}_MAX_PARALLEL_SESSIONS:-}"
   AGENT_PAR="${PAR_IN:-1}"
   case "$AGENT_PAR" in 1|2|3) ;; *) die "AGENT_${NN}_MAX_PARALLEL_SESSIONS must be 1-3, got $AGENT_PAR";; esac
@@ -265,7 +272,7 @@ export KEYSTORE=$KS
 export PASSWORD_FILE=$PW_FILE
 export CLI=$A1/cli/node_modules/.bin/flop
 export CONFIRM_SPEND=${CONFIRM_SPEND:-yes}
-export MAX_SPENDS_PER_DAY=${MAX_SPENDS_PER_DAY:-24}
+export MAX_SPENDS_PER_DAY=$AGENT_ATTEMPTS
 export SPEND_MAX_ESCROW_FLOP=$AGENT_CAP
 export MIN_FREE_RESERVE_FLOP=${MIN_FREE_RESERVE_FLOP:-1.2}
 export FEE_MAX_FLOP=${FEE_MAX_FLOP:-1.0}
