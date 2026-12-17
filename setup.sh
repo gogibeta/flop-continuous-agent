@@ -235,6 +235,11 @@ for N in $(seq 1 "$AGENT_COUNT"); do
   [ -f "$D/state/faucet_native_mode" ] || echo native > "$D/state/faucet_native_mode"
   [ -f "$D/state/reclaim_native_mode" ] || echo shadow > "$D/state/reclaim_native_mode"
   [ -f "$D/state/session_open_mode" ] || echo cli > "$D/state/session_open_mode"
+  # Multi-turn DEFAULT every agent (user order 17 Dec 2026):
+  # scaled short multi by mode/balance; long 48-102 funded-sdk
+  # canary-gated only; off = emergency rollback. Existing flag
+  # (e.g. canary2) is never overwritten by setup re-runs.
+  [ -f "$D/state/multi_turn_mode" ] || echo on > "$D/state/multi_turn_mode"
   touch "$D/state/low_balance_enabled"  # bootstrap path; inert once refill unlocks
   # Onboarding (17 Dec 2026): a FRESH generated wallet (never an
   # imported/existing one) starts onboarding_stage=starter — first

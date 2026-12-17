@@ -55,10 +55,15 @@ VIA="${VIA:-offer}"
 # sets this per agent from state/session_open_mode; default cli.
 SESSION_OPEN_MODE="${SESSION_OPEN_MODE:-cli}"
 SDK_BRIDGE="${SDK_BRIDGE:-$FLOP_DIR/run-session-sdk.mjs}"
-# Multi-turn (17 Dec 2026): TURNS=2-3 + sdk mode + via=offer uses
-# run-session-sdk-multi.mjs (ChannelSession.chatTurn loop, signed
-# offer maxTurns>=TURNS). TURNS=1/absent = single-turn bridge
-# (rollback). Prompts travel via PROMPTS_JSON env only, never argv.
+# Multi-turn DEFAULT all agents (user order 17 Dec 2026):
+# daemon wants scaled multi every session (starter/dip 3,
+# bootstrap 4, funded 8, funded long 48-102 canary-gated);
+# TURNS>1 + sdk mode + via=offer uses run-session-sdk-multi.mjs.
+# Friends/low multi runs under CLI guards via FUNDED_SDK=0
+# (escrow<=2.5, fee<=1.0, SDK_MAX_MULT=48; daemon refuses >=49x).
+# TURNS=1 = logged single fallback (force maxTurns=1 / offer
+# maxTurns<2 / duration) or explicit off rollback only.
+# Prompts travel via PROMPTS_JSON env only, never argv.
 # Research prompt generator (17 Dec 2026): HMS_API_KEY /
 # HMS_BASE_URL / HMS_MODEL / PROMPT_GEN / PROMPT_TOPIC reach the
 # multi bridge through the inherited exported environment ONLY.
@@ -155,7 +160,7 @@ PYEOF
 [ -n "${PROMPT:-}" ]   || fail "PROMPT is required (a real job, not a fake loop)"
 case "$TURNS" in 1|2|3|4|5|6|7|8|48|49|50|51|52|53|54|55|56|57|58|59|60|61|62|63|64|65|66|67|68|69|70|71|72|73|74|75|76|77|78|79|80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|96|97|98|99|100|101|102) ;; *) fail "TURNS must be 1..8 or 48..102, got: $TURNS" ;; esac
 if [ "$TURNS" != "1" ]; then
-  [ "$SESSION_OPEN_MODE" = "sdk" ] || fail "multi-turn (TURNS=$TURNS) is funded-sdk only"
+  [ "$SESSION_OPEN_MODE" = "sdk" ] || fail "multi-turn (TURNS=$TURNS) requires sdk bridge mode"
   [ "$VIA" = "offer" ] || fail "multi-turn (TURNS=$TURNS) is signed-offer only (force is maxTurns=1)"
   [ -n "${PROMPTS_JSON:-}" ] || fail "multi-turn requires PROMPTS_JSON (env only)"
   SDK_BRIDGE="$SDK_MULTI_BRIDGE"
@@ -176,23 +181,28 @@ case "$VIA" in
   *) fail "VIA must be offer or force, got: $VIA" ;;
 esac
 # Escrow/fee caps: per-agent (daemon passes ESCROW_CAP_FLOP /
-# FEE_MAX_FLOP / SDK_MAX_MULT). Above fleet defaults (escrow 2.5,
-# fee 1.0) is honoured ONLY in sdk mode (funded agent-01/06,
-# user-approved 17 Dec 2026: escrow ceiling 27 (adaptive sizing), fee 1.25, ceiling
-# 100x); cli mode hard-caps escrow 2.5 / fee 1.0 so a friend can
-# never inherit funded caps by config copy-paste.
-python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-85}" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, duration 600-1200, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-85})"
+# FEE_MAX_FLOP / SDK_MAX_MULT / FUNDED_SDK). Above fleet
+# defaults (escrow 2.5, fee 1.0, ceiling 48x bridge) honoured
+# ONLY when FUNDED_SDK=1 (funded agent-01/06 user-approved:
+# ceiling 27, fee 1.25, 100x, long duration 3600). Multi-turn
+# bridge use by friends/low (FUNDED_SDK=0) hard-caps escrow
+# 2.5 / fee 1.0 / mult 48 / duration 1200 — no funded caps by
+# copy-paste or by bridge choice.
+FUNDED_SDK="${FUNDED_SDK:-0}"
+python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-48}" "$FUNDED_SDK" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-48}, funded_sdk $FUNDED_SDK)"
 import sys
 esc, fee, fee_max, cap, duration = map(float, sys.argv[1:6])
 sdk = sys.argv[6] == "sdk"
-hard_cap = 27.0 if sdk else 2.5
-hard_fee = 1.25 if sdk else 1.0
+funded = sys.argv[8] == "1"
+hard_cap = 27.0 if funded else 2.5
+hard_fee = 1.25 if funded else 1.0
+hard_mult = 100 if funded else 48
 try:
     sdk_mult = float(sys.argv[7])
 except ValueError:
     sdk_mult = -1
 ok = (0.5 <= esc <= cap <= hard_cap and 0 < fee <= fee_max <= hard_fee
-      and 600 <= duration <= (3600 if sdk else 1200) and (not sdk or 0 < sdk_mult <= 100))
+      and 600 <= duration <= (3600 if funded else 1200) and (not sdk or 0 < sdk_mult <= hard_mult))
 sys.exit(0 if ok else 1)
 PY
 
@@ -213,7 +223,7 @@ if [ "$SESSION_OPEN_MODE" = "sdk" ]; then
         "MAX_FLOP=$MAX_FLOP" "VIA=$VIA" "RPC=$RPC"
         "MAX_DURATION=$MAX_DURATION" "MAX_TOKENS=$MAX_TOKENS"
         "FEE_ESTIMATE=$FEE_ESTIMATE" "FEE_MAX_FLOP=$FEE_MAX"
-        "ESCROW_CAP_FLOP=$ESCROW_CAP_FLOP" "SDK_MAX_MULT=${SDK_MAX_MULT:-85}"
+        "ESCROW_CAP_FLOP=$ESCROW_CAP_FLOP" "SDK_MAX_MULT=${SDK_MAX_MULT:-48}" "FUNDED_SDK=${FUNDED_SDK:-0}"
         "TURNS=$TURNS"
     node "$SDK_BRIDGE"
   )

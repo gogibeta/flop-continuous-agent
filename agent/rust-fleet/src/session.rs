@@ -21,7 +21,9 @@ pub struct SessionRequest {
     pub rpc: String, // live-pick may supply its own RPC for force
     pub prompt: String, // first turn (compat)
     pub prompts: Vec<String>, // all turns, env-only to bridge (never argv)
-    pub turns: usize, // 1 single; 2-3 multi-turn funded-sdk signed-offer only
+    pub turns: usize, // effective turns: multi-turn default all agents; 1 only logged fallback/off
+    pub wanted_turns: usize, // turns wanted before offer/duration/force downgrade
+    pub single_fallback_reason: String, // "" if multi; else why single (force_maxTurns1/offer_max_turns/duration/off)
     pub prompt_idx: usize,
     pub sdk_path: bool, // funded SDK-direct open (per-agent ceiling <=100x) vs official CLI (49x gate)
     pub sizing_reason: String, // adaptive escrow audit trail (guards::adaptive_escrow)

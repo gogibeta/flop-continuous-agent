@@ -150,6 +150,9 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
                     read_trim(&base.join("state/spend_count_today")).parse::<u32>().unwrap_or(0)
                 } else { 0 });
                 a["attempts_max"] = json!(24);
+                // Multi-turn default all agents (17 Dec user order).
+                a["multi_turn_mode"] = json!(read_trim(&base.join("state/multi_turn_mode")));
+                a["multi_turn_default"] = json!(read_trim(&base.join("state/multi_turn_default")));
                 a["refill_unlocked"] = json!(st.get("mintfleet_refill_unlocked").and_then(|v| v.as_str()).unwrap_or("unknown"));
                 a["fee_mult"] = json!(read_trim(&base.join("state/fee_multiplier_normalized")).parse::<f64>().ok());
                 a["fee_flop"] = json!(read_trim(&base.join("state/fee_estimate")).parse::<f64>().ok());
