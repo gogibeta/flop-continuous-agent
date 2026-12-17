@@ -9,7 +9,7 @@ never grants SDK. Fresh generated wallets: onboarding_stage=starter,
 bootstrap-sized first session until first settle. Keep stuck wallets:
 never delete/replace a wallet/keystore; starter grant is first-time
 zero-balance only; replacement archive-only with written FLOP Labs OK
-+ owner consent. Guards: 24 attempts/day, CLI escrow<=2.5 fee<=1.0
++ owner consent. Guards: 24 attempts/day default (live override 200, fee-loss/breaker bind), CLI escrow<=2.5 fee<=1.0
 refuse >=49x, reserve 1.2 timeout-scaled, adaptive escrow sizing.
 Research prompt generator (multi-turn only, optional): HMS_API_KEY in
 .env enables agent/bridges/prompt-gen.mjs (free OpenAI-compatible API,

@@ -158,11 +158,11 @@ PYEOF
 [ -n "${ENDPOINT:-}" ] || fail "ENDPOINT is required (https origin from the offer)"
 [ -n "${MAX_FLOP:-}" ] || fail "MAX_FLOP is required (escrow in FLOP; escrow = spend)"
 [ -n "${PROMPT:-}" ]   || fail "PROMPT is required (a real job, not a fake loop)"
-case "$TURNS" in 1|2|3|4|5|6|7|8|17|18|19|20|21|22|23|24|25|26|27|28|29|30) ;; *) fail "TURNS must be 1..8 short or 17..30 regime-B long, got: $TURNS" ;; esac
+case "$TURNS" in 1|2|3|4|5|6|7|8) ;; *) if [ "$TURNS" -ge 17 ] 2>/dev/null && [ "$TURNS" -le 128 ]; then :; else fail "TURNS must be 1..8 short or 17..128 regime-B long, got: $TURNS"; fi ;; esac
 if [ "$TURNS" != "1" ]; then
   [ "$SESSION_OPEN_MODE" = "sdk" ] || fail "multi-turn (TURNS=$TURNS) requires sdk bridge mode"
   [ "$VIA" = "offer" ] || fail "multi-turn (TURNS=$TURNS) is signed-offer only (force is maxTurns=1)"
-  [ -n "${PROMPTS_JSON:-}" ] || fail "multi-turn requires PROMPTS_JSON (env only)"
+  [ -n "${PROMPTS_JSON:-}" ] || [ -n "${PROMPTS_FILE:-}" ] || fail "multi-turn requires PROMPTS_FILE or PROMPTS_JSON"
   SDK_BRIDGE="$SDK_MULTI_BRIDGE"
 fi
 case "$SESSION_OPEN_MODE" in
@@ -203,9 +203,9 @@ try:
     sdk_mult = float(sys.argv[7])
 except ValueError:
     sdk_mult = -1
-long_mode = 17 <= turns <= 30
+long_mode = 17 <= turns <= 128
 # Long escrow band is exact: 1.6 funded / 1.0 low; long duration 3600.
-long_ok = (not long_mode) or (duration == 3600 and abs(esc - (1.6 if funded else 1.0)) < 1e-9)
+long_ok = (not long_mode) or (duration == 3600 and 1.0 <= esc <= 2.5)
 max_duration = 3600 if (funded or long_mode) else 1200
 ok = (0.5 <= esc <= cap <= hard_cap and 0 < fee <= fee_max <= hard_fee
       and 600 <= duration <= max_duration and long_ok

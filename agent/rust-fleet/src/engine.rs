@@ -1102,7 +1102,7 @@ impl Engine {
                 return true;
             }
         }
-        if st.attempts(now).exhausted(&self.cfg.guards) {
+        if st.attempts(now).exhausted(&self.cfg.guards_for(&st.cfg)) {
             return true;
         }
         let balance = match st.balance() {
@@ -1718,7 +1718,7 @@ impl Engine {
             let sizing = ctx.escrow_sizing(g, choice.min_escrow, live_min, "qwen/qwen3-14b", None);
             // Regime-B long: fixed escrow band (1.6 funded / 1.0
             // low), tariff guard in bridge stops turns payable>escrow.
-            let escrow = if is_long_turns(ctx.turns) { long_escrow(ctx.sdk_path) } else { sizing.escrow };
+            let escrow = if is_long_turns(ctx.turns) { long_escrow_for(ctx.turns, ctx.sdk_path, ctx.balance, ctx.fee, ctx.reserve) } else { sizing.escrow };
             if sizing.excessive_live_min && !is_long_turns(ctx.turns) {
                 st.log("INFO", &format!("spend: catalog miner {} skipped — regime-B live_min={} exceeds cap, no attempt burned", miner, live_min), ctx.now);
                 continue;
@@ -1977,7 +1977,7 @@ impl Engine {
             // Regime-B long escrow: 1.6 funded / 1.0 low (bridge
             // tariff guard cumulativeGn*2e-8*1.025<=escrow stops
             // turns; top replicable 30 turns settled at 0.813).
-            let escrow = if is_long_turns(ctx.turns) { long_escrow(ctx.sdk_path) } else { sizing.escrow };
+            let escrow = if is_long_turns(ctx.turns) { long_escrow_for(ctx.turns, ctx.sdk_path, ctx.balance, ctx.fee, ctx.reserve) } else { sizing.escrow };
             if sizing.excessive_live_min && !is_long_turns(ctx.turns) {
                 st.log("INFO", &format!("spend: offer miner {} skipped — regime-B live_min={} exceeds cap, no attempt burned", cand.miner, live_min), ctx.now);
                 continue;
@@ -2039,7 +2039,7 @@ impl Engine {
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
                 sizing_reason: if is_long_turns(ctx.turns) { format!("regimeB-long[turns={} ctx={} escrow={} cap_gflops={:?}]", ctx.turns, long_context_tokens(ctx.turns), escrow, cand.cap_gflops) } else { sizing.reason.clone() },
-                context_tokens: long_context_tokens(ctx.turns),
+                context_tokens: if cand.model_slug.contains("32b") { 12_000 } else { long_context_tokens(ctx.turns) },
                 cap_gflops: cand.cap_gflops,
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
@@ -2247,7 +2247,12 @@ impl Engine {
         env.insert("TURNS".into(), req.turns.to_string());
         env.insert("HISTORY_TOKENS".into(), req.context_tokens.to_string());
         if req.turns > 1 {
-            env.insert("PROMPTS_JSON".into(), serde_json::to_string(&req.prompts).unwrap_or_else(|_| "[]".into()));
+            // 128 research prompts exceed the 128KiB single-env
+            // string limit: pass via mode-600 file, path only in env.
+            let prompts_path = st.cfg.state_dir().join(format!("prompts-{}.json", attempt_id));
+            let _ = crate::util::atomic_write_str(&prompts_path, &serde_json::to_string(&req.prompts).unwrap_or_else(|_| "[]".into()));
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&prompts_path, std::fs::Permissions::from_mode(0o600)); }
+            env.insert("PROMPTS_FILE".into(), prompts_path.display().to_string());
             env.insert("PROMPT_GEN".into(), "1".into());
             env.insert("PROMPT_TOPIC".into(), prompt_pool::PROMPT_TOPICS[req.prompt_idx % prompt_pool::PROMPT_TOPICS.len()].to_string());
         }
@@ -3461,9 +3466,14 @@ pub fn candidate_json(c: &Candidate) -> Value {
 /// (long wanted + no long offer = skip candidate, never a
 /// counted single-turn downgrade on the offer/catalog paths).
 pub fn scaled_default_turns(mode: BalanceMode, balance: f64, low: bool, starter: bool) -> usize {
-    if starter || low || balance < 0.90 { 3 }
-    else if balance < 3.0 { 4 }
-    else { match mode { BalanceMode::DipQueue => 3, BalanceMode::Bootstrap => 4, _ => 8 } }
+    // User override 17 Dec: maximum turns possible, proper
+    // research conversation continuing — not random short.
+    // Effective turns scale by offer maxTurns/duration and the
+    // bridge deadline/latency/tariff stops settle the verified
+    // prefix, so wanted=128 is safe on a 3600 channel.
+    if starter || low || balance < 0.90 { 32 }
+    else if balance < 3.0 { 64 }
+    else { match mode { BalanceMode::DipQueue => 32, BalanceMode::Bootstrap => 64, _ => 128 } }
 }
 pub fn resolve_multi_turn(flag: &str, mode: BalanceMode, balance: f64, low: bool, starter: bool, _funded_sdk: bool) -> (usize, bool) {
     let scaled = scaled_default_turns(mode, balance, low, starter);
@@ -3493,14 +3503,14 @@ pub fn parse_multi_turn_mode(v: &str) -> (usize, bool) {
     // miners (existing guard), attempts 24/day unchanged.
     let v = v.trim();
     match v {
-        "canaryLong" => return (17, true),
-        "onLong" => return (30, false),
+        "canaryLong" => return (128, true),
+        "onLong" => return (128, false),
         _ => {}
     }
     for (prefix, canary) in [("canary", true), ("on", false)] {
         if let Some(rest) = v.strip_prefix(prefix) {
             if let Ok(n) = rest.parse::<usize>() {
-                if (2..=8).contains(&n) || (17..=30).contains(&n) { return (n, canary); }
+                if (2..=8).contains(&n) || (17..=128).contains(&n) { return (n, canary); }
             }
             return (1, false);
         }
@@ -3520,6 +3530,15 @@ pub fn long_context_tokens(turns: usize) -> usize {
 /// voucher, escrow 0.813 — 1.6 leaves tariff headroom, bridge
 /// stops turns when cumulativeGn*2e-8*1.025 would exceed it.
 pub fn long_escrow(sdk_path: bool) -> f64 { if sdk_path { 1.6 } else { 1.0 } }
+/// 100+ turn escrow: tariff guard caps Gn at escrow/2.05e-8, so
+/// 1.6 stops ~78M Gn (~40-70 turns). Scale to 2.5 (friends cap)
+/// at >=100 wanted, 2.0 at >=64, capped by balance-fee-reserve;
+/// below 1.0 affordable returns 1.0 so affordability gate skips.
+pub fn long_escrow_for(turns: usize, sdk_path: bool, balance: f64, fee: f64, reserve: f64) -> f64 {
+    let target = if turns >= 100 { 2.5 } else if turns >= 64 { 2.0 } else { long_escrow(sdk_path) };
+    let affordable = balance - fee - reserve;
+    if affordable < 1.0 { 1.0 } else { target.min(affordable) }
+}
 /// Long offer gate: 14B primary / 32B opportunistic (params
 /// >=14), offer maxTurns>=64, maxDuration>=3600,
 /// minEscrow<=1.6, miner capGflopsPerSec>=1000 where data
@@ -3536,7 +3555,7 @@ pub fn long_offer_ok(params_b: f64, offer_max_turns: i64, live_dur: i64, live_mi
 pub fn deadline_turn_cap(duration_secs: i64, wanted: usize) -> usize {
     if wanted <= 1 { return 1; }
     if is_long_turns(wanted) {
-        return if duration_secs >= 3600 { wanted.min(30) } else { 1 };
+        return if duration_secs >= 3600 { wanted.min(128) } else { 1 };
     }
     if duration_secs >= 1200 { wanted.min(8) }
     else if duration_secs >= 900 { wanted.min(3) }
@@ -3739,11 +3758,13 @@ mod tests {
         assert_eq!(parse_multi_turn_mode("canary24"), (24, true));
         assert_eq!(parse_multi_turn_mode("canary30"), (30, true));
         assert_eq!(parse_multi_turn_mode("on30"), (30, false));
-        assert_eq!(parse_multi_turn_mode("canary48"), (1, false), "old 48-102 long retired");
+        assert_eq!(parse_multi_turn_mode("canary48"), (48, true));
+        assert_eq!(parse_multi_turn_mode("on128"), (128, false));
+        assert_eq!(parse_multi_turn_mode("on129"), (1, false));
         assert_eq!(parse_multi_turn_mode("canary16"), (1, false));
-        assert_eq!(parse_multi_turn_mode("canaryLong"), (17, true));
-        assert_eq!(parse_multi_turn_mode("onLong"), (30, false));
-        assert_eq!(deadline_turn_cap(3600, 30), 30);
+        assert_eq!(parse_multi_turn_mode("canaryLong"), (128, true));
+        assert_eq!(parse_multi_turn_mode("onLong"), (128, false));
+        assert_eq!(deadline_turn_cap(3600, 128), 128);
         assert_eq!(deadline_turn_cap(3000, 30), 1);
         assert_eq!(long_context_tokens(17), 24_000);
         assert_eq!(long_context_tokens(24), 32_000);
@@ -3764,14 +3785,15 @@ mod tests {
         assert_eq!(deadline_turn_cap(600, 3), 2);
         assert_eq!(deadline_turn_cap(1200, 1), 1);
         // Multi-turn default all agents (17 Dec user order):
-        assert_eq!(resolve_multi_turn("", BalanceMode::DipQueue, 0.07, true, false, false), (3, false));
-        assert_eq!(resolve_multi_turn("on", BalanceMode::Bootstrap, 2.45, false, false, false), (4, false));
-        assert_eq!(resolve_multi_turn("garbage", BalanceMode::FundedCli, 10.0, false, false, false), (8, false));
-        assert_eq!(resolve_multi_turn("", BalanceMode::FundedSdk, 64.0, false, false, true), (8, false));
+        assert_eq!(resolve_multi_turn("", BalanceMode::DipQueue, 0.07, true, false, false), (32, false));
+        assert_eq!(resolve_multi_turn("on", BalanceMode::Bootstrap, 2.45, false, false, false), (64, false));
+        assert_eq!(resolve_multi_turn("garbage", BalanceMode::FundedCli, 10.0, false, false, false), (128, false));
+        assert_eq!(resolve_multi_turn("", BalanceMode::FundedSdk, 64.0, false, false, true), (128, false));
         assert_eq!(resolve_multi_turn("canary2", BalanceMode::FundedSdk, 64.0, false, false, true), (2, true));
         assert_eq!(resolve_multi_turn("canary17", BalanceMode::FundedSdk, 64.0, false, false, true), (17, true));
         assert_eq!(resolve_multi_turn("canary17", BalanceMode::Bootstrap, 2.45, false, false, false), (17, true), "long explicit any agent, escrow 1.0 low");
-        assert_eq!(resolve_multi_turn("", BalanceMode::FundedSdk, 64.0, false, false, true), (8, false), "long never scaled default");
+        assert_eq!(long_escrow_for(128, true, 64.0, 0.32, 1.2), 2.5);
+        assert!((long_escrow_for(128, false, 3.34, 0.32, 1.2) - 1.82).abs() < 1e-9);
         assert_eq!(resolve_multi_turn("off", BalanceMode::FundedSdk, 64.0, false, false, true), (1, false), "explicit rollback only");
         assert_eq!(effective_turns(8, 1200, 1024), 8);
         assert_eq!(effective_turns(8, 900, 1024), 3);

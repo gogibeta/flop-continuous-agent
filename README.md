@@ -34,7 +34,7 @@ watchdog in tmux. From then on everything is automatic:
   proxies in `.env`). Fresh wallets receive the 5 FLOP starter grant (live 17 Dec, was 1; existing locked wallets' eligibility for the larger starter is unproven — no test claims are fired to probe it),
   settle a first session via the low-balance path, and unlock
   refills (`max(10, 2x settled spend)`, cap 1000/day).
-- **Earning**: sessions only inside the guards — max 24 attempts/day,
+- **Earning**: sessions only inside the guards — max 24 attempts/day default (live override 200, other guards bind),
   per-agent escrow cap 2.5 FLOP default (funded SDK agents may be
   configured to 5; adaptive sizing identifies compute value from
   network paid-rate x token Gn, +2.5% margin, bounded by cap),
@@ -151,7 +151,7 @@ watchdog in tmux. From then on everything is automatic:
 
 ## Guards (compiled defaults, env-overridable within hard bounds)
 
-24 attempts/day/agent, per-agent escrow cap 2.5 default (<=27 only
+24 attempts/day/agent default (live override 200), per-agent escrow cap 2.5 default (<=27 only
 effective on funded SDK path; CLI/low-balance hard-cap 2.5),
 adaptive escrow sizing (identified compute value +2.5%, regime
 detector from own voucher deltas), reserve 1.2 (0.05 while

@@ -322,7 +322,7 @@ pub fn render_followup_with_excerpt(followup_idx: usize, initial_idx: usize, pri
 /// follow-ups. turns is clamped to 1..=30 (regime-B long ladder 17/24/30) by the caller/guard (deadline/latency/tariff-stopped in bridge);
 /// here 0 behaves as 1.
 pub fn session_prompts(initial_idx: usize, turns: usize, agent_num: usize, attempt_seq: usize) -> Vec<String> {
-    let turns = turns.clamp(1, 30);
+    let turns = turns.clamp(1, 128);
     let mut out = vec![PROMPT_POOL[initial_idx % PROMPT_POOL.len()].to_string()];
     // Regime-B long (17-30 turns): templates repeat after 12, so
     // turns 13+ carry a distinct research angle each — follow-ups
@@ -352,6 +352,7 @@ pub fn session_prompts(initial_idx: usize, turns: usize, agent_num: usize, attem
         if turn > 12 {
             p.push_str("\n\n");
             p.push_str(LONG_ANGLES[(turn - 13) % LONG_ANGLES.len()]);
+            p.push_str(&format!("\n\nThis is research turn {} of the continuing investigation: explicitly build on, correct, or extend your previous answers — do not restart, do not repeat earlier material verbatim, and end with the next open question your analysis raises.", turn + 1));
         }
         out.push(p);
     }
