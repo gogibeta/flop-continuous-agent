@@ -288,7 +288,8 @@ pub fn classify_outcome_batch(
         }
         let verified = last_session.get("verified_turns").and_then(crate::util::json_f64).unwrap_or(0.0);
         let settle_tx = last_session.get("settle_tx").and_then(|v| v.as_str()).unwrap_or("");
-        if verified > 0.0 && !settle_tx.is_empty() {
+        let force_posted = last_session.get("force_posted").and_then(|v| v.as_bool()).unwrap_or(false);
+        if verified > 0.0 && !settle_tx.is_empty() && !force_posted {
             return Outcome::Settled;
         }
     }
