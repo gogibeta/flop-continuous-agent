@@ -617,7 +617,13 @@ err_l = (err + " " + text).lower()
 # Never-ack first (17 Dec): miner never accepted -> daemon cools 6h.
 # Runtime/genesis fail-fast classes are proven pre-open (refundable).
 verified_n = obj.get("verified_turns") or obj.get("acked_turns") or 0
-if verified_n:
+if "requiredtoploc" in err_l.replace(" ", "") or "toploc evidence" in err_l or "evidence=none" in err_l or "evidence=false" in err_l:
+    error_class = "toploc_evidence_missing"
+elif "cooperative close not settled" in err_l or "close is in progress" in err_l or "settlement_unknown_closed" in err_l:
+    error_class = "coop_close_stalled"
+elif verified_n and ("401" in err_l and "ack" in err_l):
+    error_class = "ack_401"
+elif verified_n:
     error_class = "opened"  # verified progress: never never-ack/preopen class
 elif "ack_timeout" in err_l or "ack timeout" in err_l or ("pendingack" in err_l and "timeout" in err_l):
     error_class = "ack_timeout"
@@ -672,6 +678,7 @@ row = {
     "acked_turns": obj.get("acked_turns"),
     "acked_gn": obj.get("acked_gn"),
     "force_posted": obj.get("force_posted"),
+    "evidence_status": obj.get("evidence_status"),
     "per_turn_latency_ms": obj.get("per_turn_latency_ms"),
     "avg_turn_latency_ms": obj.get("avg_turn_latency_ms"),
     "context_tokens": obj.get("context_tokens"),
