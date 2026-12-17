@@ -94,6 +94,32 @@ if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
 }
 if (feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
 
+
+// RPC 429 failover (17 Dec live: GetBlock RPS 429 killed 8/11
+// Unknown incl. recovery): rotate through RPC + FLOP_RPC_URLS
+// pool (env-only, host-only logging) with backoff; 429 is
+// pre-open/refundable only when no channel was submitted.
+const is429 = (m) => /429|rps limit|too many connections|rate.?limit/i.test(String(m || ''));
+const rpcHost = (u) => { try { return new URL(u).host; } catch { return 'rpc'; } };
+function rpcList(primary) {
+  const pool = String(env.FLOP_RPC_URLS || '').split(',').map((x) => x.trim()).filter(Boolean);
+  return [...new Set([primary, ...pool, 'wss://flop-testnet-rpc.publicnode.com', 'wss://testnet.flop.network'].filter(Boolean))];
+}
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+async function retry429(fn, label, tries = 5) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try { return await fn(); } catch (e) {
+      last = e;
+      if (!is429(e?.message || e) || i === tries - 1) throw e;
+      const wait = [2000, 5000, 10000, 20000][i] || 20000;
+      console.error(`rpc 429 on ${label}: backoff ${wait}ms (try ${i + 1}/${tries})`);
+      await sleepMs(wait);
+    }
+  }
+  throw last;
+}
+
 const indexerUrl = env.FLOP_INDEXER_URL || 'https://mailbox.testnet.flop.network';
 const optionsPreview = {
   miner, model, endpoint, via, rpc, indexerUrl,
@@ -160,31 +186,31 @@ try {
   // 255s in SDK 0.17.2 — outer wrapper timeout stays 1800s (>=300s).
   const fatal = /genesis|runtime.*incompat|incompat.*runtime|spec.?version/i;
   let lastErr;
-  for (let attempt = 0; attempt < 3 && !client; attempt++) {
-    try {
-      client = await sdk.FlopClient.createWithKeypair(rpc, pair, {
-        expectedGenesisHash: profile.expectedGenesisHash,
-      });
-    } catch (e) {
-      lastErr = e;
-      const msg = e instanceof Error ? e.message : String(e);
-      if (fatal.test(msg)) {
-        const label = /genesis/i.test(msg) ? 'GENESIS_MISMATCH' : 'RUNTIME_INCOMPATIBLE';
-        fail(`${label}: ${msg}`, 75);
+  for (const rpcTry of rpcList(rpc)) {
+    if (client) break;
+    for (let attempt = 0; attempt < 2 && !client; attempt++) {
+      try {
+        client = await sdk.FlopClient.createWithKeypair(rpcTry, pair, { expectedGenesisHash: profile.expectedGenesisHash });
+        if (rpcTry !== rpc) console.error(`rpc failover: connected via ${rpcHost(rpcTry)}`);
+      } catch (e) {
+        lastErr = e;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (fatal.test(msg)) fail(`${/genesis/i.test(msg) ? 'GENESIS_MISMATCH' : 'RUNTIME_INCOMPATIBLE'}: ${msg}`, 75);
+        console.error(`rpc connect failed host=${rpcHost(rpcTry)} ${is429(msg) ? '429' : ''} attempt=${attempt + 1}`);
+        if (attempt < 1) await sleepMs(is429(msg) ? 5000 : 2000);
       }
-      if (attempt < 2) await new Promise((r) => setTimeout(r, [2000, 5000][attempt]));
     }
   }
-  if (!client) fail(`RPC connect failed after 3 attempts (pre-open): ${lastErr?.message || lastErr}`, 75);
+  if (!client) fail(`RPC_429 rpc connect failed after failover (pre-open): ${lastErr?.message || lastErr}`, 75);
 
   // Fail-closed chain multiplier precheck (exit 75 = proven pre-open).
   let multRaw;
   try {
     const q = client.api?.query?.transactionPayment?.nextFeeMultiplier;
     if (typeof q !== 'function') throw new Error('nextFeeMultiplier query unavailable');
-    multRaw = BigInt(String(await q()));
+    multRaw = BigInt(String(await retry429(() => q(), 'nextFeeMultiplier')));
   } catch (e) {
-    fail(`fee multiplier unreadable (${e.message}) — refusing pre-open, exceeds ceiling check cannot pass`, 75);
+    fail(`RPC_FAILED fee multiplier unreadable (${e.message}) — refusing pre-open, exceeds ceiling check cannot pass`, 75);
   }
   if (multRaw > sdkMaxMult * SCALE) {
     const shown = Number(multRaw) / 1e18;
@@ -231,11 +257,13 @@ try {
     message,
     ...(diagnostics ? { diagnostics } : {}),
     channel: channelId,
+    verified_turns: null,
+    cooperative: null,
     recovery: channelId ? 'inspect finalized channel and terminal events before retrying' : 'no channel reported',
   }));
   console.error(message);
   // SDK ceiling assert during discovery: proven pre-open, refundable.
-  process.exit(!channelId && /exceeds ceiling/i.test(message) ? 75 : 1);
+  process.exit(!channelId && /exceeds ceiling|rpc_429|rpc_failed|429|no live signed offer|no live offer/i.test(message) ? 75 : 1);
 } finally {
   try { await client?.disconnect(); } catch { /* shutdown best effort */ }
 }

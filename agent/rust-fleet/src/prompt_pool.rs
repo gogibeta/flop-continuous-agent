@@ -319,10 +319,10 @@ pub fn render_followup_with_excerpt(followup_idx: usize, initial_idx: usize, pri
 }
 
 /// All prompts for one session: initial + (turns-1) rendered
-/// follow-ups. turns is clamped to 1..=3 by the caller/guard;
+/// follow-ups. turns is clamped to 1..=102 (long research channels 48-102) by the caller/guard (long multi-turn, deadline-stopped in bridge);
 /// here 0 behaves as 1.
 pub fn session_prompts(initial_idx: usize, turns: usize, agent_num: usize, attempt_seq: usize) -> Vec<String> {
-    let turns = turns.clamp(1, 3);
+    let turns = turns.clamp(1, 102);
     let mut out = vec![PROMPT_POOL[initial_idx % PROMPT_POOL.len()].to_string()];
     for turn in 1..turns {
         out.push(render_followup(followup_idx(initial_idx, turn, agent_num, attempt_seq), initial_idx));

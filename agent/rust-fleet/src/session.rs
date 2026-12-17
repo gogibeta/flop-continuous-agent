@@ -82,6 +82,10 @@ pub fn classify_error(stderr: &str, channel: &str) -> &'static str {
         || err.contains("genesis hash") && err.contains("mismatch")
     {
         "genesis_mismatch"
+    } else if err.contains("rpc_429") || err.contains("429") && (err.contains("rps limit") || err.contains("too many connections") || err.contains("rate limit") || err.contains("getblock")) {
+        "rpc_429"
+    } else if err.contains("rpc connect failed") || err.contains("rpc_failed") || err.contains("fee multiplier unreadable") {
+        "rpc_failed"
     } else if err.contains("exceeds ceiling") {
         "fee_ceiling"
     } else if err.contains("min_escrow") || err.contains("minescrow")
@@ -160,11 +164,12 @@ pub fn last_session_stale(snapshot: &Value, last_session: &Value) -> bool {
 /// ack_timeout/force_open_expired only qualify with an EMPTY
 /// channel (with a channel the miner stranded escrow: never-ack
 /// handling in the engine still applies).
-pub const PREOPEN_ERROR_CLASSES: [&str; 11] = [
+pub const PREOPEN_ERROR_CLASSES: [&str; 13] = [
     "fee_ceiling", "discovery_503", "no_live_offer", "nonce_used",
     "runtime_incompatible", "genesis_mismatch",
     "ack_timeout", "force_open_expired",
     "min_escrow", "insufficient_balance", "http_402",
+    "rpc_429", "rpc_failed",
 ];
 pub fn is_preopen_error(error_class: &str, channel: &str) -> bool {
     // Wrapper preflight failures (preflight_*: balance unknown /
@@ -235,54 +240,64 @@ pub fn classify_outcome(
     wrapper_rc: i32,
     mintfleet_vouchers_after: Option<f64>,
 ) -> Outcome {
+    classify_outcome_batch(snapshot, last_session, wrapper_rc, mintfleet_vouchers_after, 1)
+}
+
+/// Batch-aware classification (17 Dec live): Settled REQUIRES a
+/// channel plus per-channel proof (cooperative close, or
+/// verified_turns>0 with a settle_tx, or — single-session batch
+/// only — a same-source voucher delta). A voucher delta with an
+/// empty channel is a parallel sibling's mint (agent-06
+/// Settled/no_live_offer anomaly), never this attempt's settle;
+/// preopen error classes with empty channel win over any delta.
+/// In a parallel batch the shared balance/voucher delta cannot
+/// attribute a settle to one record, so delta-only proof is
+/// downgraded to Unknown (batch total recorded separately).
+pub fn classify_outcome_batch(
+    snapshot: &Value,
+    last_session: &Value,
+    wrapper_rc: i32,
+    mintfleet_vouchers_after: Option<f64>,
+    batch_size: usize,
+) -> Outcome {
     let started = snapshot.get("started_at").and_then(crate::util::json_f64).unwrap_or(0.0);
-    // Stale last_session: reject entirely.
     let empty = Value::Object(Default::default());
     let last_session = if last_session_stale(snapshot, last_session) {
         &empty
     } else {
         last_session
     };
-    let finished = last_session
-        .get("finished_at")
-        .and_then(crate::util::json_f64)
-        .unwrap_or(0.0);
-    if started > 0.0 && finished >= started {
-        let coop = last_session
-            .get("cooperative")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+    let error_class = last_session.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
+    let channel = last_session.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+    if is_preopen_error(error_class, channel) {
+        return Outcome::Preopen;
+    }
+    let finished = last_session.get("finished_at").and_then(crate::util::json_f64).unwrap_or(0.0);
+    let fresh = started > 0.0 && finished >= started;
+    if fresh && !channel.is_empty() {
+        let coop = last_session.get("cooperative").and_then(|v| v.as_bool()).unwrap_or(false);
         if coop {
-            if coop_only_unproven(snapshot, last_session, mintfleet_vouchers_after) {
+            if coop_only_unproven(snapshot, last_session, mintfleet_vouchers_after) && batch_size <= 1 {
                 return Outcome::Unknown;
             }
             return Outcome::Settled;
         }
-    }
-    let before = snapshot
-        .get("mintfleet_vouchers_before")
-        .and_then(crate::util::json_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0);
-    let after = mintfleet_vouchers_after.filter(|v| v.is_finite() && *v >= 0.0);
-    if let (Some(b), Some(a)) = (before, after) {
-        if a - b > 0.000001 {
+        let verified = last_session.get("verified_turns").and_then(crate::util::json_f64).unwrap_or(0.0);
+        let settle_tx = last_session.get("settle_tx").and_then(|v| v.as_str()).unwrap_or("");
+        if verified > 0.0 && !settle_tx.is_empty() {
             return Outcome::Settled;
         }
     }
-    let error_class = last_session
-        .get("error_class")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let channel = last_session
-        .get("channel")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if is_preopen_error(error_class, channel) {
-        return Outcome::Preopen;
+    if batch_size <= 1 && !channel.is_empty() {
+        let before = snapshot.get("mintfleet_vouchers_before").and_then(crate::util::json_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let after = mintfleet_vouchers_after.filter(|v| v.is_finite() && *v >= 0.0);
+        if let (Some(b), Some(a)) = (before, after) {
+            if a - b > 0.000001 {
+                return Outcome::Settled;
+            }
+        }
     }
-    // A channel opened (error_class=opened) but the wrapper exited
-    // nonzero: escrow may still settle/reclaim — Unknown, never
-    // Failed (Failed feeds blacklist as a proven miner failure).
     if error_class == "opened" {
         return Outcome::Unknown;
     }
@@ -614,6 +629,28 @@ mod tests {
         assert_eq!(classify_error("offer discovery HTTP 402 Payment Required", ""), "http_402");
         // channel present still classifies (outcome gate decides preopen)
         assert_eq!(classify_error("insufficient balance", "0xabc"), "insufficient_balance");
+    }
+    #[test]
+    fn settled_requires_channel_and_proof() {
+        let snap = json!({"started_at":1000,"mintfleet_vouchers_before":"8.47"});
+        // empty channel + voucher delta (parallel sibling mint): Preopen class wins
+        let last = json!({"error_class":"no_live_offer","channel":"","finished_at":1500});
+        assert_eq!(classify_outcome(&snap,&last,1,Some(9.0)), Outcome::Preopen);
+        let last = json!({"error_class":"discovery_503","channel":"","finished_at":1500});
+        assert_eq!(classify_outcome(&snap,&last,1,Some(9.0)), Outcome::Preopen);
+        // empty channel, no class, delta: never Settled
+        assert_ne!(classify_outcome(&snap,&json!({"finished_at":1500}),0,Some(9.0)), Outcome::Settled);
+        // parallel batch delta-only with channel: Unknown (batch total separate)
+        let last = json!({"error_class":"opened","channel":"0x1","finished_at":1500});
+        assert_eq!(classify_outcome_batch(&snap,&last,1,Some(9.0),3), Outcome::Unknown);
+        // verified turns + settle_tx + channel: Settled even in batch / delta zero
+        let last = json!({"channel":"0x1","finished_at":1500,"verified_turns":2,"settle_tx":"0xabc","cooperative":false});
+        assert_eq!(classify_outcome_batch(&snap,&last,0,Some(8.47),3), Outcome::Settled);
+        // rpc classes preopen empty channel
+        assert_eq!(classify_error("RPC_429 GetBlock RPS limit 429",""),"rpc_429");
+        assert!(is_preopen_error("rpc_429",""));
+        assert!(is_preopen_error("rpc_failed",""));
+        assert!(!is_preopen_error("rpc_429","0x1"));
     }
     #[test]
     fn stderr_tail_bounds() {

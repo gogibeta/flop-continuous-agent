@@ -91,7 +91,7 @@ ESCROW_CAP_FLOP="${ESCROW_CAP_FLOP:-2.5}"
 # miner delivered.
 # Hard guard: wrapper timeout is fixed at 1800s (>=300s outer bound
 # for the SDK 0.17.2 255s text turn, 17 Dec — never kill a slow reply).
-TIMEOUT_SECS="1800"
+TIMEOUT_SECS="${TIMEOUT_SECS:-1800}"; case "$TIMEOUT_SECS" in 1800|3600|4200) ;; *) TIMEOUT_SECS=1800 ;; esac; if [ "${MAX_DURATION:-1200}" -gt 1200 ] 2>/dev/null; then TIMEOUT_SECS=4200; fi
 # Default 1536 (was 8192, before that 2048, before that 96): the
 # friend's fresh-wallet deploy (docs/LESSONS-2026-12-11.md) verified
 # live that --max-tokens 4096 makes every offer session fail matching
@@ -153,7 +153,7 @@ PYEOF
 [ -n "${ENDPOINT:-}" ] || fail "ENDPOINT is required (https origin from the offer)"
 [ -n "${MAX_FLOP:-}" ] || fail "MAX_FLOP is required (escrow in FLOP; escrow = spend)"
 [ -n "${PROMPT:-}" ]   || fail "PROMPT is required (a real job, not a fake loop)"
-case "$TURNS" in 1|2|3) ;; *) fail "TURNS must be 1, 2 or 3, got: $TURNS" ;; esac
+case "$TURNS" in 1|2|3|4|5|6|7|8|48|49|50|51|52|53|54|55|56|57|58|59|60|61|62|63|64|65|66|67|68|69|70|71|72|73|74|75|76|77|78|79|80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|96|97|98|99|100|101|102) ;; *) fail "TURNS must be 1..8 or 48..102, got: $TURNS" ;; esac
 if [ "$TURNS" != "1" ]; then
   [ "$SESSION_OPEN_MODE" = "sdk" ] || fail "multi-turn (TURNS=$TURNS) is funded-sdk only"
   [ "$VIA" = "offer" ] || fail "multi-turn (TURNS=$TURNS) is signed-offer only (force is maxTurns=1)"
@@ -192,7 +192,7 @@ try:
 except ValueError:
     sdk_mult = -1
 ok = (0.5 <= esc <= cap <= hard_cap and 0 < fee <= fee_max <= hard_fee
-      and 600 <= duration <= 1200 and (not sdk or 0 < sdk_mult <= 100))
+      and 600 <= duration <= (3600 if sdk else 1200) and (not sdk or 0 < sdk_mult <= 100))
 sys.exit(0 if ok else 1)
 PY
 
@@ -609,6 +609,10 @@ elif "genesis_mismatch" in err_l or "genesis mismatch" in err_l:
     error_class = "genesis_mismatch"
 # Only proven ceiling refusal; bridge success line "chain fee
 # multiplier 100.00x within 100x ceiling" must not match (16 Dec).
+elif "rpc_429" in err_l or ("429" in err_l and ("rps limit" in err_l or "too many connections" in err_l or "rate limit" in err_l or "getblock" in err_l)):
+    error_class = "rpc_429"
+elif "rpc_failed" in err_l or "rpc connect failed" in err_l or "fee multiplier unreadable" in err_l:
+    error_class = "rpc_failed"
 elif "exceeds ceiling" in err_l:
     error_class = "fee_ceiling"
 elif "min_escrow" in err_l or "minescrow" in err_l or "minimum escrow" in err_l or "escrow below" in err_l or "escrow too low" in err_l:
@@ -637,9 +641,12 @@ row = {
     "started_at": int(sys.argv[12]), "finished_at": int(time.time()),
     "via": sys.argv[13], "endpoint": sys.argv[14],
     "verified_turns": obj.get("verified_turns"),
+    "turns_requested": obj.get("turns_requested"),
+    "prompt_sources": obj.get("prompt_sources"),
+    "prompt_gen_reasons": obj.get("prompt_gen_reasons"),
+    "stopped_reason": obj.get("stopped_reason"),
     "aggregate_gn": obj.get("aggregate_gn"),
     "per_turn_gn": obj.get("per_turn_gn"),
-    "turns_requested": obj.get("turns_requested"),
 }
 tmp = dst + ".tmp." + str(os.getpid())
 json.dump(row, open(tmp, "w"), indent=2); os.replace(tmp, dst)

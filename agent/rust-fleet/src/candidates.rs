@@ -606,8 +606,13 @@ pub fn best_live_offer(cli_json: &Value, low_eligible: bool) -> Option<(f64, i64
 /// grant 1024, 17 Dec 2026); a missing maxTurns field fails
 /// closed for multi-turn, never assumed.
 pub fn best_live_offer_turns(cli_json: &Value, low_eligible: bool, min_turns: usize) -> Option<(f64, i64)> {
+    best_live_offer_full(cli_json, low_eligible, min_turns).map(|(e, d, _)| (e, d))
+}
+/// Full live terms incl. offer maxTurns (0 when field absent:
+/// multi-turn fails closed, long-turn strategy caps at it).
+pub fn best_live_offer_full(cli_json: &Value, low_eligible: bool, min_turns: usize) -> Option<(f64, i64, i64)> {
     let offers = rows_of(cli_json);
-    let mut best: Option<((i64, f64, i64, i64), f64, i64)> = None;
+    let mut best: Option<((i64, f64, i64, i64), f64, i64, i64)> = None;
     for o in &offers {
         let i = inner(o);
         let esc = match i.get("minEscrow").and_then(flop_amount) {
@@ -618,8 +623,14 @@ pub fn best_live_offer_turns(cli_json: &Value, low_eligible: bool, min_turns: us
         if esc <= 0.0 || dur < 600 {
             continue;
         }
+        // Long research channel (48-102 turns): offer must grant
+        // maxDuration>=3000 and minEscrow<=1.6 (escrow 1.6-2.5).
+        if min_turns >= 48 && (dur < 3000 || esc > 1.6) {
+            continue;
+        }
         if min_turns > 1 {
             let mt = i.get("maxTurns").and_then(json_f64).unwrap_or(0.0);
+            if min_turns >= 48 && mt < 128.0 { continue; }
             if mt < min_turns as f64 {
                 continue;
             }
@@ -634,11 +645,12 @@ pub fn best_live_offer_turns(cli_json: &Value, low_eligible: bool, min_turns: us
         } else {
             (if dur >= 1200 { 0 } else { 1 }, esc, 0, -dur)
         };
-        if best.as_ref().map(|(k, _, _)| key < *k).unwrap_or(true) {
-            best = Some((key, esc, dur));
+        if best.as_ref().map(|(k, _, _, _)| key < *k).unwrap_or(true) {
+            let mt = i.get("maxTurns").and_then(json_f64).unwrap_or(0.0) as i64;
+            best = Some((key, esc, dur, mt));
         }
     }
-    best.map(|(_, e, d)| (e, d))
+    best.map(|(_, e, d, mt)| (e, d, mt))
 }
 
 /// Catalog 14B pick parsing (master catalog_pick): pick + fallbacks[],

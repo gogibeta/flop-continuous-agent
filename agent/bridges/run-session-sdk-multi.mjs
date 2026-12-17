@@ -91,13 +91,16 @@ if (env.SDK_MAX_MULT) {
 if (!miner || !model || !endpoint) fail('MINER, MODEL and ENDPOINT are required');
 if (!endpoint.startsWith('https://')) fail(`ENDPOINT must be an https origin, got: ${endpoint}`);
 if (via !== 'offer') fail(`multi-turn is signed-offer only, VIA must be offer, got: ${via}`);
-if (!(turns === 2 || turns === 3)) fail(`TURNS must be 2 or 3 for the multi bridge, got ${env.TURNS}`);
+if (!(turns >= 2 && turns <= 102)) fail(`TURNS must be 2..102 for the multi bridge, got ${env.TURNS}`);
 if (!Array.isArray(prompts) || prompts.length !== turns || prompts.some((p) => typeof p !== 'string' || !p.trim())) {
   fail(`PROMPTS_JSON must hold exactly ${turns} non-empty prompt strings`);
 }
 if (env.PROMPT && env.PROMPT !== prompts[0]) fail('PROMPT must equal PROMPTS_JSON[0]');
 if (maxTokens !== 1536) fail(`MAX_TOKENS must stay 1536 per turn (hard guard), got ${maxTokens}`);
-if (!(maxDurationSeconds >= 600 && maxDurationSeconds <= 1200)) fail(`MAX_DURATION must be 600-1200, got ${maxDurationSeconds}`);
+// Long research channel (48-102 turns) needs duration>=3000;
+if (turns >= 48) {
+  if (!(maxDurationSeconds >= 3000 && maxDurationSeconds <= 3600)) fail(`long multi-turn MAX_DURATION must be 3000-3600, got ${maxDurationSeconds}`);
+} else if (!(maxDurationSeconds >= 600 && maxDurationSeconds <= 1200)) fail(`MAX_DURATION must be 600-1200, got ${maxDurationSeconds}`);
 if (!(feeEstimate > 0 && feeEstimate <= feeMax && feeMax <= 1.25)) fail(`fee estimate ${feeEstimate} outside (0, ${feeMax}] with funded-SDK fee_max <= 1.25`);
 
 function parseFlopRaw(s, name) {
@@ -111,6 +114,33 @@ if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
   fail(`escrow ${env.MAX_FLOP} outside 0.5-${escrowCap} (cap <= 27 hard guard, funded SDK only)`);
 }
 if (feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
+if (turns >= 48 && !(escrowFlop >= 1.6 && escrowFlop <= 2.5)) fail(`long multi-turn escrow must be 1.6-2.5, got ${env.MAX_FLOP}`);
+
+
+// RPC 429 failover (17 Dec live: GetBlock RPS 429 killed 8/11
+// Unknown incl. recovery): rotate through RPC + FLOP_RPC_URLS
+// pool (env-only, host-only logging) with backoff; 429 is
+// pre-open/refundable only when no channel was submitted.
+const is429 = (m) => /429|rps limit|too many connections|rate.?limit/i.test(String(m || ''));
+const rpcHost = (u) => { try { return new URL(u).host; } catch { return 'rpc'; } };
+function rpcList(primary) {
+  const pool = String(env.FLOP_RPC_URLS || '').split(',').map((x) => x.trim()).filter(Boolean);
+  return [...new Set([primary, ...pool, 'wss://flop-testnet-rpc.publicnode.com', 'wss://testnet.flop.network'].filter(Boolean))];
+}
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+async function retry429(fn, label, tries = 5) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try { return await fn(); } catch (e) {
+      last = e;
+      if (!is429(e?.message || e) || i === tries - 1) throw e;
+      const wait = [2000, 5000, 10000, 20000][i] || 20000;
+      console.error(`rpc 429 on ${label}: backoff ${wait}ms (try ${i + 1}/${tries})`);
+      await sleepMs(wait);
+    }
+  }
+  throw last;
+}
 
 const indexerUrl = env.FLOP_INDEXER_URL || 'https://mailbox.testnet.flop.network';
 // Prompt generator gate: explicit PROMPT_GEN=1 plus a usable key.
@@ -120,6 +150,8 @@ const promptGenKeyPresent = (!!env.HMS_API_KEY && !/^PLACE_YOUR/i.test(env.HMS_A
 const promptGenEnabled = promptGenRequested && promptGenKeyPresent;
 const promptTopic = env.PROMPT_TOPIC || '';
 const promptSources = prompts.map(() => 'fallback');
+const promptGenReasons = prompts.map(() => null);
+let outerReceipts = []; let outerSession = null; let outerStopped = null;
 async function maybeGeneratePrompt(kind, fallback, timeoutMs, totalTimeoutMs, priorReply = '') {
   // Dynamic import: a partial deploy without prompt-gen.mjs must
   // degrade to pool prompts, never break the bridge.
@@ -129,7 +161,7 @@ async function maybeGeneratePrompt(kind, fallback, timeoutMs, totalTimeoutMs, pr
       kind, topic: promptTopic, priorReply, fallback, env, timeoutMs, totalTimeoutMs,
     });
   } catch {
-    return { prompt: fallback, source: 'fallback', attempts: 0, latencyMs: 0 };
+    return { prompt: fallback, source: 'fallback', attempts: 0, latencyMs: 0, reason: 'import_failed' };
   }
 }
 if (DRY) {
@@ -165,8 +197,8 @@ if (!password) fail('keystore password environment variable is unset: FLOP_SESSI
 // retries; any failure keeps the pool prompt. Replace only on
 // api success.
 if (promptGenEnabled) {
-  const gen = await maybeGeneratePrompt('initial', prompts[0], 30_000, 100_000);
-  promptSources[0] = gen.source;
+  const gen = await maybeGeneratePrompt('initial', prompts[0], 20_000, 60_000);
+  promptSources[0] = gen.source; promptGenReasons[0] = gen.reason || null;
   if (gen.source !== 'fallback') prompts[0] = gen.prompt;
   console.error(`sdk multi bridge: prompt-gen kind=initial source=${gen.source} attempts=${gen.attempts} latency_ms=${gen.latencyMs}`);
 }
@@ -231,30 +263,30 @@ try {
   const profile = sdk.getFlopNetworkProfile('testnet');
   const fatal = /genesis|runtime.*incompat|incompat.*runtime|spec.?version/i;
   let lastErr;
-  for (let attempt = 0; attempt < 3 && !client; attempt++) {
-    try {
-      client = await sdk.FlopClient.createWithKeypair(rpc, pair, {
-        expectedGenesisHash: profile.expectedGenesisHash,
-      });
-    } catch (e) {
-      lastErr = e;
-      const msg = e instanceof Error ? e.message : String(e);
-      if (fatal.test(msg)) {
-        const label = /genesis/i.test(msg) ? 'GENESIS_MISMATCH' : 'RUNTIME_INCOMPATIBLE';
-        fail(`${label}: ${msg}`, 75);
+  for (const rpcTry of rpcList(rpc)) {
+    if (client) break;
+    for (let attempt = 0; attempt < 2 && !client; attempt++) {
+      try {
+        client = await sdk.FlopClient.createWithKeypair(rpcTry, pair, { expectedGenesisHash: profile.expectedGenesisHash });
+        if (rpcTry !== rpc) console.error(`rpc failover: connected via ${rpcHost(rpcTry)}`);
+      } catch (e) {
+        lastErr = e;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (fatal.test(msg)) fail(`${/genesis/i.test(msg) ? 'GENESIS_MISMATCH' : 'RUNTIME_INCOMPATIBLE'}: ${msg}`, 75);
+        console.error(`rpc connect failed host=${rpcHost(rpcTry)} ${is429(msg) ? '429' : ''} attempt=${attempt + 1}`);
+        if (attempt < 1) await sleepMs(is429(msg) ? 5000 : 2000);
       }
-      if (attempt < 2) await new Promise((r) => setTimeout(r, [2000, 5000][attempt]));
     }
   }
-  if (!client) fail(`RPC connect failed after 3 attempts (pre-open): ${lastErr?.message || lastErr}`, 75);
+  if (!client) fail(`RPC_429 rpc connect failed after failover (pre-open): ${lastErr?.message || lastErr}`, 75);
 
   let multRaw;
   try {
     const q = client.api?.query?.transactionPayment?.nextFeeMultiplier;
     if (typeof q !== 'function') throw new Error('nextFeeMultiplier query unavailable');
-    multRaw = BigInt(String(await q()));
+    multRaw = BigInt(String(await retry429(() => q(), 'nextFeeMultiplier')));
   } catch (e) {
-    fail(`fee multiplier unreadable (${e.message}) — refusing pre-open, exceeds ceiling check cannot pass`, 75);
+    fail(`RPC_FAILED fee multiplier unreadable (${e.message}) — refusing pre-open, exceeds ceiling check cannot pass`, 75);
   }
   if (multRaw > sdkMaxMult * SCALE) {
     fail(`direct session open refused: chain fee multiplier ${(Number(multRaw) / 1e18).toFixed(2)}x exceeds ceiling ${sdkMaxMult}x`, 75);
@@ -279,7 +311,7 @@ try {
     && sameAccount(offer.miner, miner)
     && u8aEq(offer.modelHash, identity.modelHash) && offer.precision === identity.precision
     && offer.minEscrow <= maxFlopRaw
-    && offer.maxTurns >= turns
+    && offer.maxTurns >= (turns >= 48 ? 128 : turns)
     && offer.maxDuration >= rt.maxDuration);
   if (!signed) {
     throw new Error(`no live signed offer matches the miner, model, escrow, duration and maxTurns>=${turns}; verify the offer source or wait for fresh terms. No channel was submitted`);
@@ -307,15 +339,15 @@ try {
 
   // --- session phase (mirrors runDirectSession) ---
   let session = null;
-  const receipts = [];
+  const receipts = outerReceipts;
   let stoppedReason = null;
   const refund = async () => {
     for (;;) {
-      const { block, channel } = await rt.snapshot(channelId);
+      const { block, channel } = await retry429(() => rt.snapshot(channelId), 'snapshot');
       if (!channel) throw new Error('opened channel disappeared from finalized state');
       if (channel.state === 'Closed') return;
       if (channel.state === 'Open' && block > channel.openedAt + channel.maxDuration) {
-        await rt.chain.timeout(channelId);
+        await retry429(() => rt.chain.timeout(channelId), 'timeout');
         return;
       }
       if (!['PendingAck', 'Open'].includes(channel.state)) throw new Error(`cannot refund channel in ${channel.state}`);
@@ -325,7 +357,7 @@ try {
   const waitForSettlement = async () => {
     const gn = session.aggregateGn();
     for (;;) {
-      const { block, channel } = await rt.snapshot(channelId);
+      const { block, channel } = await retry429(() => rt.snapshot(channelId), 'snapshot');
       if (!channel || channel.state !== 'Open') throw new Error('cannot settle without a finalized Open channel');
       const cap = channel.snapshotCap === null || channel.currentCap === null
         ? 0n : channel.snapshotCap < channel.currentCap ? channel.snapshotCap : channel.currentCap;
@@ -343,7 +375,7 @@ try {
     const scanFrom = await waitForSettlement();
     try {
       return await session.closeCooperative(async (claim) => {
-        const result = await rt.close(claim, key, scanFrom);
+        const result = await retry429(() => rt.close(claim, key, scanFrom), 'close');
         if (!result) throw new Error('miner has no cooperative chain submitter');
         return result;
       });
@@ -362,7 +394,7 @@ try {
     let remainingBlocks;
     const openWaitDeadline = Date.now() + 600_000;
     for (;;) {
-      const { block, channel } = await rt.snapshot(channelId);
+      const { block, channel } = await retry429(() => rt.snapshot(channelId), 'snapshot');
       if (!channel) throw new Error('opened channel missing from finalized state');
       if (channel.state === 'Open') {
         opened = channel;
@@ -390,7 +422,7 @@ try {
       throw new Error('miner /session/info model identity mismatch or not ready');
     }
     const transport = rt.transport(channelId, key, remainingBlocks);
-    session = ChannelSession.fromOpenChannel({
+    session = outerSession = ChannelSession.fromOpenChannel({
       chain: rt.chain, transport, enclaveKey: opened.enclaveKey, agentKey: key,
       measuredRoot: identity.measuredRoot, modelIdentity: advertised,
       maxUnackedGn: info.maxUnackedGn, basePerTurn: rt.basePerTurn,
@@ -403,29 +435,35 @@ try {
     let lastReply = '';
     for (let t = 0; t < turns; t++) {
       if (t > 0 && channelDeadlineMs - Date.now() <= TURN_BUDGET_MS) {
-        stoppedReason = `deadline: ${Math.max(0, Math.round((channelDeadlineMs - Date.now()) / 1000))}s left <= 525s turn+close budget`;
+        stoppedReason = outerStopped = `deadline: ${Math.max(0, Math.round((channelDeadlineMs - Date.now()) / 1000))}s left <= 525s turn+close budget`;
         console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
         break;
       }
-      if (t > 0 && promptGenEnabled) {
+      if (t > 0 && t < 3 && promptGenEnabled) {
         // Follow-up from the miner's actual last reply, only when
         // the channel can afford generation (<=75s total, 30s per
         // attempt) AND still keep the full turn+close budget.
         // Otherwise the static pool follow-up is used untouched.
-        if (channelDeadlineMs - Date.now() > TURN_BUDGET_MS + 75_000) {
+        if (channelDeadlineMs - Date.now() > TURN_BUDGET_MS + 45_000) {
           const gen = await maybeGeneratePrompt(
-            'followup', prompts[t], 30_000, 75_000, lastReply.slice(0, 3000));
-          promptSources[t] = gen.source;
+            'followup', prompts[t], 15_000, 45_000, lastReply.slice(0, 3000));
+          promptSources[t] = gen.source; promptGenReasons[t] = gen.reason || null;
           if (gen.source !== 'fallback') prompts[t] = gen.prompt;
           console.error(`sdk multi bridge: prompt-gen kind=followup turn=${t + 1} source=${gen.source} attempts=${gen.attempts} latency_ms=${gen.latencyMs}`);
         } else {
           console.error(`sdk multi bridge: prompt-gen kind=followup turn=${t + 1} source=fallback attempts=0 latency_ms=0 (deadline)`);
         }
         if (channelDeadlineMs - Date.now() <= TURN_BUDGET_MS) {
-          stoppedReason = `deadline: ${Math.max(0, Math.round((channelDeadlineMs - Date.now()) / 1000))}s left <= 525s turn+close budget`;
+          stoppedReason = outerStopped = `deadline: ${Math.max(0, Math.round((channelDeadlineMs - Date.now()) / 1000))}s left <= 525s turn+close budget`;
           console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
           break;
         }
+      }
+      // History band 12-16k tokens (est chars/4): trim oldest
+      // pairs, keep initial + recent, so Gn/turn stays in band
+      // and context never blows the miner/tariff guard.
+      while (messages.length > 4 && messages.reduce((a, m) => a + m.content.length / 4, 0) > 16000) {
+        messages.splice(1, 2);
       }
       messages.push({ role: 'user', content: prompts[t] });
       const request = { version, model, messages: [...messages], max_tokens: maxTokens };
@@ -445,7 +483,7 @@ try {
         messages.pop();
         const msg = turnError instanceof Error ? turnError.message : String(turnError);
         if (receipts.length === 0) throw turnError;
-        stoppedReason = /tariff exceeds escrow/.test(msg) ? `tariff: ${msg}` : `turn_error: ${msg}`;
+        stoppedReason = outerStopped = /tariff exceeds escrow/.test(msg) ? `tariff: ${msg}` : `turn_error: ${msg}`;
         console.error(`sdk multi bridge: turn ${t + 1} failed after ${receipts.length} verified turn(s), settling prefix: ${msg}`);
         break;
       }
@@ -471,6 +509,7 @@ try {
       per_turn_completion_tokens: receipts.map((r) => r.completionTokens?.toString() ?? null),
       stopped_reason: stoppedReason,
       prompt_sources: promptSources.slice(0, receipts.length),
+      prompt_gen_reasons: promptGenReasons.slice(0, receipts.length),
       finish_reason: receipts[receipts.length - 1]?.finishReason,
       completion_tokens: receipts[receipts.length - 1]?.completionTokens?.toString(),
       open_mode: 'sdk-multi',
@@ -480,7 +519,7 @@ try {
     // Recovery: verified prefix force-settles, zero turns refund.
     try {
       if (session && session.turnsVerified() > 0) {
-        const { block, channel } = await rt.snapshot(channelId);
+        const { block, channel } = await retry429(() => rt.snapshot(channelId), 'snapshot');
         if (channel?.state === 'Open' && block > channel.openedAt + channel.maxDuration) await refund();
         else if (channel?.state !== 'Closed') { await waitForSettlement(); await session.close(); }
       } else {
@@ -501,11 +540,18 @@ try {
     message,
     ...(diagnostics ? { diagnostics } : {}),
     prompt_sources: promptSources,
+    prompt_gen_reasons: promptGenReasons,
+    verified_turns: outerReceipts.length || null,
+    turns_requested: turns,
+    aggregate_gn: outerSession ? String(outerSession.aggregateGn()) : null,
+    per_turn_gn: outerReceipts.map((r) => String(r.gN)),
+    cooperative: null,
+    stopped_reason: outerStopped,
     channel: chan,
     recovery: chan ? 'inspect finalized channel and terminal events before retrying' : 'no channel reported',
   }));
   console.error(message);
-  process.exit(!chan && /exceeds ceiling/i.test(message) ? 75 : 1);
+  process.exit(!chan && /exceeds ceiling|rpc_429|rpc_failed|no live signed offer/i.test(message) ? 75 : 1);
 } finally {
   try { await client?.disconnect(); } catch { /* shutdown best effort */ }
 }

@@ -180,11 +180,11 @@ function parseModelList(env) {
 /// One provider attempt loop. Never throws. Returns
 /// { prompt|null, attempts } — null means try next provider.
 async function tryProvider({ baseUrl, key, models, messages, retries, perAttemptMs, deadline, fetchImpl, sleepImpl }) {
-  let attempts = 0;
+  let attempts = 0; let reason = 'no_attempt';
   for (const model of models.slice(0, BITLLM_MAX_MODELS)) {
     for (let attempt = 0; attempt <= retries; attempt++) {
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return { prompt: null, attempts };
+      if (remaining <= 0) return { prompt: null, attempts, reason: 'budget_exhausted' };
       attempts++;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), Math.min(perAttemptMs, remaining));
@@ -195,30 +195,32 @@ async function tryProvider({ baseUrl, key, models, messages, retries, perAttempt
         if (isUsableKey(key)) headers.Authorization = `Bearer ${key.trim()}`;
         const res = await fetchImpl(`${baseUrl}/chat/completions`, {
           method: 'POST', headers,
-          body: JSON.stringify({ model, messages, temperature: 0.8, max_tokens: 900 }),
+          body: JSON.stringify({ model, messages, temperature: 0.7, max_tokens: 700 }),
           signal: controller.signal,
         });
         if (res?.ok) {
           const data = await res.json().catch(() => null);
           const verdict = validatePrompt(contentOf(data));
-          if (verdict.ok) return { prompt: verdict.prompt, attempts };
+          if (verdict.ok) return { prompt: verdict.prompt, attempts, reason: null };
+          reason = `invalid:${verdict.reason}`;
           break; // invalid output: next model/provider, no retry
         }
-        const status = Number(res?.status) || 0;
+        const status = Number(res?.status) || 0; reason = `http_${status}`;
         retryable = RETRYABLE_STATUS.has(status);
         const retryAfter = Number(res?.headers?.get?.('retry-after'));
         if (Number.isFinite(retryAfter) && retryAfter > 0) retryAfterMs = Math.min(retryAfter * 1000, 10_000);
         if (!retryable) break; // e.g. model unavailable: next model
-      } catch {
+      } catch (e) {
+        reason = e?.name === 'AbortError' ? 'timeout' : 'network_error';
         retryable = true;
       } finally { clearTimeout(timer); }
       if (!retryable || attempt >= retries) break;
       const backoff = retryAfterMs ?? Math.min(1000 * 2 ** attempt, 8000);
-      if (Date.now() + backoff >= deadline) return { prompt: null, attempts };
+      if (Date.now() + backoff >= deadline) return { prompt: null, attempts, reason };
       await sleepImpl(backoff);
     }
   }
-  return { prompt: null, attempts };
+  return { prompt: null, attempts, reason };
 }
 
 async function discoverModels({ baseUrl, key, perAttemptMs, deadline, fetchImpl }) {
@@ -251,14 +253,14 @@ export async function generateResearchPrompt({
   timeoutMs = 30_000, totalTimeoutMs = null, sleepImpl = defaultSleep,
 } = {}) {
   const started = Date.now();
-  const done = (prompt, source, attempts) => ({ prompt, source, attempts, latencyMs: Date.now() - started });
-  if (typeof fetchImpl !== 'function') return done(fallback, 'fallback', 0);
+  const done = (prompt, source, attempts, reason = null) => ({ prompt, source, attempts, latencyMs: Date.now() - started, reason });
+  if (typeof fetchImpl !== 'function') return done(fallback, 'fallback', 0, 'no_fetch');
   const perAttemptMs = Math.max(1, Number(timeoutMs) || 30_000);
   const deadline = totalTimeoutMs ? started + Math.max(1, Number(totalTimeoutMs)) : Infinity;
   const messages = buildMessages({ kind, topic, priorReply, fallback });
   const bitllmBase = String(env?.BITLLM_BASE_URL || '').replace(/\/+$/, '');
   const bitllmConfigured = !!bitllmBase && !/PLACE_YOUR/i.test(bitllmBase);
-  let attempts = 0;
+  let attempts = 0; let reason = isUsableKey(env?.HMS_API_KEY) ? null : 'no_key';
 
   if (isUsableKey(env?.HMS_API_KEY)) {
     const primaryDeadline = bitllmConfigured && Number.isFinite(deadline)
@@ -269,7 +271,7 @@ export async function generateResearchPrompt({
       messages, retries: parseRetries(env), perAttemptMs,
       deadline: primaryDeadline, fetchImpl, sleepImpl,
     });
-    attempts += r.attempts;
+    attempts += r.attempts; reason = r.reason;
     if (r.prompt) return done(r.prompt, 'api', attempts);
   }
 
@@ -285,9 +287,9 @@ export async function generateResearchPrompt({
         baseUrl: bitllmBase, key: env?.BITLLM_API_KEY, models,
         messages, retries: 1, perAttemptMs, deadline, fetchImpl, sleepImpl,
       });
-      attempts += r.attempts;
+      attempts += r.attempts; reason = r.reason;
       if (r.prompt) return done(r.prompt, 'bitllm', attempts);
     }
   }
-  return done(fallback, 'fallback', attempts);
+  return done(fallback, 'fallback', attempts, reason || 'fallback');
 }
