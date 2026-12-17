@@ -63,30 +63,45 @@ watchdog in tmux. From then on everything is automatic:
   multiplier when that exceeds 1.2). Missing/stale multiplier data
   refuses fail-closed on every path; a proven pre-open ceiling
   refusal refunds the counted attempt.
-- **Multi-turn sessions (funded SDK only, 17 Dec 2026)**: protocol/SDK
-  low-level is multi-turn native (signed offers grant `maxTurns`, mostly
-  1024) but CLI/`runDirectSession` are single-turn, so
+- **Multi-turn sessions — DEFAULT for every agent (user order
+  17 Dec 2026: "always do multiple turn")**: protocol/SDK
+  low-level is multi-turn native (signed offers grant `maxTurns`,
+  mostly 1024) but CLI/`runDirectSession` are single-turn, so
   `agent/bridges/run-session-sdk-multi.mjs` loops
-  `ChannelSession.chatTurn()` 2-3 turns on one channel (full history,
-  per-turn tariff guard `forceSettlePayable <= escrow`, deadline stop
-  at <=525s left, settle verified prefix on any turn error, one
-  counted attempt per channel). Signed-offer only
-  (`offer.maxTurns >= TURNS`); escrow sizing sums Gn over all turns
-  (ceiling 27 unchanged, regime-B floor unchanged). Enable per funded
-  agent: `echo canary2 > <agent>/state/multi_turn_mode` (canary forces
-  parallel=1; `on2`/`on3` allow normal parallel). Rollback:
-  `echo off > <agent>/state/multi_turn_mode`. Friends/CLI/low-balance
-  always single-turn. Prompt pool: 48 initial + 24 follow-ups
-  (`agent/rust-fleet/src/prompt_pool.rs`, `prompts/session-prompts.md`).
-  Research prompt generator (optional): set `HMS_API_KEY` in
-  `.env` and a free OpenAI-compatible API
-  (`agent/bridges/prompt-gen.mjs`) writes the initial prompt from
-  the pool topic and each follow-up from the miner's last reply —
-  Provider chain: primary -> BitLLM fallback gateway (`BITLLM_BASE_URL`/`BITLLM_MODELS` best-first, empty=models discovery+ranking) -> pool. Capped-timeout (initial ~100s pre-open; follow-up 30s/attempt,
-  only with >600s channel life left), auto-retry, and the pool
-  above as fallback on any failure, so a saturated API can never
-  block or strand a channel. Session JSON reports
-  `prompt_sources`. No key = pool prompts exactly as before.
+  `ChannelSession.chatTurn()` on one channel (full history,
+  per-turn tariff guard `forceSettlePayable <= escrow`, deadline
+  stop at <=525s left, settle verified prefix on any turn error,
+  one counted attempt per channel). Default wanted turns scale
+  by mode/balance: starter/dip-queue 3, bootstrap 4,
+  funded-cli/funded-sdk 8 short; funded long 48-102 only via
+  explicit `canary48..102`/`on48..102` flag (32B, maxTurns>=128,
+  duration>=3000, escrow 1.6-2.5) with canary proof after attempt
+  reset before full long arm. Effective turns scale down by offer
+  `maxTurns` + channel duration; single-turn only as logged
+  fallback (`single_fallback_reason`: force maxTurns=1, offer
+  maxTurns<2, duration) or explicit
+  `echo off > <agent>/state/multi_turn_mode` emergency rollback.
+  Missing/invalid/`on` flag = scaled multi, never silent single.
+  Friends/low-balance multi executes via the SDK bridge under CLI
+  guards (escrow<=2.5, fee<=1.0, bridge ceiling 48x, daemon
+  refuses >=49x; `FUNDED_SDK=0`) — bridge use grants no funded
+  caps. Signed-offer/catalog paths multi; force path single
+  fallback only. Escrow sizing sums Gn over all turns (ceiling 27
+  funded unchanged, regime-B floor unchanged; voucher = Gn x
+  2e-8, escrow size buys nothing). Prompt pool: 48 initial + 24
+  follow-ups (`agent/rust-fleet/src/prompt_pool.rs`,
+  `prompts/session-prompts.md`). Research prompt generator
+  (optional): set `HMS_API_KEY` in `.env` and a free
+  OpenAI-compatible API (`agent/bridges/prompt-gen.mjs`) writes
+  the initial prompt from the pool topic and each follow-up from
+  the miner's last reply — provider chain: primary -> BitLLM
+  fallback gateway (`BITLLM_BASE_URL`/`BITLLM_MODELS` best-first,
+  empty=models discovery+ranking) -> pool. Capped-timeout
+  (initial ~100s pre-open; follow-up 30s/attempt, only with
+  >600s channel life left), auto-retry, pool fallback on any
+  failure, so a saturated API can never block or strand a
+  channel. Session JSON reports `prompt_sources`. No key = pool
+  prompts exactly as before.
 - **Fee-dip sniper** wakes low-balance wallets when the open fee
   falls to <=0.24 so fresh wallets can afford their first settle.
 - **Reclaim / automatic refund** (every discovered agent): per-cycle

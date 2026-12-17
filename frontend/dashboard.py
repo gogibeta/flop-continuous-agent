@@ -96,6 +96,7 @@ function agentCard(a){
   <div class="rows">
     <div><div class="k">Mode</div>${esc(a.balance_mode||"unknown")}</div>
     <div><div class="k">Attempts today</div>${esc(a.attempts_today??"-")} / ${esc(a.attempts_max??24)}</div>
+    <div><div class="k">Multi-turn (default)</div>${esc(a.multi_turn_default||a.multi_turn_mode||"scaled multi")}</div>
     <div><div class="k">Fee</div>${a.fee_mult!=null?Number(a.fee_mult).toFixed(1)+"x · "+fmt(a.fee_flop,3)+" FLOP":"unknown"}</div>
     <div><div class="k">Caps escrow/fee/ceil</div>${esc(a.effective_escrow_cap??"-")} / ${esc(a.effective_fee_max??"-")} / ${esc(a.effective_ceiling_mult??"-")}x</div>
     <div><div class="k">Next threshold</div>${esc(a.next_threshold||"-")}</div>

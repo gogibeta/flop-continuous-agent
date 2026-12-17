@@ -74,7 +74,7 @@ pub struct SpendCtx {
     pub mult: Option<f64>,
     pub now: i64,
     pub parallel: usize,
-    pub turns: usize, // 1 single; >1 multi-turn funded-sdk signed-offer only
+    pub turns: usize, // wanted turns: multi-turn default all agents (17 Dec user order)
     pub excluded_miners: BTreeSet<String>,
 }
 impl SpendCtx {
@@ -1381,11 +1381,20 @@ impl Engine {
         let target = spend_target(g, balance, fee, reserve, ratio, low);
         // Parallel >1 funded-sdk approved only; >85x spacing rule
         // forces single (counted attempts >=30min apart there).
-        // Multi-turn: funded-sdk approved only, never low/starter/
-        // CLI/friends. Canary forces parallel=1 (01 canary2 live).
-        let (mt_turns, mt_canary) = if sdk_path && st.cfg.funded_sdk_approved && !low && !starter {
-            parse_multi_turn_mode(&st.get("multi_turn_mode"))
-        } else { (1, false) };
+        // Multi-turn DEFAULT for every agent (user order 17 Dec:
+        // "always do multiple turn"): missing/invalid/on flag =
+        // scaled short multi (starter/dip 3, bootstrap 4,
+        // funded-cli/funded-sdk 8); explicit canaryN/onN honoured
+        // (long 48-102 funded-sdk approved only, canary proof
+        // after reset before full long arm); explicit off =
+        // emergency rollback only. Friends/low execute multi via
+        // the SDK bridge under CLI guards (escrow<=2.5, fee<=1.0,
+        // refuse >=49x) — bridge use grants no funded caps.
+        // Canary forces parallel=1.
+        let (mt_turns, mt_canary) = resolve_multi_turn(
+            &st.get("multi_turn_mode"), mode, balance, low, starter,
+            sdk_path && st.cfg.funded_sdk_approved);
+        st.put("multi_turn_default", &format!("{} turns canary={} mode={}", mt_turns, mt_canary as u8, mode.label()));
         let parallel = if mt_canary { 1 } else if sdk_path && st.cfg.funded_sdk_approved
             && mult.map(|m| m <= 85.0).unwrap_or(false) {
             st.cfg.max_parallel.clamp(1, 3)
@@ -1697,7 +1706,7 @@ impl Engine {
                 st.cool_miner(miner, 10.0, ctx.now);
                 continue;
             }
-            let (live_min, live_dur) = match self.live_offer(st, miner, &hash, ctx.low, ctx.escrow_cap, Some((choice.min_escrow, choice.max_duration))) {
+            let (live_min, live_dur, offer_max_turns) = match self.live_offer_turns(st, miner, &hash, ctx.low, ctx.escrow_cap, Some((choice.min_escrow, choice.max_duration)), ctx.turns) {
                 Some(x) => x,
                 None => {
                     st.log("INFO", &format!("spend: catalog miner {} no live mailbox offer — cooling 10m", miner), ctx.now);
@@ -1723,6 +1732,13 @@ impl Engine {
                 st.log("INFO", &format!("spend: catalog miner {} fleet-busy/full — next choice", miner), ctx.now);
                 continue;
             }
+            let duration = session_duration(g, Some(live_dur as f64));
+            let turns_eff = effective_turns(ctx.turns, duration as i64, offer_max_turns);
+            let fallback_reason = single_fallback_reason(ctx.turns, turns_eff, offer_max_turns, duration as i64, "offer");
+            if !fallback_reason.is_empty() {
+                st.log("INFO", &format!("spend: catalog miner {} single-turn fallback reason={} wanted_turns={} offer_max_turns={} duration={}", miner, fallback_reason, ctx.turns, offer_max_turns, duration), ctx.now);
+            }
+            let prompts = prompt_pool::session_prompts(ctx.prompt_idx, turns_eff, st.cfg.num as usize, ctx.attempts as usize);
             let req = SessionRequest {
                 label: "catalog-14b".into(),
                 miner: miner.clone(),
@@ -1730,12 +1746,14 @@ impl Engine {
                 endpoint: choice.origin.clone(),
                 escrow,
                 fee_estimate: ctx.fee,
-                duration: session_duration(g, Some(live_dur as f64)),
+                duration,
                 via: "offer".into(),
                 rpc: crate::rpc_pool::current(&self.cfg.rpc_url),
-                prompt: prompt_pool::PROMPT_POOL[ctx.prompt_idx % prompt_pool::PROMPT_POOL.len()].to_string(),
-                prompts: prompt_pool::session_prompts(ctx.prompt_idx, 1, st.cfg.num as usize, ctx.attempts as usize),
-                turns: 1,
+                prompt: prompts[0].clone(),
+                prompts,
+                turns: turns_eff,
+                wanted_turns: ctx.turns,
+                single_fallback_reason: fallback_reason,
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
                 sizing_reason: sizing.reason.clone(),
@@ -1819,6 +1837,12 @@ impl Engine {
             st.log("INFO", &format!("spend: live-pick miner {} fleet-busy/full — offer path", pick.miner), ctx.now);
             return None;
         }
+        // Force-open is protocol maxTurns=1: single-turn fallback
+        // only, reason logged + recorded (signed-offer multi is
+        // preferred on every path order above/below).
+        if ctx.turns > 1 {
+            st.log("INFO", &format!("spend: live-pick miner {} single-turn fallback reason=force_maxTurns1 wanted_turns={}", pick.miner, ctx.turns), ctx.now);
+        }
         let req = SessionRequest {
             label: "live-pick-force".into(),
             miner: pick.miner.clone(),
@@ -1832,6 +1856,8 @@ impl Engine {
             prompt: prompt_pool::PROMPT_POOL[ctx.prompt_idx % prompt_pool::PROMPT_POOL.len()].to_string(),
             prompts: prompt_pool::session_prompts(ctx.prompt_idx, 1, st.cfg.num as usize, ctx.attempts as usize),
             turns: 1,
+            wanted_turns: ctx.turns,
+            single_fallback_reason: if ctx.turns > 1 { "force_maxTurns1".into() } else { "explicit_off".into() },
             prompt_idx: ctx.prompt_idx,
             sdk_path: ctx.sdk_path,
             sizing_reason: sizing.reason.clone(),
@@ -1964,12 +1990,12 @@ impl Engine {
             } else {
                 session_duration(g, Some(live_dur as f64))
             };
-            let turns_eff = if ctx.turns > 1 && ctx.sdk_path {
-                deadline_turn_cap(duration as i64, ctx.turns)
-                    .min(if offer_max_turns > 0 { offer_max_turns as usize } else { 1 })
-            } else { 1 };
-            if ctx.turns > 1 && turns_eff < 2 {
-                st.log("INFO", &format!("spend: offer miner {} multi-turn downgraded single (offer_max_turns={} duration={})", cand.miner, offer_max_turns, duration), ctx.now);
+            let turns_eff = effective_turns(ctx.turns, duration as i64, offer_max_turns);
+            let fallback_reason = single_fallback_reason(ctx.turns, turns_eff, offer_max_turns, duration as i64, "offer");
+            if !fallback_reason.is_empty() {
+                st.log("INFO", &format!("spend: offer miner {} single-turn fallback reason={} wanted_turns={} offer_max_turns={} duration={}", cand.miner, fallback_reason, ctx.turns, offer_max_turns, duration), ctx.now);
+            } else if turns_eff < ctx.turns {
+                st.log("INFO", &format!("spend: offer miner {} multi-turn scaled wanted={} effective={} offer_max_turns={} duration={}", cand.miner, ctx.turns, turns_eff, offer_max_turns, duration), ctx.now);
             }
             let prompts = prompt_pool::session_prompts(ctx.prompt_idx, turns_eff, st.cfg.num as usize, ctx.attempts as usize);
             let req = SessionRequest {
@@ -1985,6 +2011,8 @@ impl Engine {
                 prompt: prompts[0].clone(),
                 prompts,
                 turns: turns_eff,
+                wanted_turns: ctx.turns,
+                single_fallback_reason: fallback_reason,
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
                 sizing_reason: sizing.reason.clone(),
@@ -2093,17 +2121,6 @@ impl Engine {
             None => false,
         }
     }
-    fn live_offer(
-        &self,
-        st: &AgentState,
-        miner: &str,
-        model_hash: &str,
-        low: bool,
-        escrow_cap: f64,
-        staging_terms: Option<(f64, i64)>,
-    ) -> Option<(f64, i64)> {
-        self.live_offer_turns(st, miner, model_hash, low, escrow_cap, staging_terms, 1).map(|(e, d, _)| (e, d))
-    }
     fn live_offer_turns(
         &self,
         st: &AgentState,
@@ -2158,7 +2175,7 @@ impl Engine {
             &format!(
                 "spend: CONFIRMED {} escrow={:.6} fee_est={:.6} (estimate, not paid fee) miner={} model={} duration={} via={} open_mode={} sizing={}",
                 req.label, req.escrow, req.fee_estimate, req.miner, req.model, req.duration, req.via,
-                if req.sdk_path { "sdk" } else { "cli49" }, req.sizing_reason
+                if req.sdk_path { "sdk" } else if req.turns > 1 { "sdk-multi-cli-guards" } else { "cli49" }, req.sizing_reason
             ),
             now,
         );
@@ -2171,11 +2188,18 @@ impl Engine {
             .unwrap_or_else(|| st.cfg.base_dir.join("run-settled-session.sh").display().to_string());
         let mut env: BTreeMap<String, String> = BTreeMap::new();
         env.insert("CONFIRM_SPEND".into(), "yes".into());
+        // Multi-turn executes via SDK bridge for EVERY agent;
+        // funded caps stay separate (FUNDED_SDK + SDK_MAX_MULT):
+        // friends/low multi = escrow<=2.5, fee<=1.0, ceiling 48x
+        // in bridge (daemon refuses >=49x pre-attempt).
         env.insert(
             "SESSION_OPEN_MODE".into(),
-            if req.sdk_path { "sdk".into() } else { "cli".into() },
+            if req.sdk_path || req.turns > 1 { "sdk".into() } else { "cli".into() },
         );
-        env.insert("SDK_MAX_MULT".into(), g.sdk_ceiling_mult_refuse.to_string());
+        env.insert("FUNDED_SDK".into(), if req.sdk_path { "1".into() } else { "0".into() });
+        env.insert("SDK_MAX_MULT".into(), if req.sdk_path {
+            g.sdk_ceiling_mult_refuse.to_string()
+        } else { "48".into() });
         env.insert("VIA".into(), req.via.clone());
         env.insert("FLOP_DIR".into(), st.cfg.base_dir.display().to_string());
         env.insert("AGENT".into(), st.cfg.address.clone());
@@ -2472,6 +2496,8 @@ impl Engine {
             "sizing_reason": req.sizing_reason,
             "attempt_id": attempt_id,
             "turns": req.turns,
+            "wanted_turns": req.wanted_turns,
+            "single_fallback_reason": req.single_fallback_reason,
             "prompt_idx": req.prompt_idx,
             "verified_turns": last.get("verified_turns").cloned().unwrap_or(json!(null)),
             "aggregate_gn": last.get("aggregate_gn").cloned().unwrap_or(json!(null)),
@@ -3387,11 +3413,38 @@ pub fn candidate_json(c: &Candidate) -> Value {
 
 /// Identity CLI cache: fresh only on a confirmed match timestamp
 /// within TTL; corrupt/future timestamps re-verify.
-/// Multi-turn mode flag: state/multi_turn_mode exact values
-/// canary2|canary3|on2|on3 (long strategy also canary4..8|on4..8,
-/// deadline/tariff-stopped in bridge, capped by offer maxTurns).
-/// Returns (turns, canary). Missing/off/invalid = (1,false)
-/// single-turn rollback. Funded-sdk approved only (caller gates).
+/// Multi-turn DEFAULT for every agent (user order 17 Dec 2026:
+/// "always do multiple turn"). Flag state/multi_turn_mode:
+/// missing/invalid/on = scaled short multi by mode/balance
+/// (starter/dip-queue 3, bootstrap 4, funded-cli/funded-sdk 8);
+/// canary = scaled short, parallel=1; canaryN/onN explicit
+/// (2..8 any agent; long 48..102 funded-sdk approved only —
+/// canary proof after attempt reset before full long arm);
+/// off = emergency rollback single-turn only. Effective turns
+/// then scale down by offer maxTurns + channel duration in
+/// effective_turns(); single only as logged fallback.
+pub fn scaled_default_turns(mode: BalanceMode, balance: f64, low: bool, starter: bool) -> usize {
+    if starter || low || balance < 0.90 { 3 }
+    else if balance < 3.0 { 4 }
+    else { match mode { BalanceMode::DipQueue => 3, BalanceMode::Bootstrap => 4, _ => 8 } }
+}
+pub fn resolve_multi_turn(flag: &str, mode: BalanceMode, balance: f64, low: bool, starter: bool, funded_sdk: bool) -> (usize, bool) {
+    let scaled = scaled_default_turns(mode, balance, low, starter);
+    match flag.trim() {
+        "off" => (1, false),
+        "canary" => (scaled.min(3), true),
+        "" | "on" => (scaled, false),
+        v => {
+            let (turns, canary) = parse_multi_turn_mode(v);
+            if turns <= 1 { (scaled, false) } // invalid = default multi, never silent single
+            else if is_long_turns(turns) && !funded_sdk { (scaled, canary) } // long funded-only; friends scaled short
+            else { (turns, canary) }
+        }
+    }
+}
+/// Explicit canaryN/onN parser. Missing/off/invalid = (1,false)
+/// here; resolve_multi_turn turns missing/invalid into the
+/// scaled default and honours only explicit off as single.
 pub fn parse_multi_turn_mode(v: &str) -> (usize, bool) {
     // canary2|canary3|on2|on3 short; canary48..102|on48..102 long
     // research channel (32B, maxTurns>=128, duration>=3000,
@@ -3430,6 +3483,23 @@ pub fn deadline_turn_cap(duration_secs: i64, wanted: usize) -> usize {
     if duration_secs >= 1200 { wanted.min(8) }
     else if duration_secs >= 900 { wanted.min(3) }
     else { wanted.min(2) }
+}
+/// Effective turns for one signed offer: wanted scaled by
+/// duration deadline + offer maxTurns (missing/0 maxTurns fails
+/// closed to single fallback, reason logged by caller).
+pub fn effective_turns(wanted: usize, duration_secs: i64, offer_max_turns: i64) -> usize {
+    if wanted <= 1 { return 1; }
+    deadline_turn_cap(duration_secs, wanted)
+        .min(if offer_max_turns > 0 { offer_max_turns as usize } else { 1 })
+        .max(1)
+}
+pub fn single_fallback_reason(wanted: usize, effective: usize, offer_max_turns: i64, duration_secs: i64, via: &str) -> String {
+    if effective > 1 { return String::new(); }
+    if wanted <= 1 { return "explicit_off".into(); }
+    if via == "force" { return "force_maxTurns1".into(); }
+    if offer_max_turns < 2 { return format!("offer_maxTurns={}", offer_max_turns); }
+    if is_long_turns(wanted) && duration_secs < 3000 { return format!("long_duration={}<3000", duration_secs); }
+    format!("duration={}", duration_secs)
 }
 pub fn identity_cache_fresh(verified_at: i64, now: i64, ttl_secs: i64) -> bool {
     verified_at > 0 && now >= verified_at && now - verified_at < ttl_secs
@@ -3617,5 +3687,20 @@ mod tests {
         assert_eq!(deadline_turn_cap(900, 8), 3);
         assert_eq!(deadline_turn_cap(600, 3), 2);
         assert_eq!(deadline_turn_cap(1200, 1), 1);
+        // Multi-turn default all agents (17 Dec user order):
+        assert_eq!(resolve_multi_turn("", BalanceMode::DipQueue, 0.07, true, false, false), (3, false));
+        assert_eq!(resolve_multi_turn("on", BalanceMode::Bootstrap, 2.45, false, false, false), (4, false));
+        assert_eq!(resolve_multi_turn("garbage", BalanceMode::FundedCli, 10.0, false, false, false), (8, false));
+        assert_eq!(resolve_multi_turn("", BalanceMode::FundedSdk, 64.0, false, false, true), (8, false));
+        assert_eq!(resolve_multi_turn("canary2", BalanceMode::FundedSdk, 64.0, false, false, true), (2, true));
+        assert_eq!(resolve_multi_turn("canary48", BalanceMode::FundedSdk, 64.0, false, false, true), (48, true));
+        assert_eq!(resolve_multi_turn("on48", BalanceMode::Bootstrap, 2.45, false, false, false), (4, false), "long funded-only, friend scaled");
+        assert_eq!(resolve_multi_turn("off", BalanceMode::FundedSdk, 64.0, false, false, true), (1, false), "explicit rollback only");
+        assert_eq!(effective_turns(8, 1200, 1024), 8);
+        assert_eq!(effective_turns(8, 900, 1024), 3);
+        assert_eq!(effective_turns(4, 1200, 1), 1);
+        assert_eq!(single_fallback_reason(4, 1, 1, 1200, "offer"), "offer_maxTurns=1");
+        assert_eq!(single_fallback_reason(4, 1, 1024, 1200, "force"), "force_maxTurns1");
+        assert_eq!(single_fallback_reason(8, 8, 1024, 1200, "offer"), "");
     }
 }

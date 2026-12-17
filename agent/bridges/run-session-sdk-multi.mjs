@@ -1,6 +1,9 @@
 #!/usr/bin/env node
-// run-session-sdk-multi.mjs — multi-turn SDK-direct session for
-// FUNDED agents only (17 Dec 2026, user-approved build).
+// run-session-sdk-multi.mjs — multi-turn SDK-direct session,
+// DEFAULT for every agent (user order 17 Dec 2026). Funded
+// long 48-102 canary-gated; friends/low scaled short multi
+// under CLI guards (daemon/wrapper pass escrow<=2.5, fee<=1.0,
+// SDK_MAX_MULT=48, FUNDED_SDK=0 — bridge grants no funded caps).
 //
 // Why a separate bridge: @flop-labs/sdk 0.17.2 runDirectSession
 // (and the CLI) run exactly ONE chat turn. The protocol itself
@@ -29,8 +32,10 @@
 //    zero verified turns follow the SDK refund path.
 //  - One attempt per channel: the daemon counts one attempt for
 //    the whole session; this bridge never reopens/retries a turn.
-//  - Guards unchanged: escrow <=27 funded-SDK cap, fee <=1.25,
-//    fee <=50% escrow, multiplier <=SDK_MAX_MULT (<=100x)
+//  - Guards unchanged: escrow <= passed cap (<=27 funded only,
+//    <=2.5 friends/low), fee <= passed cap (<=1.25 funded,
+//    <=1.0 friends/low), fee <=50% escrow, mult <=SDK_MAX_MULT
+//    (<=100x funded, 48x friends/low; daemon refuses >=49x)
 //    re-read fail-closed pre-open (exit 75 = proven no tx),
 //    max_tokens 1536/turn, duration 600-1200s.
 //
@@ -101,7 +106,7 @@ if (maxTokens !== 1536) fail(`MAX_TOKENS must stay 1536 per turn (hard guard), g
 if (turns >= 48) {
   if (!(maxDurationSeconds >= 3000 && maxDurationSeconds <= 3600)) fail(`long multi-turn MAX_DURATION must be 3000-3600, got ${maxDurationSeconds}`);
 } else if (!(maxDurationSeconds >= 600 && maxDurationSeconds <= 1200)) fail(`MAX_DURATION must be 600-1200, got ${maxDurationSeconds}`);
-if (!(feeEstimate > 0 && feeEstimate <= feeMax && feeMax <= 1.25)) fail(`fee estimate ${feeEstimate} outside (0, ${feeMax}] with funded-SDK fee_max <= 1.25`);
+if (!(feeEstimate > 0 && feeEstimate <= feeMax && feeMax <= 1.25)) fail(`fee estimate ${feeEstimate} outside (0, ${feeMax}] with fee_max <= 1.25 hard guard`);
 
 function parseFlopRaw(s, name) {
   const m = /^(\d+)(?:\.(\d{1,18}))?$/.exec(String(s).trim());
@@ -111,7 +116,7 @@ function parseFlopRaw(s, name) {
 const maxFlopRaw = parseFlopRaw(env.MAX_FLOP || '', 'MAX_FLOP');
 const escrowFlop = Number(env.MAX_FLOP);
 if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
-  fail(`escrow ${env.MAX_FLOP} outside 0.5-${escrowCap} (cap <= 27 hard guard, funded SDK only)`);
+  fail(`escrow ${env.MAX_FLOP} outside 0.5-${escrowCap} (cap <=27 funded / <=2.5 friends, wrapper-enforced)`);
 }
 if (feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
 if (turns >= 48 && !(escrowFlop >= 1.6 && escrowFlop <= 2.5)) fail(`long multi-turn escrow must be 1.6-2.5, got ${env.MAX_FLOP}`);
