@@ -281,7 +281,7 @@ pub fn classify_outcome_batch(
     if fresh && !channel.is_empty() {
         let coop = last_session.get("cooperative").and_then(|v| v.as_bool()).unwrap_or(false);
         if coop {
-            if coop_only_unproven(snapshot, last_session, mintfleet_vouchers_after) && batch_size <= 1 {
+            if coop_only_unproven(snapshot, last_session, mintfleet_vouchers_after) {
                 return Outcome::Unknown;
             }
             return Outcome::Settled;
@@ -302,7 +302,7 @@ pub fn classify_outcome_batch(
             }
         }
     }
-    if error_class == "opened" {
+    if matches!(error_class, "opened" | "toploc_evidence_missing" | "coop_close_stalled" | "ack_401") {
         return Outcome::Unknown;
     }
     if wrapper_rc == 0 {

@@ -174,7 +174,7 @@ const promptGenEnabled = promptGenRequested && promptGenKeyPresent;
 const promptTopic = env.PROMPT_TOPIC || '';
 const promptSources = prompts.map(() => 'fallback');
 const promptGenReasons = prompts.map(() => null);
-let outerReceipts = []; let outerSession = null; let outerStopped = null; let outerAcked = null;
+let outerReceipts = []; let outerSession = null; let outerStopped = null; let outerAcked = null; let outerEvidenceStatus = null; const bridgeStartedMs = Date.now();
 async function maybeGeneratePrompt(kind, fallback, timeoutMs, totalTimeoutMs, priorReply = '') {
   // Dynamic import: a partial deploy without prompt-gen.mjs must
   // degrade to pool prompts, never break the bridge.
@@ -420,23 +420,26 @@ try {
       const q = client.api?.query?.computeChannel?.channelToplocEvidence;
       if (typeof q !== 'function') return null;
       const v = await retry429(() => q(channelId), 'toplocEvidence');
-      return !!(v && (v.isSome === true || (v.isSome === undefined && String(v) !== 'None' && String(v) !== '')));
-    } catch { return null; }
+      const present = !!(v && (v.isSome === true || (v.isSome === undefined && String(v) !== 'None' && String(v) !== '')));
+      const status = present ? 'some' : 'none';
+      if (outerEvidenceStatus !== status) { outerEvidenceStatus = status; console.error(`sdk multi bridge: toploc evidence=${status}`); }
+      return present;
+    } catch (e) { if (outerEvidenceStatus !== 'unknown') { outerEvidenceStatus = 'unknown'; console.error(`sdk multi bridge: toploc evidence=unknown query failed: ${e?.message || e}`); } return null; }
   };
   const waitForSettlement = async () => {
     const gn = ackedGn();
     for (;;) {
       const { block, channel } = await retry429(() => rt.snapshot(channelId), 'snapshot');
       if (!channel || channel.state !== 'Open') throw new Error('cannot settle without a finalized Open channel');
-      const cap = channel.snapshotCap === null || channel.currentCap === null
-        ? 0n : channel.snapshotCap < channel.currentCap ? channel.snapshotCap : channel.currentCap;
-      if (block > channel.openedAt + channel.maxDuration || (gn > 0n && (cap <= 0n || gn > cap * channel.maxDuration))) {
+      const caps = [channel.snapshotCap, channel.currentCap].filter((v) => v !== null && v !== undefined);
+      const cap = caps.length ? caps.reduce((a, b) => a < b ? a : b) : null;
+      if (block > channel.openedAt + channel.maxDuration || (cap !== null && gn > 0n && (cap <= 0n || gn > cap * channel.maxDuration))) {
         await refund();
         throw new Error('channel refunded: verified work cannot settle within its calibrated lifetime');
       }
       const elapsed = block > channel.authoredOpenedAt ? block - channel.authoredOpenedAt : 1n;
       const duration = elapsed < channel.maxDuration ? elapsed : channel.maxDuration;
-      if (gn <= cap * duration) return block;
+      if (cap === null || gn <= cap * duration) return block;
       await sleepMs(6000);
     }
   };
@@ -464,19 +467,21 @@ try {
   // settlement, 'force' when evidence present but still Open past
   // grace, or throws with channel state for reclaim tracking.
   const pollEvidenceSettle = async (scanFrom) => {
-    const deadline = Date.now() + 600_000;
+    const wrapperBudgetMs = Number(env.WRAPPER_TIMEOUT_SECS || (isLong ? 4200 : 1800)) * 1000;
+    const deadline = Math.min(Date.now() + 600_000, bridgeStartedMs + wrapperBudgetMs - 120_000);
     for (;;) {
       const { block, channel } = await retry429(() => rt.snapshot(channelId), 'snapshot');
       if (!channel) throw new Error('channel disappeared during close poll');
       if (channel.state === 'Closed') {
-        return { channelId, txHash: null, cooperative: true, aggregateGn: ackedGn(), settlement_unknown_closed: true };
+        return { channelId, txHash: null, cooperative: null, aggregateGn: ackedGn(), settlement_unknown_closed: true };
       }
       if (channel.state === 'Settling') {
-        return { channelId, txHash: null, cooperative: false, force_posted: true, aggregateGn: ackedGn() };
+        return { channelId, txHash: null, cooperative: null, force_posted: false, settlement_unknown_closed: true, aggregateGn: ackedGn() };
       }
       const ev = await evidencePresent();
       const expired = block > channel.openedAt + channel.maxDuration;
-      if (ev === true && channel.state === 'Open' && (expired || Date.now() > deadline - 300_000)) return 'force';
+      const remainingBlocks = channel.openedAt + channel.maxDuration - block;
+      if (ev === true && channel.state === 'Open' && !expired && remainingBlocks <= 120n) return 'force';
       if (Date.now() > deadline || (expired && ev !== true)) {
         throw Object.assign(new Error(`cooperative close not settled; evidence=${ev} state=${channel.state} expired=${expired} (reclaim tracks channel)`), { code: 'RECONCILIATION_UNKNOWN' });
       }
@@ -500,7 +505,8 @@ try {
       if (polled !== 'force') return polled;
       if (forceAttempted) throw new Error('force settle already attempted once');
       forceAttempted = true;
-      await waitForSettlement();
+      const recheck = await retry429(() => rt.snapshot(channelId), 'snapshot');
+      if (recheck.channel?.state !== 'Open' || await evidencePresent() !== true || recheck.block > recheck.channel.openedAt + recheck.channel.maxDuration) throw Object.assign(new Error('force settle aborted: state/evidence changed on recheck (reclaim tracks channel)'), { code: 'RECONCILIATION_UNKNOWN' });
       const forced = await rt.chain.forceSettle(forceClaim());
       return { ...forced, cooperative: false, force_posted: true };
     }
@@ -612,8 +618,12 @@ try {
       // Refresh session-auth challenge before TTL expiry (ack 401
       // live at turn 16): rt.info updates the closure challenge.
       if (t > 0 && (t % 5 === 0 || Date.now() - lastInfoRefreshMs > 600_000)) {
-        try { await rt.info(channelId, key); lastInfoRefreshMs = Date.now(); console.error(`sdk multi bridge: session challenge refreshed before turn ${t + 1}`); }
-        catch (e) { console.error(`sdk multi bridge: challenge refresh failed: ${e?.message || e}`); }
+        let refreshed = false;
+        for (let attempt = 0; attempt < 2 && !refreshed; attempt++) {
+          try { await rt.info(channelId, key); lastInfoRefreshMs = Date.now(); refreshed = true; console.error(`sdk multi bridge: session challenge refreshed before turn ${t + 1}`); }
+          catch (e) { console.error(`sdk multi bridge: challenge refresh attempt ${attempt + 1} failed: ${e?.message || e}`); if (attempt === 0) await sleepMs(3000); }
+        }
+        if (!refreshed && ackedCheckpoint) { stoppedReason = outerStopped = 'challenge_refresh_failed: settling acked prefix, no unackable turn served'; break; }
       }
       // History band (est chars/4): short 16k, long ladder
       // 24k/32k/36k. Trim oldest pairs, keep initial + recent:
@@ -677,7 +687,7 @@ try {
       aggregate_gn: String(ackedGn()),
       per_turn_gn: receipts.map((r) => r.gN.toString()),
       per_turn_completion_tokens: receipts.map((r) => r.completionTokens?.toString() ?? null),
-      stopped_reason: stoppedReason,
+      stopped_reason: stoppedReason, evidence_status: outerEvidenceStatus,
       context_tokens: historyTokens,
       per_turn_latency_ms: turnLatenciesMs,
       avg_turn_latency_ms: turnLatenciesMs.length ? Math.round(turnLatenciesMs.reduce((a, b) => a + b, 0) / turnLatenciesMs.length) : null,
@@ -696,7 +706,7 @@ try {
         if (channel?.state === 'Open' && block > channel.openedAt + channel.maxDuration) await refund();
         else if (channel?.state !== 'Closed' && cause?.code !== 'RECONCILIATION_UNKNOWN') {
           const settled = await settlePrefix();
-          console.log(JSON.stringify({ reply: '', miner, channel: channelHex, settle_tx: settled.txHash, cooperative: !!settled.cooperative, force_posted: !!settled.force_posted, verified_turns: receipts.length, acked_turns: ackedCheckpoint.throughTurn + 1, acked_gn: String(ackedGn()), aggregate_gn: String(ackedGn()), per_turn_gn: receipts.map((r) => String(r.gN)), stopped_reason: outerStopped, open_mode: 'sdk-multi-recovery', max_fee_multiplier: `${sdkMaxMult}x` }));
+          console.log(JSON.stringify({ reply: '', miner, channel: channelHex, settle_tx: settled.txHash, cooperative: !!settled.cooperative, force_posted: !!settled.force_posted, verified_turns: receipts.length, acked_turns: ackedCheckpoint.throughTurn + 1, acked_gn: String(ackedGn()), aggregate_gn: String(ackedGn()), per_turn_gn: receipts.map((r) => String(r.gN)), stopped_reason: outerStopped, evidence_status: outerEvidenceStatus, open_mode: 'sdk-multi-recovery', max_fee_multiplier: `${sdkMaxMult}x` }));
           process.exit(0);
         }
       } else {
@@ -725,7 +735,7 @@ try {
     acked_gn: outerAcked ? String(outerAcked.aggregateGn) : null,
     per_turn_gn: outerReceipts.map((r) => String(r.gN)),
     cooperative: null,
-    stopped_reason: outerStopped,
+    stopped_reason: outerStopped, evidence_status: outerEvidenceStatus,
     channel: chan,
     recovery: chan ? 'inspect finalized channel and terminal events before retrying' : 'no channel reported',
   }));

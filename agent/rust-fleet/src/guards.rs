@@ -410,7 +410,9 @@ pub fn is_never_ack_error(error_class: &str) -> bool {
 /// demotion failure for slowness alone. Never-ack still counts (and
 /// cools 6h); fast failures still count. Regime breaker unchanged.
 pub fn counts_toward_blacklist(duration_secs: i64, error_class: &str) -> bool {
-    is_never_ack_error(error_class) || duration_secs <= 60
+    is_never_ack_error(error_class)
+        || matches!(error_class, "toploc_evidence_missing" | "coop_close_stalled" | "ack_401")
+        || duration_secs <= 60
 }
 
 /// Catalog path allowed only at <=60x, or within 2 catalog
@@ -1173,6 +1175,9 @@ mod tests {
         assert!(!counts_toward_blacklist(61, "opened"));
         assert!(counts_toward_blacklist(60, ""));
         assert!(counts_toward_blacklist(900, "ack_timeout"));
+        assert!(counts_toward_blacklist(3600, "toploc_evidence_missing"));
+        assert!(counts_toward_blacklist(3600, "coop_close_stalled"));
+        assert!(counts_toward_blacklist(3600, "ack_401"));
         // PendingAck stale >=15min -> NeverAck; fresh -> not.
         let now_ms = 1_765_000_000_000i64;
         let stale = serde_json::json!({"work":{"recentSessions":[
