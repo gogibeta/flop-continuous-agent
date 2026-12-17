@@ -1739,7 +1739,7 @@ impl Engine {
                 st.log("INFO", &format!("spend: catalog miner {} fleet-busy/full — next choice", miner), ctx.now);
                 continue;
             }
-            let duration = if is_long_turns(ctx.turns) { 3600 } else { session_duration(g, Some(live_dur as f64)) };
+            let duration = if is_long_turns(ctx.turns) { live_dur.clamp(2400, 3600) as u32 } else { session_duration(g, Some(live_dur as f64)) };
             let turns_eff = effective_turns(ctx.turns, duration as i64, offer_max_turns);
             let fallback_reason = single_fallback_reason(ctx.turns, turns_eff, offer_max_turns, duration as i64, "offer");
             if !fallback_reason.is_empty() {
@@ -2009,7 +2009,7 @@ impl Engine {
                 continue;
             }
             let duration = if is_long_turns(ctx.turns) {
-                3600
+                live_dur.clamp(2400, 3600) as u32
             } else {
                 session_duration(g, Some(live_dur as f64))
             };
@@ -2316,7 +2316,17 @@ impl Engine {
         // Reject a stale last_session entirely (finished_at <
         // attempt started_at): it is an earlier session's record
         // and its channel/error/cooperative prove nothing here.
-        let last_raw = st.get_json(&format!("last_session-{}.json", attempt_id)).unwrap_or_else(|| st.get_json("last_session.json").unwrap_or(json!({})));
+        // Batch attribution: NEVER fall back to shared last_session in
+        // a parallel batch (sibling record duplicates channel/Gn).
+        let last_raw = match st.get_json(&format!("last_session-{}.json", attempt_id)) {
+            Some(v) => v,
+            None if batch_size <= 1 => st.get_json("last_session.json").unwrap_or(json!({})),
+            None => json!({}),
+        };
+        let last_raw = if last_raw.get("miner").and_then(|v| v.as_str()).map(|m| m != req.miner).unwrap_or(false) {
+            st.log("WARN", "spend: last_session miner mismatch rejected (batch attribution guard)", now_epoch());
+            json!({})
+        } else { last_raw };
         let last = if session::last_session_stale(&snap, &last_raw) {
             st.log("WARN", &format!(
                 "spend: stale last_session rejected (finished_at={} < started_at={})",
@@ -2329,7 +2339,9 @@ impl Engine {
         };
         // Record the channel for reclaim in Rust too (wrapper
         // recorder failures were silent and stranded escrow).
-        if let Some(channel) = last.get("channel").and_then(|v| v.as_str()) {
+        let coop_settled = last.get("cooperative").and_then(|v| v.as_bool()).unwrap_or(false)
+            && last.get("settle_tx").and_then(|v| v.as_str()).map(|t| !t.is_empty()).unwrap_or(false);
+        if let Some(channel) = last.get("channel").and_then(|v| v.as_str()).filter(|_| !coop_settled) {
             match st.upsert_known_channel_full(
                 channel,
                 &req.miner,
@@ -2348,8 +2360,10 @@ impl Engine {
         }
         // Unknown channel reclaim tracking: any channel-context
         // id in wrapper output is upserted, not only last_session.
-        for cid in session::extract_channel_ids(&format!("{}\n{}", res.stdout, res.stderr)) {
-            let _ = st.upsert_known_channel_full(&cid, &req.miner, now, Some(req.escrow), Some(req.duration as i64));
+        if !coop_settled {
+            for cid in session::extract_channel_ids(&format!("{}\n{}", res.stdout, res.stderr)) {
+                let _ = st.upsert_known_channel_full(&cid, &req.miner, now, Some(req.escrow), Some(req.duration as i64));
+            }
         }
         if res.rc != 0 {
             let tail = session::stderr_tail(
@@ -2540,15 +2554,24 @@ impl Engine {
             "cap_gflops": req.cap_gflops,
             "per_turn_latency_ms": last.get("per_turn_latency_ms").cloned().unwrap_or(json!(null)),
             "avg_turn_latency_ms": last.get("avg_turn_latency_ms").cloned().unwrap_or(json!(null)),
-            "gn_per_turn": match last.get("aggregate_gn").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()) {
-                Some(gn) if req.turns > 0 => json!(gn / req.turns as f64), _ => json!(null) },
+            "gn_per_turn": match (last.get("aggregate_gn").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()),
+                last.get("verified_turns").and_then(|v| v.as_f64())) {
+                (Some(gn), Some(vt)) if vt > 0.0 => json!(gn / vt), _ => json!(null) },
+            "acked_turns": last.get("acked_turns").cloned().unwrap_or(json!(null)),
+            "acked_gn": last.get("acked_gn").cloned().unwrap_or(json!(null)),
+            "force_posted": last.get("force_posted").cloned().unwrap_or(json!(false)),
             "batch_id": batch_id,
             "batch_size": batch_size,
             // Parallel attribution: shared snapshot delta is the
             // BATCH total; per-record own delta is unknown (null)
             // in a batch, never triple-counted.
-            "voucher_delta_batch": match (snap.get("mintfleet_vouchers_before").and_then(crate::util::json_f64), mf_v) {
-                (Some(b), Some(a)) => json!(a - b), _ => json!(null) },
+            // Batch total written once only for single sessions;
+            // parallel records carry expected own (Gn*2e-8) below,
+            // never a duplicated shared delta.
+            "voucher_delta_batch": if batch_size <= 1 {
+                match (snap.get("mintfleet_vouchers_before").and_then(crate::util::json_f64), mf_v) {
+                    (Some(b), Some(a)) => json!(a - b), _ => json!(null) }
+            } else { json!(null) },
             "voucher_delta_own": if batch_size <= 1 {
                 match (snap.get("mintfleet_vouchers_before").and_then(crate::util::json_f64), mf_v) {
                     (Some(b), Some(a)) => json!(a - b), _ => json!(null) }
@@ -3523,7 +3546,7 @@ pub fn is_long_turns(turns: usize) -> bool { turns >= 17 }
 /// Context is the Gn lever: retained history is re-read every
 /// turn, so Gn/turn grows toward 1.0-1.8M on 14B.
 pub fn long_context_tokens(turns: usize) -> usize {
-    if turns >= 25 { 36_000 } else if turns >= 18 { 32_000 } else if turns >= 17 { 24_000 } else { 16_000 }
+    if turns >= 17 { 24_000 } else { 16_000 } // 24k band: serve-latency/settle tradeoff vs 36k (188s/turn, ack401)
 }
 /// Regime-B long escrow: 1.6 funded-SDK / 1.0 low+friends.
 /// Top replicable settle: 14B 30 turns, 39.8M Gn, 0.796
@@ -3535,7 +3558,7 @@ pub fn long_escrow(sdk_path: bool) -> f64 { if sdk_path { 1.6 } else { 1.0 } }
 /// at >=100 wanted, 2.0 at >=64, capped by balance-fee-reserve;
 /// below 1.0 affordable returns 1.0 so affordability gate skips.
 pub fn long_escrow_for(turns: usize, sdk_path: bool, balance: f64, fee: f64, reserve: f64) -> f64 {
-    let target = if turns >= 100 { 2.5 } else if turns >= 64 { 2.0 } else { long_escrow(sdk_path) };
+    let _ = turns; let target = long_escrow(sdk_path); // reachable Gn (cap/time) << 78M tariff cap of 1.6; 2.5 was waste
     let affordable = balance - fee - reserve;
     if affordable < 1.0 { 1.0 } else { target.min(affordable) }
 }
@@ -3544,8 +3567,8 @@ pub fn long_escrow_for(turns: usize, sdk_path: bool, balance: f64, fee: f64, res
 /// minEscrow<=1.6, miner capGflopsPerSec>=1000 where data
 /// exists (unknown cap allowed, deprioritised in sort).
 pub fn long_offer_ok(params_b: f64, offer_max_turns: i64, live_dur: i64, live_min: f64, cap_gflops: Option<f64>) -> bool {
-    params_b >= 14.0 && offer_max_turns >= 64 && live_dur >= 3600 && live_min <= 1.6
-        && cap_gflops.map(|c| c >= 1000.0).unwrap_or(true)
+    params_b >= 14.0 && offer_max_turns >= 64 && live_dur >= 2400 && live_min <= 1.6
+        && cap_gflops.map(|c| c >= 4000.0).unwrap_or(true) // settleable ceiling cap*3300 blocks
 }
 /// Deadline-feasible turn cap from channel duration: first turn
 /// + follow-ups, bridge stops when <=525s remain and aborts
@@ -3555,7 +3578,7 @@ pub fn long_offer_ok(params_b: f64, offer_max_turns: i64, live_dur: i64, live_mi
 pub fn deadline_turn_cap(duration_secs: i64, wanted: usize) -> usize {
     if wanted <= 1 { return 1; }
     if is_long_turns(wanted) {
-        return if duration_secs >= 3600 { wanted.min(128) } else { 1 };
+        return if duration_secs >= 2400 { wanted.min(128) } else { 1 };
     }
     if duration_secs >= 1200 { wanted.min(8) }
     else if duration_secs >= 900 { wanted.min(3) }
@@ -3575,7 +3598,7 @@ pub fn single_fallback_reason(wanted: usize, effective: usize, offer_max_turns: 
     if wanted <= 1 { return "explicit_off".into(); }
     if via == "force" { return "force_maxTurns1".into(); }
     if offer_max_turns < 2 { return format!("offer_maxTurns={}", offer_max_turns); }
-    if is_long_turns(wanted) && duration_secs < 3600 { return format!("long_duration={}<3600", duration_secs); }
+    if is_long_turns(wanted) && duration_secs < 2400 { return format!("long_duration={}<2400", duration_secs); }
     format!("duration={}", duration_secs)
 }
 pub fn identity_cache_fresh(verified_at: i64, now: i64, ttl_secs: i64) -> bool {
@@ -3765,20 +3788,21 @@ mod tests {
         assert_eq!(parse_multi_turn_mode("canaryLong"), (128, true));
         assert_eq!(parse_multi_turn_mode("onLong"), (128, false));
         assert_eq!(deadline_turn_cap(3600, 128), 128);
-        assert_eq!(deadline_turn_cap(3000, 30), 1);
+        assert_eq!(deadline_turn_cap(3000, 30), 30); assert_eq!(deadline_turn_cap(1200, 30), 1);
         assert_eq!(long_context_tokens(17), 24_000);
-        assert_eq!(long_context_tokens(24), 32_000);
-        assert_eq!(long_context_tokens(30), 36_000);
+        assert_eq!(long_context_tokens(24), 24_000);
+        assert_eq!(long_context_tokens(128), 24_000);
         assert_eq!(long_context_tokens(8), 16_000);
         assert_eq!(long_escrow(true), 1.6);
         assert_eq!(long_escrow(false), 1.0);
-        assert!(long_offer_ok(14.0, 64, 3600, 1.6, Some(1000.0)));
+        assert!(long_offer_ok(14.0, 64, 3600, 1.6, Some(4000.0)));
         assert!(long_offer_ok(32.0, 1024, 3600, 0.49, None), "32B opportunistic, unknown cap allowed");
         assert!(!long_offer_ok(8.0, 1024, 3600, 0.49, Some(5000.0)), "8B not long");
         assert!(!long_offer_ok(14.0, 32, 3600, 0.49, Some(5000.0)), "maxTurns<64");
-        assert!(!long_offer_ok(14.0, 1024, 1200, 0.49, Some(5000.0)), "duration<3600");
+        assert!(!long_offer_ok(14.0, 1024, 1200, 0.49, Some(5000.0)), "duration<2400");
+        assert!(long_offer_ok(14.0, 1024, 2400, 0.49, Some(5000.0)), "2400 duration long ok");
         assert!(!long_offer_ok(14.0, 1024, 3600, 1.7, Some(5000.0)), "minEscrow>1.6");
-        assert!(!long_offer_ok(14.0, 1024, 3600, 0.49, Some(999.0)), "known cap<1000 gated");
+        assert!(!long_offer_ok(14.0, 1024, 3600, 0.49, Some(3999.0)), "known cap<4000 gated");
         assert_eq!(parse_multi_turn_mode("CANARY2"), (1, false));
         assert_eq!(deadline_turn_cap(1200, 8), 8);
         assert_eq!(deadline_turn_cap(900, 8), 3);
@@ -3792,8 +3816,8 @@ mod tests {
         assert_eq!(resolve_multi_turn("canary2", BalanceMode::FundedSdk, 64.0, false, false, true), (2, true));
         assert_eq!(resolve_multi_turn("canary17", BalanceMode::FundedSdk, 64.0, false, false, true), (17, true));
         assert_eq!(resolve_multi_turn("canary17", BalanceMode::Bootstrap, 2.45, false, false, false), (17, true), "long explicit any agent, escrow 1.0 low");
-        assert_eq!(long_escrow_for(128, true, 64.0, 0.32, 1.2), 2.5);
-        assert!((long_escrow_for(128, false, 3.34, 0.32, 1.2) - 1.82).abs() < 1e-9);
+        assert_eq!(long_escrow_for(128, true, 64.0, 0.32, 1.2), 1.6);
+        assert_eq!(long_escrow_for(128, false, 3.34, 0.32, 1.2), 1.0);
         assert_eq!(resolve_multi_turn("off", BalanceMode::FundedSdk, 64.0, false, false, true), (1, false), "explicit rollback only");
         assert_eq!(effective_turns(8, 1200, 1024), 8);
         assert_eq!(effective_turns(8, 900, 1024), 3);

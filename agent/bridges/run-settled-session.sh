@@ -127,7 +127,7 @@ fail() {
   if [ -n "${OUT_DIR:-}" ] && [ -d "$OUT_DIR" ]; then
     printf '%s\n' "$msg" > "$OUT_DIR/failure.txt" 2>/dev/null || echo "WARN: could not write $OUT_DIR/failure.txt" >&2
     mkdir -p "$FLOP_DIR/state" 2>/dev/null || true
-    python3 - "$FLOP_DIR/state/last_session.json" "$code" "$msg" \
+    python3 - "$FLOP_DIR/state/last_session-${SESSION_ATTEMPT_ID:-solo}.json" "$code" "$msg" \
       "${MINER:-}" "${MODEL:-}" "${MAX_FLOP:-0}" "${MAX_DURATION:-0}" \
       "${FEE_ESTIMATE:-0}" "${BAL_BEFORE:-unknown}" "${SESSION_STARTED_AT:-0}" \
       "${VIA:-}" "${ENDPOINT:-}" <<'PYEOF' || echo "WARN: could not write preflight last_session.json" >&2
@@ -205,7 +205,7 @@ except ValueError:
     sdk_mult = -1
 long_mode = 17 <= turns <= 128
 # Long escrow band is exact: 1.6 funded / 1.0 low; long duration 3600.
-long_ok = (not long_mode) or (duration == 3600 and 1.0 <= esc <= 2.5)
+long_ok = (not long_mode) or (2400 <= duration <= 3600 and 1.0 <= esc <= 2.5)
 max_duration = 3600 if (funded or long_mode) else 1200
 ok = (0.5 <= esc <= cap <= hard_cap and 0 < fee <= fee_max <= hard_fee
       and 600 <= duration <= max_duration and long_ok
@@ -616,7 +616,10 @@ cooperative = field("cooperative", "cooperativeClose", "cooperative_close")
 err_l = (err + " " + text).lower()
 # Never-ack first (17 Dec): miner never accepted -> daemon cools 6h.
 # Runtime/genesis fail-fast classes are proven pre-open (refundable).
-if "ack_timeout" in err_l or "ack timeout" in err_l or ("pendingack" in err_l and "timeout" in err_l):
+verified_n = obj.get("verified_turns") or obj.get("acked_turns") or 0
+if verified_n:
+    error_class = "opened"  # verified progress: never never-ack/preopen class
+elif "ack_timeout" in err_l or "ack timeout" in err_l or ("pendingack" in err_l and "timeout" in err_l):
     error_class = "ack_timeout"
 elif "force_open_expired" in err_l or "force open expired" in err_l or "forceopenexpired" in err_l:
     error_class = "force_open_expired"
@@ -644,6 +647,8 @@ elif "offernonceused" in err_l.replace(" ", "") or "nonce" in err_l and "used" i
     error_class = "nonce_used"
 elif "no live signed offer" in err_l or "no signed offer" in err_l or "no live offer" in err_l or "no offers" in err_l:
     error_class = "no_live_offer"
+elif int(sys.argv[4]) == 75 and not channel:
+    error_class = "preflight_bridge"
 elif channel:
     error_class = "opened"
 else:
@@ -664,6 +669,12 @@ row = {
     "stopped_reason": obj.get("stopped_reason"),
     "aggregate_gn": obj.get("aggregate_gn"),
     "per_turn_gn": obj.get("per_turn_gn"),
+    "acked_turns": obj.get("acked_turns"),
+    "acked_gn": obj.get("acked_gn"),
+    "force_posted": obj.get("force_posted"),
+    "per_turn_latency_ms": obj.get("per_turn_latency_ms"),
+    "avg_turn_latency_ms": obj.get("avg_turn_latency_ms"),
+    "context_tokens": obj.get("context_tokens"),
 }
 tmp = dst + ".tmp." + str(os.getpid())
 json.dump(row, open(tmp, "w"), indent=2); os.replace(tmp, dst)
