@@ -337,7 +337,7 @@ try {
   // headroom and prefer the longest-lived matching offer; refusal
   // here is pre-open (attempt refunded, no fee).
   let headBlock = 0n;
-  try { headBlock = BigInt(String(await retry429(() => client.api.query.system.number(), 'head'))); } catch {}
+  try { headBlock = BigInt(String(await retry429(() => client.api.query.system.number(), 'head'))); } catch (e) { throw new Error(`RPC_FAILED head block unreadable, expiry gate fail-closed pre-open: ${e?.message || e}`); }
   const mine = offers.filter(({ offer }) => sameAccount(offer.miner, miner));
   const signedList = mine.filter(({ offer }) => !offer.forward
     && u8aEq(offer.modelHash, identity.modelHash) && offer.precision === identity.precision
@@ -346,6 +346,8 @@ try {
     && offer.maxDuration >= rt.maxDuration
     && (headBlock === 0n || BigInt(offer.expiry ?? 0) > headBlock + 60n))
     .sort((a, b) => {
+      const tier = (o) => headBlock > 0n && BigInt(o.offer.expiry ?? 0) >= headBlock + 120n ? 0 : 1;
+      if (tier(a) !== tier(b)) return tier(a) - tier(b);
       const pa = BigInt(a.offer.pricePerGn ?? 0), pb = BigInt(b.offer.pricePerGn ?? 0);
       if (pa !== pb) return pa < pb ? -1 : 1;
       return Number(BigInt(b.offer.expiry ?? 0) - BigInt(a.offer.expiry ?? 0));
@@ -358,7 +360,7 @@ try {
   }
   // Try up to 3 offers: ancient-birth/invalid-tx is proven
   // never-included, safe to retry next offer (live 17 Dec).
-  let openedTx = null; let lastCause = null;
+  let openedTx = null; let lastCause = null; let chosenOffer = signed.offer;
   for (const cand of signedList.slice(0, 3)) {
     const accepted = {
       agent: rt.agentAddress, offer: cand.offer, measuredRoot: identity.measuredRoot,
@@ -367,7 +369,7 @@ try {
     const open = { ...accepted, minerSignature: cand.minerSignature,
       agentSignature: signOfferAcceptance(rt.genesisHash, accepted, key) };
     const expectedId = channelIdV1(rt.genesisHash, decodeAddress(rt.agentAddress), decodeAddress(miner), cand.offer.nonce);
-    try { openedTx = await rt.chain.openChannelWithOffer(open); break; }
+    try { openedTx = await rt.chain.openChannelWithOffer(open); chosenOffer = cand.offer; break; }
     catch (cause) {
       lastCause = cause;
       const msg = String(cause?.message || cause);
@@ -383,7 +385,7 @@ try {
   if (!openedTx) throw new Error(`all ${Math.min(3, signedList.length)} offers invalid-tx (ancient birth); no channel submitted`, { cause: lastCause });
   channelId = openedTx.channelId;
   const channelHex = u8aToHex(channelId);
-  console.error(`sdk multi bridge: channel ${channelHex} opened, offer maxTurns=${signed.offer.maxTurns}`);
+  console.error(`sdk multi bridge: channel ${channelHex} opened, offer maxTurns=${chosenOffer.maxTurns}`);
 
   // --- session phase (mirrors runDirectSession) ---
   let session = null;
@@ -532,7 +534,7 @@ try {
       || !u8aEq(opened.modelHash, identity.modelHash) || !u8aEq(opened.measuredRoot, identity.measuredRoot)
       || !u8aEq(opened.decodePolicyHash, identity.decodePolicyHash) || opened.precision !== identity.precision
       || opened.escrow !== maxFlopRaw) throw new Error('finalized channel identity mismatch');
-    if (!u8aEq(signed.offer.enclaveKey, opened.enclaveKey)) throw new Error('offer enclave key mismatch');
+    if (!u8aEq(chosenOffer.enclaveKey, opened.enclaveKey)) throw new Error('offer enclave key mismatch');
     const info = await rt.info(channelId, key);
     const advertised = info.modelIdentity;
     if (!sameAccount(info.minerAddress, miner) || !u8aEq(info.enclaveKey, opened.enclaveKey)) {
