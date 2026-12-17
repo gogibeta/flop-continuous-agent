@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // run-session-sdk-multi.mjs — multi-turn SDK-direct session,
 // DEFAULT for every agent (user order 17 Dec 2026). Funded
-// long 48-102 canary-gated; friends/low scaled short multi
+// regime-B long 17-30 canary ladder (17@24k -> 24@32k ->
+// 30@32-36k history, 14B primary/32B opportunistic, offer
+// duration3600/maxTurns>=64/minEscrow<=1.6, escrow 1.6 funded
+// /1.0 low); friends/low scaled short multi
 // under CLI guards (daemon/wrapper pass escrow<=2.5, fee<=1.0,
 // SDK_MAX_MULT=48, FUNDED_SDK=0 — bridge grants no funded caps).
 //
@@ -22,8 +25,12 @@
 //    force-open is maxTurns=1 in the SDK and is refused here.
 //  - Per-turn tariff guard in preAcceptReceipt (before ack):
 //    forceSettlePayable(basePerTurn, verified+1, cumulative Gn,
-//    pricePerGn) <= escrow, else that turn is refused unacked
-//    and the verified prefix settles cooperatively.
+//    pricePerGn) <= escrow, AND long mode cumulativeGn*2e-8*
+//    1.025 <= escrow (regime-B voucher value +2.5%), else that
+//    turn is refused unacked and the verified prefix settles.
+//  - Long latency abort: average turn latency >100s after
+//    >=3 verified turns stops follow-ups, settles prefix
+//    (30 turns must fit the 3600s channel with close buffer).
 //  - Deadline-aware stop: a follow-up turn starts only if
 //    >525s (255s max text turn + 270s close/DA buffer) remain
 //    in the channel lifetime; otherwise settle the prefix.
@@ -96,15 +103,19 @@ if (env.SDK_MAX_MULT) {
 if (!miner || !model || !endpoint) fail('MINER, MODEL and ENDPOINT are required');
 if (!endpoint.startsWith('https://')) fail(`ENDPOINT must be an https origin, got: ${endpoint}`);
 if (via !== 'offer') fail(`multi-turn is signed-offer only, VIA must be offer, got: ${via}`);
-if (!(turns >= 2 && turns <= 102)) fail(`TURNS must be 2..102 for the multi bridge, got ${env.TURNS}`);
+if (!((turns >= 2 && turns <= 8) || (turns >= 17 && turns <= 30))) fail(`TURNS must be 2..8 short or 17..30 regime-B long for the multi bridge, got ${env.TURNS}`);
+const isLong = turns >= 17;
+const expectedHistory = turns >= 25 ? 36000 : turns >= 18 ? 32000 : turns >= 17 ? 24000 : 16000;
+const historyTokens = Number(env.HISTORY_TOKENS || expectedHistory);
+if (historyTokens !== expectedHistory) fail(`HISTORY_TOKENS must be ${expectedHistory} for TURNS=${turns} (ladder 17@24k/24@32k/30@36k), got ${env.HISTORY_TOKENS}`);
 if (!Array.isArray(prompts) || prompts.length !== turns || prompts.some((p) => typeof p !== 'string' || !p.trim())) {
   fail(`PROMPTS_JSON must hold exactly ${turns} non-empty prompt strings`);
 }
 if (env.PROMPT && env.PROMPT !== prompts[0]) fail('PROMPT must equal PROMPTS_JSON[0]');
-if (maxTokens !== 1536) fail(`MAX_TOKENS must stay 1536 per turn (hard guard), got ${maxTokens}`);
-// Long research channel (48-102 turns) needs duration>=3000;
-if (turns >= 48) {
-  if (!(maxDurationSeconds >= 3000 && maxDurationSeconds <= 3600)) fail(`long multi-turn MAX_DURATION must be 3000-3600, got ${maxDurationSeconds}`);
+if (!(maxTokens >= 1024 && maxTokens <= 1536)) fail(`MAX_TOKENS must be 1024-1536 per turn (hard guard), got ${maxTokens}`);
+// Regime-B long channel (17-30 turns) needs a 3600s channel.
+if (isLong) {
+  if (maxDurationSeconds !== 3600) fail(`long multi-turn MAX_DURATION must be 3600, got ${maxDurationSeconds}`);
 } else if (!(maxDurationSeconds >= 600 && maxDurationSeconds <= 1200)) fail(`MAX_DURATION must be 600-1200, got ${maxDurationSeconds}`);
 if (!(feeEstimate > 0 && feeEstimate <= feeMax && feeMax <= 1.25)) fail(`fee estimate ${feeEstimate} outside (0, ${feeMax}] with fee_max <= 1.25 hard guard`);
 
@@ -119,7 +130,10 @@ if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
   fail(`escrow ${env.MAX_FLOP} outside 0.5-${escrowCap} (cap <=27 funded / <=2.5 friends, wrapper-enforced)`);
 }
 if (feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
-if (turns >= 48 && !(escrowFlop >= 1.6 && escrowFlop <= 2.5)) fail(`long multi-turn escrow must be 1.6-2.5, got ${env.MAX_FLOP}`);
+if (isLong) {
+  const wantEscrow = env.FUNDED_SDK === '1' ? 1.6 : 1.0;
+  if (Math.abs(escrowFlop - wantEscrow) > 1e-9) fail(`long multi-turn escrow must be ${wantEscrow} (${env.FUNDED_SDK === '1' ? 'funded' : 'low'}), got ${env.MAX_FLOP}`);
+}
 
 
 // RPC 429 failover (17 Dec live: GetBlock RPS 429 killed 8/11
@@ -175,7 +189,7 @@ if (DRY) {
     session_options: {
       miner, model, endpoint, via, rpc, indexerUrl,
       maxFlop: env.MAX_FLOP, maxFlopRaw: maxFlopRaw.toString(),
-      maxTokens, maxDurationSeconds, turns,
+      maxTokens, maxDurationSeconds, turns, historyTokens, long: isLong,
       promptChars: prompts.map((p) => p.length),
       maxFeeMultiplierRaw: (sdkMaxMult * SCALE).toString(),
       maxFeeMultiplier: `${sdkMaxMult}x`,
@@ -316,7 +330,7 @@ try {
     && sameAccount(offer.miner, miner)
     && u8aEq(offer.modelHash, identity.modelHash) && offer.precision === identity.precision
     && offer.minEscrow <= maxFlopRaw
-    && offer.maxTurns >= (turns >= 48 ? 128 : turns)
+    && offer.maxTurns >= (isLong ? 64 : turns)
     && offer.maxDuration >= rt.maxDuration);
   if (!signed) {
     throw new Error(`no live signed offer matches the miner, model, escrow, duration and maxTurns>=${turns}; verify the offer source or wait for fresh terms. No channel was submitted`);
@@ -438,6 +452,7 @@ try {
     const channelDeadlineMs = Date.now() + maxDurationSeconds * 1000 * Number(remainingBlocks) / Number(rt.maxDuration);
     const messages = [];
     let lastReply = '';
+    const turnLatenciesMs = [];
     for (let t = 0; t < turns; t++) {
       if (t > 0 && channelDeadlineMs - Date.now() <= TURN_BUDGET_MS) {
         stoppedReason = outerStopped = `deadline: ${Math.max(0, Math.round((channelDeadlineMs - Date.now()) / 1000))}s left <= 525s turn+close budget`;
@@ -464,23 +479,42 @@ try {
           break;
         }
       }
-      // History band 12-16k tokens (est chars/4): trim oldest
-      // pairs, keep initial + recent, so Gn/turn stays in band
-      // and context never blows the miner/tariff guard.
-      while (messages.length > 4 && messages.reduce((a, m) => a + m.content.length / 4, 0) > 16000) {
+      // Long latency abort: slow miners cannot finish 30 turns
+      // in 3600s; settle the verified prefix instead of
+      // stranding escrow at the deadline.
+      if (isLong && turnLatenciesMs.length >= 3) {
+        const avgMs = turnLatenciesMs.reduce((a, b) => a + b, 0) / turnLatenciesMs.length;
+        if (avgMs > 100_000) {
+          stoppedReason = outerStopped = `latency: avg turn ${Math.round(avgMs / 1000)}s > 100s after ${turnLatenciesMs.length} turns`;
+          console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
+          break;
+        }
+      }
+      // History band (est chars/4): short 16k, long ladder
+      // 24k/32k/36k. Trim oldest pairs, keep initial + recent:
+      // retained context is re-read every turn, Gn/turn is the
+      // regime-B lever (1.0-1.8M Gn/turn on 14B at 32-36k).
+      while (messages.length > 4 && messages.reduce((a, m) => a + m.content.length / 4, 0) > historyTokens) {
         messages.splice(1, 2);
       }
       messages.push({ role: 'user', content: prompts[t] });
       const request = { version, model, messages: [...messages], max_tokens: maxTokens };
       encodeChatTurnEnvelope(request);
       let receipt;
+      const turnStartedMs = Date.now();
       try {
         receipt = await session.chatTurn(request, (turn) => {
+          const cumulativeGn = session.aggregateGn() + turn.gN;
           const payable = forceSettlePayable(
             rt.basePerTurn, session.turnsVerified() + 1,
-            session.aggregateGn() + turn.gN, opened.pricePerGn);
+            cumulativeGn, opened.pricePerGn);
           if (payable > maxFlopRaw) {
             throw new Error(`turn tariff exceeds escrow (payable ${payable} > escrow ${maxFlopRaw})`);
+          }
+          // Regime-B tariff guard: voucher value of cumulative
+          // Gn (Gn*2e-8) +2.5% must stay within escrow.
+          if (isLong && cumulativeGn * 205n * 100_000_000n > maxFlopRaw) {
+            throw new Error(`turn tariff exceeds escrow (cumulativeGn ${cumulativeGn} *2e-8*1.025 > escrow ${escrowFlop})`);
           }
           if (structured) renderDirectChat(turn, request);
         });
@@ -493,6 +527,7 @@ try {
         break;
       }
       receipts.push(receipt);
+      turnLatenciesMs.push(Date.now() - turnStartedMs);
       lastReply = structured
         ? renderDirectChat(receipt, request).content
         : new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
@@ -513,6 +548,9 @@ try {
       per_turn_gn: receipts.map((r) => r.gN.toString()),
       per_turn_completion_tokens: receipts.map((r) => r.completionTokens?.toString() ?? null),
       stopped_reason: stoppedReason,
+      context_tokens: historyTokens,
+      per_turn_latency_ms: turnLatenciesMs,
+      avg_turn_latency_ms: turnLatenciesMs.length ? Math.round(turnLatenciesMs.reduce((a, b) => a + b, 0) / turnLatenciesMs.length) : null,
       prompt_sources: promptSources.slice(0, receipts.length),
       prompt_gen_reasons: promptGenReasons.slice(0, receipts.length),
       finish_reason: receipts[receipts.length - 1]?.finishReason,

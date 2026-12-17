@@ -73,10 +73,19 @@ watchdog in tmux. From then on everything is automatic:
   stop at <=525s left, settle verified prefix on any turn error,
   one counted attempt per channel). Default wanted turns scale
   by mode/balance: starter/dip-queue 3, bootstrap 4,
-  funded-cli/funded-sdk 8 short; funded long 48-102 only via
-  explicit `canary48..102`/`on48..102` flag (32B, maxTurns>=128,
-  duration>=3000, escrow 1.6-2.5) with canary proof after attempt
-  reset before full long arm. Effective turns scale down by offer
+  funded-cli/funded-sdk 8 short; regime-B long ladder 17-30 turns only via explicit
+  `canary17`@24k-history -> `canary24`@32k -> `canary30`@32-36k
+  flag (14B primary, 32B opportunistic; signed offer
+  maxDuration>=3600, maxTurns>=64, minEscrow<=1.6, miner
+  capGflopsPerSec>=1000 where known; escrow 1.6 funded / 1.0
+  low; max_tokens 1024-1536; tariff guard
+  cumulativeGn*2e-8*1.025<=escrow; deadline stop <=525s left;
+  latency abort avg turn >100s; unique research follow-ups;
+  canary parallel=1, full `on30` parallel<=3 funded distinct
+  miners only after canary30 proof; attempts 24/day unchanged).
+  Context Gn/turn (1.0-1.8M on 14B) is the lever, not turns
+  alone: top replicable 14B 30 turns = 39.8M Gn = 0.796
+  voucher at escrow 0.813. Long is never the scaled default. Effective turns scale down by offer
   `maxTurns` + channel duration; single-turn only as logged
   fallback (`single_fallback_reason`: force maxTurns=1, offer
   maxTurns<2, duration) or explicit

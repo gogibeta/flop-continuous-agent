@@ -57,7 +57,7 @@ SESSION_OPEN_MODE="${SESSION_OPEN_MODE:-cli}"
 SDK_BRIDGE="${SDK_BRIDGE:-$FLOP_DIR/run-session-sdk.mjs}"
 # Multi-turn DEFAULT all agents (user order 17 Dec 2026):
 # daemon wants scaled multi every session (starter/dip 3,
-# bootstrap 4, funded 8, funded long 48-102 canary-gated);
+# bootstrap 4, funded 8, regime-B long 17-30 canary ladder);
 # TURNS>1 + sdk mode + via=offer uses run-session-sdk-multi.mjs.
 # Friends/low multi runs under CLI guards via FUNDED_SDK=0
 # (escrow<=2.5, fee<=1.0, SDK_MAX_MULT=48; daemon refuses >=49x).
@@ -158,7 +158,7 @@ PYEOF
 [ -n "${ENDPOINT:-}" ] || fail "ENDPOINT is required (https origin from the offer)"
 [ -n "${MAX_FLOP:-}" ] || fail "MAX_FLOP is required (escrow in FLOP; escrow = spend)"
 [ -n "${PROMPT:-}" ]   || fail "PROMPT is required (a real job, not a fake loop)"
-case "$TURNS" in 1|2|3|4|5|6|7|8|48|49|50|51|52|53|54|55|56|57|58|59|60|61|62|63|64|65|66|67|68|69|70|71|72|73|74|75|76|77|78|79|80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|96|97|98|99|100|101|102) ;; *) fail "TURNS must be 1..8 or 48..102, got: $TURNS" ;; esac
+case "$TURNS" in 1|2|3|4|5|6|7|8|17|18|19|20|21|22|23|24|25|26|27|28|29|30) ;; *) fail "TURNS must be 1..8 short or 17..30 regime-B long, got: $TURNS" ;; esac
 if [ "$TURNS" != "1" ]; then
   [ "$SESSION_OPEN_MODE" = "sdk" ] || fail "multi-turn (TURNS=$TURNS) requires sdk bridge mode"
   [ "$VIA" = "offer" ] || fail "multi-turn (TURNS=$TURNS) is signed-offer only (force is maxTurns=1)"
@@ -186,14 +186,16 @@ esac
 # ONLY when FUNDED_SDK=1 (funded agent-01/06 user-approved:
 # ceiling 27, fee 1.25, 100x, long duration 3600). Multi-turn
 # bridge use by friends/low (FUNDED_SDK=0) hard-caps escrow
-# 2.5 / fee 1.0 / mult 48 / duration 1200 — no funded caps by
-# copy-paste or by bridge choice.
+# 2.5 / fee 1.0 / mult 48 / duration 1200, except regime-B
+# long (TURNS 17-30) at escrow exactly 1.0 may use duration
+# 3600 — duration only, no funded caps by copy-paste/bridge.
 FUNDED_SDK="${FUNDED_SDK:-0}"
-python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-48}" "$FUNDED_SDK" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-48}, funded_sdk $FUNDED_SDK)"
+python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-48}" "$FUNDED_SDK" "$TURNS" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-48}, funded_sdk $FUNDED_SDK, turns $TURNS)"
 import sys
 esc, fee, fee_max, cap, duration = map(float, sys.argv[1:6])
 sdk = sys.argv[6] == "sdk"
 funded = sys.argv[8] == "1"
+turns = int(sys.argv[9])
 hard_cap = 27.0 if funded else 2.5
 hard_fee = 1.25 if funded else 1.0
 hard_mult = 100 if funded else 48
@@ -201,8 +203,13 @@ try:
     sdk_mult = float(sys.argv[7])
 except ValueError:
     sdk_mult = -1
+long_mode = 17 <= turns <= 30
+# Long escrow band is exact: 1.6 funded / 1.0 low; long duration 3600.
+long_ok = (not long_mode) or (duration == 3600 and abs(esc - (1.6 if funded else 1.0)) < 1e-9)
+max_duration = 3600 if (funded or long_mode) else 1200
 ok = (0.5 <= esc <= cap <= hard_cap and 0 < fee <= fee_max <= hard_fee
-      and 600 <= duration <= (3600 if funded else 1200) and (not sdk or 0 < sdk_mult <= hard_mult))
+      and 600 <= duration <= max_duration and long_ok
+      and (not sdk or 0 < sdk_mult <= hard_mult))
 sys.exit(0 if ok else 1)
 PY
 
@@ -224,7 +231,7 @@ if [ "$SESSION_OPEN_MODE" = "sdk" ]; then
         "MAX_DURATION=$MAX_DURATION" "MAX_TOKENS=$MAX_TOKENS"
         "FEE_ESTIMATE=$FEE_ESTIMATE" "FEE_MAX_FLOP=$FEE_MAX"
         "ESCROW_CAP_FLOP=$ESCROW_CAP_FLOP" "SDK_MAX_MULT=${SDK_MAX_MULT:-48}" "FUNDED_SDK=${FUNDED_SDK:-0}"
-        "TURNS=$TURNS"
+        "TURNS=$TURNS" "HISTORY_TOKENS=${HISTORY_TOKENS:-16000}"
     node "$SDK_BRIDGE"
   )
 else
