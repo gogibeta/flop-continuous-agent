@@ -541,7 +541,7 @@ fn model_rank(slug: &str) -> i64 {
         }
         false
     };
-    // Gn/token (regime B voucher=compute*price): 32B 66 > 14B 30 >
+    // Gn/token measured (kvzuobai #3898): 32B ~78 > 14B ~32.2 >
     // 8B 17 > 4B 9 > 1.7B 4 — rank by compute value per attempt.
     if has("32b") {
         0

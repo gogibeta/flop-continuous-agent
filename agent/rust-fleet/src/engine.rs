@@ -2493,7 +2493,10 @@ impl Engine {
             "voucher_per_million_gn": match (last.get("aggregate_gn").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()),
                 if batch_size <= 1 { match (snap.get("mintfleet_vouchers_before").and_then(crate::util::json_f64), mf_v) { (Some(b), Some(a)) if a > b => Some(a - b), _ => None } } else { None }) {
                 (Some(gn), Some(d)) if gn > 0.0 => json!(d / (gn / 1_000_000.0)), _ => json!(null) },
-            "expected_voucher_gn_2e8": last.get("aggregate_gn").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).map(|gn| gn * 2e-8),
+            // Exact regime-B mint (kvzuobai #3888/#3898, 65/65 settlements):
+            // agent_raw = aggregateGn*20_000_000_000 + verified_turns*basePerTurn(1),
+            // units 1e-18 => voucher = Gn*2e-8 + turns*1e-18. Miner = 85% of agent.
+            "expected_voucher_gn_2e8": last.get("aggregate_gn").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).map(|gn| gn * 2e-8 + last.get("verified_turns").and_then(|v| v.as_f64()).unwrap_or(0.0) * 1e-18),
             "balance_delta_batch": match (balance_before, balance_after) {
                 (Some(b), Some(a)) => json!(a - b), _ => json!(null) },
         }));

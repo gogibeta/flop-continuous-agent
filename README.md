@@ -197,3 +197,6 @@ to recover escrow much larger than the fee without ever paying
 more than half the recovered amount. Guards: escrow ceiling 27
 funded-SDK only (adaptive sizing, normally far below), parallel
 max 3 funded only, friends/CLI escrow cap 2.5.
+
+
+Read-only voucher checker: `python3 tools/check-vouchers.py <SS58>` — recent mints vs exact regime-B formula (Gn*2e-8 + turns*1e-18; kvzuobai #3888/#3898).
