@@ -284,6 +284,12 @@ except Exception:
     print("unknown"); raise SystemExit
 if isinstance(data, dict) and isinstance(data.get("data"), dict):
     data = data["data"]
+# MISTAKES #94: flopscan can return HTTP 200 with balance "0", nonce 0
+# and liveBalance:false when its reader is down (18 Dec 2026 00:01 UTC,
+# all 5 agents). That 0 is NOT a real balance — treat as unknown so the
+# MintFleet fallback runs instead of refusing every session.
+if isinstance(data, dict) and data.get("liveBalance") is False:
+    print("unknown"); raise SystemExit
 raw = None
 for key in ("balance", "free", "total", "freeFlop", "free_flop"):
     if isinstance(data, dict) and data.get(key) is not None:
@@ -321,7 +327,12 @@ BAL_BEFORE="$(balance_flop "$OUT_DIR/flopscan-before.json" 2>/dev/null || echo u
 if [ "$BAL_BEFORE" = "unknown" ] || [ -z "$BAL_BEFORE" ]; then
   MF_HELPER="$FLOP_DIR/mintfleet-lookup.sh"
   if [ -x "$MF_HELPER" ]; then
-    BAL_BEFORE="$("$MF_HELPER" "$AGENT" 2>/dev/null | awk '{print $1}')"
+    # MintFleet curl flakes intermittently from wowo (MISTAKES #94) — retry.
+    for _mf_try in 1 2 3; do
+      BAL_BEFORE="$("$MF_HELPER" "$AGENT" 2>/dev/null | awk '{print $1}')"
+      [ -n "$BAL_BEFORE" ] && [ "$BAL_BEFORE" != "unknown" ] && break
+      sleep 2
+    done
     [ -n "$BAL_BEFORE" ] && [ "$BAL_BEFORE" != "unknown" ] && echo "Balance before (mintfleet fallback): $BAL_BEFORE FLOP"
   fi
 fi
