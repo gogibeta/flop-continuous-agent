@@ -890,7 +890,16 @@ fn main() {
                                 break;
                             }
                         }
-                        let wait = interval + util::rand_below(16) as u64;
+                        // After a real session batch, cycle again
+                        // immediately: the fixed 120s+jitter idle
+                        // after a 35-45min batch directly cut
+                        // sessions/day toward the 50+ target (#96).
+                        // Refusal/idle cycles keep interval cadence.
+                        let wait = if result.contains("attempt outcome=") {
+                            5
+                        } else {
+                            interval + util::rand_below(16) as u64
+                        };
                         let mut waited = 0;
                         while waited < wait {
                             let trigger = agent.state_dir().join("fee_dip_trigger");

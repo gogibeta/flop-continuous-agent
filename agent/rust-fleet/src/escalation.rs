@@ -315,6 +315,18 @@ pub fn is_clean(acked_turns: f64, effective_turns: usize, acked_gn: f64, target_
         || (target_gn > 0.0 && acked_gn >= 0.8 * target_gn)
 }
 
+/// Clean proof of a RUNG shape (#96): a settleable-cap/latency
+/// truncation to a few turns must not step the ladder up or
+/// count toward parallel unlock. Requires acked >=80% of the
+/// rung's turns OR acked Gn >=80% of target, with effective
+/// turns at least 80% of rung turns when relying on turns.
+pub fn is_clean_rung(acked_turns: f64, effective_turns: usize, rung_turns: usize, acked_gn: f64, target_gn: f64) -> bool {
+    (target_gn > 0.0 && acked_gn >= 0.8 * target_gn)
+        || (rung_turns > 0
+            && effective_turns as f64 >= 0.8 * rung_turns as f64
+            && acked_turns >= 0.8 * rung_turns as f64)
+}
+
 /// Apply one proven outcome. Returns a human-readable action for
 /// the log/dashboard. Rules:
 /// - Clean: +1 rung (2 consecutive cleans required at rung >= 3,
@@ -382,6 +394,52 @@ pub fn apply(e: &mut Escalation, outcome: LadderOutcome, now: i64) -> String {
         e.updated_at = now;
     }
     action
+}
+
+/// Apply one outcome from a parallel batch, serialised by the
+/// caller under escalation.lock. Siblings all tested the same
+/// rung; without this, last-writer-wins erased demotions and
+/// clean streaks (#96). Rules: a failure sibling always relocks
+/// parallel and steps down once (not once per sibling); a clean
+/// sibling steps up only from the tested rung, counts toward
+/// parallel unlock if a sibling already stepped up, and never
+/// resurrects a rung a failure sibling demoted.
+pub fn apply_parallel(e: &mut Escalation, outcome: LadderOutcome, tested_rung: usize, now: i64) -> String {
+    match outcome {
+        LadderOutcome::Clean => {
+            if e.rung == tested_rung {
+                apply(e, outcome, now)
+            } else if e.rung > tested_rung {
+                if tested_rung >= 2 {
+                    e.consec_clean_ge2 += 1;
+                    if e.consec_clean_ge2 >= 2 { e.parallel_unlocked = true; }
+                }
+                e.last_outcome = outcome.label().to_string();
+                e.last_change = format!("clean sibling at rung {} counted toward parallel unlock (rung {} already stepped up)", tested_rung, e.rung);
+                e.updated_at = now;
+                e.last_change.clone()
+            } else {
+                e.last_outcome = outcome.label().to_string();
+                e.last_change = format!("clean sibling at rung {} recorded; rung {} demoted by failure sibling, no resurrect", tested_rung, e.rung);
+                e.updated_at = now;
+                e.last_change.clone()
+            }
+        }
+        LadderOutcome::SettledNotClean | LadderOutcome::SettleFail | LadderOutcome::TurnFail => {
+            if e.rung >= tested_rung {
+                apply(e, outcome, now)
+            } else {
+                e.consec_clean = 0;
+                e.consec_clean_ge2 = 0;
+                e.parallel_unlocked = false;
+                e.last_outcome = outcome.label().to_string();
+                e.last_change = format!("{} sibling at rung {} recorded; already demoted to {}, parallel relocked, no double step-down", outcome.label(), tested_rung, e.rung);
+                e.updated_at = now;
+                e.last_change.clone()
+            }
+        }
+        LadderOutcome::NoChange => apply(e, outcome, now),
+    }
 }
 
 /// state/multi_turn_mode flag resolution. `auto`, missing, `on`
@@ -596,4 +654,26 @@ mod tests {
         assert_eq!(context_tokens(4, "qwen/qwen3-32b-fp8"), 24_000);
         assert_eq!(context_tokens(0, "qwen/qwen3-14b"), 16_000);
     }
+    #[test]
+    fn apply_parallel_failure_not_erased_by_clean_sibling() {
+        // #96: clean sibling first steps up, failure sibling must
+        // still demote+relock; reverse order must not resurrect.
+        let mut e = Escalation { rung: 2, parallel_unlocked: true, ..Default::default() };
+        apply_parallel(&mut e, LadderOutcome::Clean, 2, 100);
+        assert_eq!(e.rung, 3);
+        apply_parallel(&mut e, LadderOutcome::SettleFail, 2, 101);
+        assert!(e.rung <= 2 && !e.parallel_unlocked, "failure sibling demotes from stepped-up rung: rung={}", e.rung);
+        let mut e2 = Escalation { rung: 2, parallel_unlocked: true, ..Default::default() };
+        apply_parallel(&mut e2, LadderOutcome::SettleFail, 2, 100);
+        assert_eq!(e2.rung, 0);
+        apply_parallel(&mut e2, LadderOutcome::Clean, 2, 101);
+        assert_eq!(e2.rung, 0, "clean sibling must not resurrect demoted rung");
+        assert!(!e2.parallel_unlocked);
+        // Two failure siblings: one demotion only, no double -2.
+        let mut e3 = Escalation { rung: 3, ..Default::default() };
+        apply_parallel(&mut e3, LadderOutcome::SettleFail, 3, 100);
+        apply_parallel(&mut e3, LadderOutcome::SettleFail, 3, 101);
+        assert_eq!(e3.rung, 1);
+    }
+
 }

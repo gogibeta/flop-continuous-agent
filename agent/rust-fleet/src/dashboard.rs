@@ -205,7 +205,7 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
                 let age = crate::util::file_age_secs(&sp, now);
                 a["age_secs"] = json!(age);
                 // 40 min: a 1200s session + wrapper does not rewrite status
-                let is_up = age <= 2400;
+                let is_up = age <= 5400; // > max wrapper timeout (4200): a big batch must not show the agent down (#96)
                 a["up"] = json!(is_up);
                 if is_up {
                     up += 1;

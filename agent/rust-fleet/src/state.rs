@@ -104,6 +104,10 @@ impl AgentState {
         if !(fee.is_finite() && fee > 0.0) {
             return;
         }
+        // Parallel batch siblings finish concurrently; unlocked
+        // read-modify-write lost fees and under-enforced the
+        // fee-loss budget exactly on all-fail batches (#96).
+        let _lock = FileLock::acquire(&self.p("nonsettled_fee.lock"), Duration::from_secs(30), 120);
         let total = self.nonsettled_fee_today(now) + fee;
         self.put("nonsettled_fee_date", &date_utc(now));
         self.put("nonsettled_fee_today", &crate::util::esc6(total));
@@ -169,6 +173,12 @@ impl AgentState {
     /// (caller classifies once per executed session).
     pub fn refund_attempt(&self, started_at: i64) -> bool { self.refund_attempt_id(started_at, None) }
     pub fn refund_attempt_id(&self, started_at: i64, attempt_id: Option<&str>) -> bool {
+        self.refund_attempt_id_spacing(started_at, attempt_id, true)
+    }
+    /// Refund; `clear_spacing=false` for parallel batches, where
+    /// siblings share started_at and one preopen refund must not
+    /// erase the counted siblings' high-mult spacing (#96).
+    pub fn refund_attempt_id_spacing(&self, started_at: i64, attempt_id: Option<&str>, clear_spacing: bool) -> bool {
         let _lock = FileLock::acquire(&self.p("attempts.lock"), Duration::from_secs(30), 120);
         if self.get("last_spend_date") != date_utc(started_at) {
             return false;
@@ -180,7 +190,7 @@ impl AgentState {
         self.put("spend_count_today", &(count - 1).to_string());
         // A refunded attempt was never counted: it must not impose
         // high-mult spacing on the next attempt.
-        if self.last_counted_attempt_at() == started_at {
+        if clear_spacing && self.last_counted_attempt_at() == started_at {
             self.put("last_counted_attempt_at", "0");
         }
         // A proven pre-open catalog refusal also refunds the
@@ -418,6 +428,23 @@ impl AgentState {
         .map_err(|e| format!("known_channels write failed: {e}"))?;
         Ok(true)
     }
+    /// Drop a channel proven coop-settled so parked/reserve
+    /// accounting does not count returned escrow until the next
+    /// reclaim scan (#96). Lock-shared with upsert/reclaim.
+    pub fn remove_known_channel(&self, id: &str) {
+        if id.is_empty() { return; }
+        let _lock = FileLock::acquire(&self.p("known_channels.lock"), Duration::from_secs(30), 120);
+        let known = self.known_channels();
+        let kept: Vec<Value> = known.iter().filter(|e| {
+            e.as_str() != Some(id)
+                && e.get("channelId").and_then(|v| v.as_str()) != Some(id)
+                && e.get("channel_id").and_then(|v| v.as_str()) != Some(id)
+                && e.get("id").and_then(|v| v.as_str()) != Some(id)
+        }).cloned().collect();
+        if kept.len() != known.len() {
+            let _ = crate::util::atomic_write_str(&self.p("known_channels.json"), &Value::Array(kept).to_string());
+        }
+    }
     /// Parked escrow summary from known_channels: (count,
     /// known_total, has_unknown_amount, earliest_deadline_at).
     pub fn parked_summary(&self) -> (usize, f64, bool, Option<i64>) {
@@ -506,6 +533,9 @@ impl AgentState {
     /// audit had to reconstruct path/miner/outcome from wrapper
     /// logs; this is the durable per-attempt ledger.
     pub fn append_session_record(&self, rec: &Value) {
+        // Lock append+health: parallel siblings otherwise race
+        // torn lines, stale health windows and pause writes (#96).
+        let _lock = FileLock::acquire(&self.p("session_records.lock"), Duration::from_secs(30), 120);
         use std::io::Write;
         let path = self.cfg.state_dir().join("session_records.jsonl");
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -517,12 +547,21 @@ impl AgentState {
         let now = crate::util::now_epoch();
         let records: Vec<Value> = std::fs::read_to_string(&path).unwrap_or_default()
             .lines().rev().take(20).filter_map(|l| serde_json::from_str(l).ok()).collect();
-        let balance = records.first().and_then(|r| r.get("balance_after")).and_then(|v| v.as_f64());
+        // Health balance from state, not whichever sibling record
+        // finished first with other escrows still locked (#96).
+        let balance = self.balance();
         let parked = self.get("parked_escrow_flop").parse::<f64>().unwrap_or(0.0);
         let health = crate::health::detect(&records, balance, parked, self.nonsettled_fee_today(now), now);
         let _ = atomic_write_fast(&self.cfg.state_dir().join("health.json"),
             serde_json::to_string_pretty(&health).unwrap().as_bytes());
-        if health["auto_pause"].as_bool().unwrap_or(false)
+        // Only a NEW verified-unsettled record may (re)trigger
+        // the pause; old pattern records still in the window
+        // must not re-pause after a clean probe settles (#96).
+        let current_settle_fail = matches!(rec.get("outcome").and_then(|v| v.as_str()), Some("Failed") | Some("Unknown"))
+            && rec.get("verified_turns").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0
+            && !rec.get("settlement_pending").and_then(|v| v.as_bool()).unwrap_or(false);
+        if current_settle_fail
+            && health["auto_pause"].as_bool().unwrap_or(false)
             && self.get("spend_paused_until").parse::<i64>().unwrap_or(0) <= now {
             self.put("spend_paused_until", &(now + 3600).to_string());
             self.put("spend_probe_pending", "1");
@@ -643,4 +682,34 @@ mod tests {
         assert_eq!(st.balance(), Some(0.0));
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn batch_refund_keeps_spacing_and_fee_ledger_concurrent() {
+        // #96: parallel refund must not erase sibling spacing;
+        // concurrent fee-loss adds must all land.
+        let root = std::env::temp_dir().join(format!("flop-state-test96-{}", crate::util::rand_u64()));
+        let cfg = AgentConfig {
+            num: 1, base_dir: root.clone(), address: String::new(), did: String::new(),
+            keystore: PathBuf::new(), password_file: PathBuf::new(),
+            low_balance_enabled: false, escrow_cap: 2.5, sdk_fee_max: 1.0,
+            sdk_ceiling_mult: 85.0, funded_sdk_approved: false,
+            max_parallel: 3, max_attempts_per_day: 200, env: BTreeMap::new(),
+        };
+        let st = AgentState::new(cfg.clone());
+        let now = 1_797_340_000i64;
+        let (_, id1) = st.begin_attempt(now, "t", "m1", 1.0);
+        let (_, _id2) = st.begin_attempt(now, "t", "m2", 1.0);
+        assert!(st.refund_attempt_id_spacing(now, Some(&id1), false));
+        assert_eq!(st.last_counted_attempt_at(), now, "batch refund keeps spacing");
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = cfg.clone();
+            handles.push(std::thread::spawn(move || {
+                AgentState::new(c).add_nonsettled_fee(now, 0.25);
+            }));
+        }
+        for h in handles { h.join().unwrap(); }
+        assert_eq!(st.nonsettled_fee_today(now), 2.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

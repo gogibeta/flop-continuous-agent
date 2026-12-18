@@ -13,20 +13,24 @@ use serde_json::{json, Value};
 pub fn detect(records: &[Value], balance: Option<f64>, parked: f64, nonsettled_fee: f64, now: i64) -> Value {
     let tail: Vec<&Value> = records.iter().rev().take(20).collect();
     let cnt = |f: &dyn Fn(&Value) -> bool| tail.iter().filter(|r| f(r)).count();
+    // Structured fields only: stderr_tail carries recovered
+    // evidence=none / 429 poll lines from sessions that then
+    // settled, which tainted health counts (#96).
     let s = |r: &Value, k: &str| if k=="error" {
         format!("{} {} {}", r.get("error").and_then(|v| v.as_str()).unwrap_or(""),
           r.get("error_class").and_then(|v| v.as_str()).unwrap_or(""),
-          r.get("stderr_tail").and_then(|v| v.as_str()).unwrap_or("")).to_lowercase()
+          r.get("stopped_reason").and_then(|v| v.as_str()).unwrap_or("")).to_lowercase()
       } else { r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_lowercase() };
     let n = |r: &Value, k: &str| r.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let settle_fail = cnt(&|r| (s(r,"outcome")=="unknown"||s(r,"outcome")=="failed") && n(r,"verified_turns")>0.0);
+    let settle_fail = cnt(&|r| (s(r,"outcome")=="unknown"||s(r,"outcome")=="failed") && n(r,"verified_turns")>0.0
+        && !r.get("settlement_pending").and_then(|v| v.as_bool()).unwrap_or(false));
     let toploc = cnt(&|r| s(r,"error").contains("toploc") || s(r,"error").contains("evidence"));
     let ack401 = cnt(&|r| s(r,"error").contains("401") || s(r,"error").contains("unauthorized"));
     let rpc429 = cnt(&|r| s(r,"error").contains("429") || s(r,"error").contains("rps"));
     let expiry = cnt(&|r| s(r,"error").contains("expir"));
     let no_offer = cnt(&|r| s(r,"error").contains("no live signed offer") || s(r,"error").contains("no_live_offer"));
     let disc503 = cnt(&|r| s(r,"error_class")=="discovery_503");
-    let settle_stage = cnt(&|r| s(r,"failure_stage")=="settle" && s(r,"outcome")!="settled");
+    let settle_stage = cnt(&|r| s(r,"failure_stage")=="settle" && s(r,"outcome")!="settled" && !r.get("settlement_pending").and_then(|v| v.as_bool()).unwrap_or(false));
     let open_unknown = cnt(&|r| s(r,"error").contains("open outcome unknown"));
     let settled = cnt(&|r| s(r,"outcome")=="settled");
     let mut problems: Vec<Value> = vec![];
@@ -61,6 +65,17 @@ mod tests {
         let h=detect(&r,Some(50.0),2.5,0.5,100);
         assert_eq!(h["status"],"critical"); assert_eq!(h["auto_pause"],true);
         assert_eq!(h["counts"]["toploc"],1); assert_eq!(h["counts"]["ack401"],1);
+    }
+    #[test] fn pending_and_stderr_taint_do_not_pause() {
+        // #96: settlement-pending records and recovered stderr
+        // poll lines on settled records never auto-pause.
+        let mut r=vec![];
+        for _ in 0..3 { r.push(json!({"outcome":"Unknown","verified_turns":9.0,"error_class":"settlement_pending","settlement_pending":true,"failure_stage":"settle"})); }
+        r.push(json!({"outcome":"Settled","verified_turns":12.0,"error_class":"opened","stderr_tail":"toploc evidence=none rpc 429 ack 401"}));
+        let h=detect(&r,Some(50.0),0.0,0.0,100);
+        assert_eq!(h["auto_pause"],false);
+        assert_eq!(h["counts"]["settle_fail"],0);
+        assert_eq!(h["counts"]["toploc"],0);
     }
     #[test] fn healthy_ok() {
         let r=vec![rec("Settled",20.0,""),rec("Preopen",0.0,"no live signed offer")];
