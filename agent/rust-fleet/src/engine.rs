@@ -75,6 +75,7 @@ pub struct SpendCtx {
     pub mult: Option<f64>,
     pub now: i64,
     pub parallel: usize,
+    pub parallel_proven: bool, // funded-sdk approved + ladder parallel_unlocked (#97 fee-loss raise gate)
     pub turns: usize, // wanted turns: auto-ladder rung turns, explicit canaryN/onN, or legacy scaled
     pub auto_rung: Option<usize>, // Some(rung) when this cycle tests the auto ladder
     pub target_gn: f64, // rung Gn target (0 when not auto)
@@ -1161,7 +1162,12 @@ impl Engine {
         if high_mult_spacing_wait(mult, st.last_counted_attempt_at(), now).is_some() {
             return true;
         }
-        if fee_loss_budget_exhausted(st.nonsettled_fee_today(now), Some(balance)) {
+        if fee_loss_budget_exhausted_for(
+            st.nonsettled_fee_today(now),
+            Some(balance),
+            mult,
+            parallel_proven(self, st, sdk_path),
+        ) {
             return true;
         }
         let floor = escrow_floor(&self.cfg.guards, low);
@@ -1545,6 +1551,13 @@ impl Engine {
                 parked_total, known_count, reserve, balance, fee
             ));
         }
+        // #97 fee-loss raise gate: parallel proof = funded-sdk
+        // path + own-run-loop approval + ladder parallel_unlocked
+        // (2 clean settles rung>=2; relock reverts). Friends/CLI/
+        // low/starter can never prove, budget stays base.
+        let parallel_proven = sdk_path
+            && st.cfg.funded_sdk_approved
+            && esc_state.parallel_unlocked;
         let ctx = SpendCtx {
             balance,
             fee,
@@ -1567,6 +1580,7 @@ impl Engine {
             mult,
             now,
             parallel,
+            parallel_proven,
             turns: mt_turns,
             auto_rung,
             target_gn,
@@ -1611,14 +1625,29 @@ impl Engine {
             );
         }
         // Daily non-settled fee-loss budget: pause at
-        // min(2.0, 25% balance) of summed non-settled fees today.
-        if fee_loss_budget_exhausted(st.nonsettled_fee_today(now), Some(balance)) {
+        // min(2.0, 25% balance) of summed non-settled fees today;
+        // cap 6.0 only parallel-proven at mult<=30x (#97).
+        let fee_loss_budget_now =
+            fee_loss_budget_for(Some(balance), mult, parallel_proven);
+        if fee_loss_budget_exhausted_for(
+            st.nonsettled_fee_today(now),
+            Some(balance),
+            mult,
+            parallel_proven,
+        ) {
             return refuse(
                 st,
                 &format!(
-                    "fee-loss budget exhausted: non-settled fees today={:.6} budget={:.6} (min(2.0, 25% balance))",
+                    "fee-loss budget exhausted: non-settled fees today={:.6} budget={:.6} ({}; mult={} parallel_proven={})",
                     st.nonsettled_fee_today(now),
-                    fee_loss_budget(Some(balance)).unwrap_or(0.0)
+                    fee_loss_budget_now.unwrap_or(0.0),
+                    if fee_loss_raised_active(mult, parallel_proven) {
+                        "min(6.0, 25% balance) raised #97"
+                    } else {
+                        "min(2.0, 25% balance)"
+                    },
+                    mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()),
+                    parallel_proven
                 ),
             );
         }
@@ -1647,9 +1676,12 @@ impl Engine {
             // already-collected siblings could exhaust the budget
             // by failing; at most one slot may cross it, exactly
             // like sequential sessions (#96).
-            if !reqs.is_empty()
-                && st.nonsettled_fee_today(now) + reqs.len() as f64 * fee
-                    >= fee_loss_budget(Some(balance)).unwrap_or(f64::MAX) { break; }
+            if fee_loss_batch_full(
+                st.nonsettled_fee_today(now),
+                reqs.len(),
+                fee,
+                fee_loss_budget_now,
+            ) { break; }
             let req = if low {
                 self.catalog_path(st, inputs, &slot_ctx)
                     .or_else(|| self.live_pick_path(st, inputs, &slot_ctx))
@@ -2357,8 +2389,12 @@ impl Engine {
         // crossed 85x since spend_plan): abort counts nothing.
         let spacing_abort = high_mult_spacing_wait(
             mult_now, st.last_counted_attempt_at(), now_epoch()).is_some()
-            || fee_loss_budget_exhausted(
-                st.nonsettled_fee_today(now_epoch()), Some(ctx.balance));
+            || fee_loss_budget_exhausted_for(
+                st.nonsettled_fee_today(now_epoch()),
+                Some(ctx.balance),
+                mult_now,
+                ctx.parallel_proven,
+            );
         // Recheck reserve recomputed at current multiplier in
         // every mode: parked escrow => post-spend free must
         // still cover one reclaim (conservative mult).
@@ -3971,6 +4007,14 @@ pub fn single_fallback_reason(wanted: usize, effective: usize, offer_max_turns: 
     format!("duration={}", duration_secs)
 }
 
+/// #97 parallel proof for the fee-loss raise: funded-sdk path
+/// + own-run-loop approval + persisted ladder parallel_unlocked
+/// (which itself requires rung>=2 and clears on any non-clean,
+/// so a relock reverts the budget to base automatically).
+pub fn parallel_proven(_engine: &Engine, st: &AgentState, sdk_path: bool) -> bool {
+    sdk_path && st.cfg.funded_sdk_approved && load_escalation(st).parallel_unlocked
+}
+
 /// Load persisted ladder state; missing/corrupt = rung0 default.
 pub fn load_escalation(st: &AgentState) -> escalation::Escalation {
     st.get_json("escalation.json")
@@ -4190,15 +4234,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
+            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
+            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
+            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides

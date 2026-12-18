@@ -43,7 +43,13 @@ watchdog in tmux. From then on everything is automatic:
   refuse before burning an attempt at >=49x fee multiplier on the
   CLI path (CLI refuses opens above 50x) or above the per-agent
   SDK ceiling (default 85x, max 100x) on the funded SDK-direct
-  path (below), miner != agent always.
+  path (below), miner != agent always. Daily non-settled fee-loss
+  budget pauses spends at min(2.0, 25% balance) of failed-session
+  fees; the cap rises to 6.0 (still min(6.0, 25% balance)) ONLY
+  for a funded-SDK-approved agent whose auto-ladder parallel is
+  unlocked (2 clean settles at rung>=2) AND only while the live
+  multiplier is <=30x — relock or a multiplier jump reverts to
+  2.0 immediately; friends/CLI never get the raise (#97).
 - **Funded SDK-direct open (per-agent ceiling, default 85x, max 100x)**: `@flop-labs/cli` 0.12.2 has no
   flag to raise the SDK's default 50x ceiling, so funded agents
   (balance >=3, never low-balance) can opt into

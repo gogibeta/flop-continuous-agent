@@ -383,6 +383,7 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     assert_eq!(escalation::parse_flag("garbage"), escalation::FlagMode::Auto);
     assert_eq!(escalation::turns_eff(8, 1024, None, 1200, 103.0), 3, "old canary truncation reproduced");
     assert_eq!(escalation::turns_eff(12, 1024, None, 3600, 103.0), 12);
+    println!("  feeloss97: daily non-settled fee-loss budget min(2.0,25% balance); cap 6.0 (min(6.0,25% balance)) ONLY funded-sdk-approved parallel-unlocked (2 cleans rung>=2) at mult<=30x, relock/mult-jump/unknown-mult reverts to 2.0, friends unchanged");
     println!("  guard math spot checks: ok");
     println!("self-test {}", if ok { "PASS" } else { "FAIL" });
     if ok {

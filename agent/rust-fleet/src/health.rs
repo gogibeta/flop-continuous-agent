@@ -46,7 +46,7 @@ pub fn detect(records: &[Value], balance: Option<f64>, parked: f64, nonsettled_f
     if disc503 >= 2 { add("discovery_503","warn",format!("{disc503} discovery 503 in last 20"),"miner instant cooldown 30m, no same-round retry"); }
     if settle_stage >= 2 { add("settle_stage_failures","warn",format!("{settle_stage} settle-stage failures in last 20"),"stage blacklist settle>=2 + neighbour domain 6h"); }
     if parked > 0.0 { add("parked_escrow","info",format!("{parked:.3} FLOP parked pending reclaim"),"automatic reclaim at timeout within fee budget"); }
-    if nonsettled_fee > 1.0 { add("fee_loss_rising","warn",format!("non-settled fees today {nonsettled_fee:.3}"),"fee-loss budget pause at min(2,25% balance)"); }
+    if nonsettled_fee > 1.0 { add("fee_loss_rising","warn",format!("non-settled fees today {nonsettled_fee:.3}"),"fee-loss budget pause at min(2,25% balance), cap 6 only parallel-proven funded at mult<=30x (#97)"); }
     match balance { None => add("balance_unread","warn","balance unread (never shown as zero)".into(),"retry next cycle, spend blocked on unknown"),
         Some(b) if b < 0.6 => add("balance_low","warn",format!("balance {b:.3}"),"faucet refill queue / dip-queue mode"), _ => {} }
     let status = if problems.iter().any(|p| p["severity"]=="critical") {"critical"}

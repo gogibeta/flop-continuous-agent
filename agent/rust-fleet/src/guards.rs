@@ -450,22 +450,76 @@ pub fn high_mult_spacing_wait(mult: Option<f64>, last_counted_at: i64, now: i64)
     }
 }
 /// Daily non-settled fee-loss budget: pause spends once today's
-/// summed fees of non-settled counted attempts reach
-/// min(2.0, 25% of balance). Settled attempts' fees do not count
-/// (they bought vouchers). Unknown balance: budget unknown, the
-/// balance gate refuses separately — never invent a budget.
+/// summed fees of non-settled counted attempts reach the budget.
+/// Settled attempts' fees do not count (they bought vouchers).
+/// Unknown balance: budget unknown, the balance gate refuses
+/// separately — never invent a budget.
+///
+/// Base budget (every agent): min(2.0, 25% of balance).
+/// Raised budget (user-approved 18 Dec 2026, #97): cap 6.0
+/// instead of 2.0 ONLY when BOTH hold at decision time:
+///   - parallel proof: funded-sdk approved agent (01/06) whose
+///     ladder parallel_unlocked is true (2 clean settles at
+///     rung>=2; any non-clean relocks, reverting to base), and
+///   - live multiplier <= 30x (unknown/non-finite mult never
+///     raises — fail closed to base).
+/// The 25%-of-balance ceiling still applies under the raise
+/// (min(6.0, 25% balance)) so a low balance can never burn 6.
 pub const FEE_LOSS_BUDGET_CAP_FLOP: f64 = 2.0;
+pub const FEE_LOSS_BUDGET_RAISED_CAP_FLOP: f64 = 6.0;
+pub const FEE_LOSS_RAISED_MAX_MULT: f64 = 30.0;
 pub const FEE_LOSS_BUDGET_BALANCE_FRAC: f64 = 0.25;
-pub fn fee_loss_budget(balance: Option<f64>) -> Option<f64> {
+pub fn fee_loss_raised_active(mult: Option<f64>, parallel_proven: bool) -> bool {
+    parallel_proven
+        && mult
+            .map(|m| m.is_finite() && m >= 0.0 && m <= FEE_LOSS_RAISED_MAX_MULT)
+            .unwrap_or(false)
+}
+pub fn fee_loss_budget_for(
+    balance: Option<f64>,
+    mult: Option<f64>,
+    parallel_proven: bool,
+) -> Option<f64> {
+    let cap = if fee_loss_raised_active(mult, parallel_proven) {
+        FEE_LOSS_BUDGET_RAISED_CAP_FLOP
+    } else {
+        FEE_LOSS_BUDGET_CAP_FLOP
+    };
     balance
         .filter(|b| b.is_finite() && *b >= 0.0)
-        .map(|b| FEE_LOSS_BUDGET_CAP_FLOP.min(b * FEE_LOSS_BUDGET_BALANCE_FRAC))
+        .map(|b| cap.min(b * FEE_LOSS_BUDGET_BALANCE_FRAC))
 }
-pub fn fee_loss_budget_exhausted(nonsettled_fee_today: f64, balance: Option<f64>) -> bool {
-    match fee_loss_budget(balance) {
+pub fn fee_loss_budget(balance: Option<f64>) -> Option<f64> {
+    fee_loss_budget_for(balance, None, false)
+}
+pub fn fee_loss_budget_exhausted_for(
+    nonsettled_fee_today: f64,
+    balance: Option<f64>,
+    mult: Option<f64>,
+    parallel_proven: bool,
+) -> bool {
+    match fee_loss_budget_for(balance, mult, parallel_proven) {
         Some(budget) => nonsettled_fee_today >= budget && budget > 0.0,
         None => false,
     }
+}
+pub fn fee_loss_budget_exhausted(nonsettled_fee_today: f64, balance: Option<f64>) -> bool {
+    fee_loss_budget_exhausted_for(nonsettled_fee_today, balance, None, false)
+}
+/// Parallel batch slot cap (#96 semantics, extracted for tests):
+/// stop adding slots once the already-collected siblings could
+/// exhaust the budget by failing; at most one slot may cross
+/// it, exactly like sequential sessions. Unknown budget never
+/// blocks slot collection (balance gate refuses separately).
+pub fn fee_loss_batch_full(
+    nonsettled_fee_today: f64,
+    collected_slots: usize,
+    fee: f64,
+    budget: Option<f64>,
+) -> bool {
+    collected_slots > 0
+        && nonsettled_fee_today + collected_slots as f64 * fee
+            >= budget.unwrap_or(f64::MAX)
 }
 /// Defer a reclaim submit only when balance is ample, multiplier
 /// high, and the oldest tracked channel is young (age known).
@@ -1287,6 +1341,40 @@ mod tests {
         assert!(!fee_loss_budget_exhausted(1.99, Some(40.0)));
         assert!(fee_loss_budget_exhausted(0.25, Some(0.85)), "25% of 0.85 = 0.2125");
         assert!(!fee_loss_budget_exhausted(5.0, None), "unknown balance: no invented budget");
+        // #97 raised budget: min(6.0, 25% balance) ONLY parallel-
+        // proven AND mult<=30x; every other case stays base.
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(30.0), true), Some(6.0), "boundary 30x raises");
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(15.0), true), Some(6.0));
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(30.0001), true), Some(2.0), "above 30x reverts");
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(100.0), true), Some(2.0));
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(15.0), false), Some(2.0), "no proof, no raise");
+        assert_eq!(fee_loss_budget_for(Some(63.76), None, true), Some(2.0), "unknown mult fails closed");
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(f64::NAN), true), Some(2.0));
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(-1.0), true), Some(2.0));
+        // 25% balance ceiling still binds under the raise.
+        assert_eq!(fee_loss_budget_for(Some(16.0), Some(15.0), true), Some(4.0), "25% of 16 < 6");
+        assert_eq!(fee_loss_budget_for(Some(8.0), Some(15.0), true), Some(2.0), "25% of 8 = base cap");
+        assert_eq!(fee_loss_budget_for(Some(4.0), Some(15.0), true), Some(1.0), "low balance cannot burn 6");
+        assert_eq!(fee_loss_budget_for(None, Some(15.0), true), None);
+        // Exhaustion follows the same gate; relock (proven=false)
+        // reverts to 2 even mid-day with 3.0 already lost.
+        assert!(!fee_loss_budget_exhausted_for(3.0, Some(63.76), Some(15.0), true));
+        assert!(fee_loss_budget_exhausted_for(6.0, Some(63.76), Some(15.0), true));
+        assert!(fee_loss_budget_exhausted_for(3.0, Some(63.76), Some(15.0), false), "relock reverts to 2");
+        assert!(fee_loss_budget_exhausted_for(3.0, Some(63.76), Some(31.0), true), "mult jump reverts to 2");
+        assert!(fee_loss_raised_active(Some(30.0), true));
+        assert!(!fee_loss_raised_active(Some(30.0), false));
+        // Parallel batch slot cap under base vs raised budget:
+        // fee 0.35 (30x), 1.5 already lost.
+        let base = fee_loss_budget_for(Some(63.76), Some(30.0), false);
+        let raised = fee_loss_budget_for(Some(63.76), Some(30.0), true);
+        assert!(!fee_loss_batch_full(1.5, 0, 0.35, base), "first slot always allowed");
+        assert!(!fee_loss_batch_full(1.5, 1, 0.35, base), "1.85 < 2: second slot allowed");
+        assert!(fee_loss_batch_full(1.5, 2, 0.35, base), "2.20 >= 2: third slot blocked");
+        assert!(!fee_loss_batch_full(1.5, 2, 0.35, raised), "raised: third slot allowed");
+        assert!(!fee_loss_batch_full(5.5, 1, 0.35, raised), "5.85 < 6");
+        assert!(fee_loss_batch_full(5.5, 2, 0.35, raised), "6.20 >= 6: blocked");
+        assert!(!fee_loss_batch_full(99.0, 3, 0.35, None), "unknown budget never blocks slots");
         assert!(reclaim_defer(Some(15.0), Some(71.0), Some(3600)));
         assert!(!reclaim_defer(Some(14.9), Some(100.0), Some(3600)), "escrow needed");
         assert!(!reclaim_defer(Some(50.0), Some(70.0), Some(3600)), "dip: submit");
