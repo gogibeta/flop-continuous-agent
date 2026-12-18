@@ -242,13 +242,13 @@ for N in $(seq 1 "$AGENT_COUNT"); do
   [ -f "$D/state/faucet_native_mode" ] || echo native > "$D/state/faucet_native_mode"
   [ -f "$D/state/reclaim_native_mode" ] || echo shadow > "$D/state/reclaim_native_mode"
   [ -f "$D/state/session_open_mode" ] || echo cli > "$D/state/session_open_mode"
-  # Multi-turn DEFAULT every agent (user order 17 Dec 2026):
-  # scaled short multi by mode/balance; regime-B long 17-30
-  # explicit canary ladder only (canary17@24k -> canary24@32k
-  # -> canary30@32-36k, never setup default); off = rollback.
-  # Existing flag
-  # (e.g. canary2) is never overwritten by setup re-runs.
-  [ -f "$D/state/multi_turn_mode" ] || echo on > "$D/state/multi_turn_mode"
+  # Auto-escalation ladder DEFAULT every agent (18 Dec 2026,
+  # MISTAKES #95): flag auto = persisted rung in
+  # state/escalation.json (default rung0; clean settle steps
+  # up, settle-fail -2, turn-fail -1). Explicit canaryN/onN
+  # and off remain manual overrides. Existing flag is never
+  # overwritten by setup re-runs.
+  [ -f "$D/state/multi_turn_mode" ] || echo auto > "$D/state/multi_turn_mode"
   touch "$D/state/low_balance_enabled"  # bootstrap path; inert once refill unlocks
   # Onboarding (17 Dec 2026): a FRESH generated wallet (never an
   # imported/existing one) starts onboarding_stage=starter — first

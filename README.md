@@ -63,41 +63,43 @@ watchdog in tmux. From then on everything is automatic:
   multiplier when that exceeds 1.2). Missing/stale multiplier data
   refuses fail-closed on every path; a proven pre-open ceiling
   refusal refunds the counted attempt.
-- **Multi-turn sessions — DEFAULT for every agent (user order
-  17 Dec 2026: "always do multiple turn")**: protocol/SDK
+- **Multi-turn sessions — auto-escalation ladder DEFAULT for
+  every agent (18 Dec 2026, MISTAKES #95)**: protocol/SDK
   low-level is multi-turn native (signed offers grant `maxTurns`,
   mostly 1024) but CLI/`runDirectSession` are single-turn, so
   `agent/bridges/run-session-sdk-multi.mjs` loops
   `ChannelSession.chatTurn()` on one channel (full history,
-  per-turn tariff guard `forceSettlePayable <= escrow`, deadline
-  stop at <=525s left, settle verified prefix on any turn error,
-  one counted attempt per channel). Default wanted turns scale
-  by mode/balance: starter/dip-queue 3, bootstrap 4,
-  funded-cli/funded-sdk 8 short; regime-B long ladder 17-30 turns only via explicit
-  `canary17`@24k-history -> `canary24`@32k -> `canary30`@32-36k
-  flag (14B primary, 32B opportunistic; signed offer
-  maxDuration>=3600, maxTurns>=64, minEscrow<=1.6, miner
-  capGflopsPerSec>=1000 where known; escrow 1.6 funded / 1.0
-  low; max_tokens 1024-1536; tariff guard
-  cumulativeGn*2e-8*1.025<=escrow; deadline stop <=525s left;
-  latency abort avg turn >100s; unique research follow-ups;
-  canary parallel=1, full `on30` parallel<=3 funded distinct
-  miners only after canary30 proof; attempts 24/day unchanged).
-  Context Gn/turn (1.0-1.8M on 14B) is the lever, not turns
-  alone: top replicable 14B 30 turns = 39.8M Gn = 0.796
-  voucher at escrow 0.813. Long is never the scaled default. Effective turns scale down by offer
-  `maxTurns` + channel duration; single-turn only as logged
-  fallback (`single_fallback_reason`: force maxTurns=1, offer
-  maxTurns<2, duration) or explicit
-  `echo off > <agent>/state/multi_turn_mode` emergency rollback.
-  Missing/invalid/`on` flag = scaled multi, never silent single.
-  Friends/low-balance multi executes via the SDK bridge under CLI
-  guards (escrow<=2.5, fee<=1.0, bridge ceiling 48x, daemon
-  refuses >=49x; `FUNDED_SDK=0`) — bridge use grants no funded
-  caps. Signed-offer/catalog paths multi; force path single
-  fallback only. Escrow sizing sums Gn over all turns (ceiling 27
-  funded unchanged, regime-B floor unchanged; voucher = Gn x
-  2e-8, escrow size buys nothing). Prompt pool: 48 initial + 24
+  per-turn tariff guard, deadline/latency/cap-ceiling/target-Gn
+  early stops settle the acked prefix, one counted attempt per
+  channel). Flag `state/multi_turn_mode` = `auto` (also
+  missing/`on`/invalid — invalid used to arm scaled 128 turns,
+  the typo trap) runs the persisted rung in
+  `state/escalation.json` (default rung 0):
+  rungs turns/ctx14B/ctx32B/duration/targetGn =
+  0:8/16k/12k/2400s/2.5M, 1:12/24k/12k/3600s/4M,
+  2:17/24k/16k/3600s/6M, 3:24/32k/16k/3600s/10M,
+  4:30/36k/24k/3600s/15M, 5:40/36k/24k/3600s/25M,
+  6:48/36k/24k/3600s/40M (voucher = Gn x 2e-8, so targets are
+  ~0.05..0.80 voucher/session). Clean settle (acked >=80% of
+  effective turns or >=80% target Gn, no TOPLOC/ack-401) steps
+  up +1 (2 consecutive cleans at rung>=3); settle-stage failure
+  with verified turns steps down -2; opened-but-zero-verified
+  -1; never-ack/open/preopen never moves the rung. Parallel=1
+  until 2 consecutive cleans at rung>=2, then funded <=3 under
+  existing guards; any non-clean outcome relocks parallel.
+  Effective turns = min(rung, offer maxTurns, settleable cap,
+  floor((duration - close reserve - 120s)/latency EMA));
+  escrow = max(1.0, 2x fee, live min, target tariff +10%)
+  capped 2.5 (funded 27 is a ceiling, never a target). The
+  3600s channel from rung 1 fixes the canary8 truncation
+  (1200s channel + 700s close reserve acked only 2-4 of 8).
+  Explicit `canaryN`/`onN` (2..128) and `off` remain manual
+  overrides/rollback. Friends/low multi executes via the SDK
+  bridge under CLI guards (escrow<=2.5, fee<=1.0, bridge
+  ceiling 48x, daemon refuses >=49x; `FUNDED_SDK=0`) — bridge
+  use grants no funded caps. Signed-offer/catalog paths multi;
+  force path single fallback only (auto never force-opens).
+  Prompt pool: 48 initial + 24
   follow-ups (`agent/rust-fleet/src/prompt_pool.rs`,
   `prompts/session-prompts.md`). Research prompt generator
   (optional): set `HMS_API_KEY` in `.env` and a free

@@ -148,3 +148,30 @@ fn run_refuses_when_daemon_flock_held_externally() {
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(err.contains("another daemon already holds"), "stderr: {}", err);
 }
+#[test]
+fn self_test_reports_auto_escalation_rung() {
+    // Seeded ladder state + auto flag must surface in self-test
+    // (deploy verification path; no spend, staging root only).
+    let root = std::env::temp_dir().join(format!("flop-it-esc-{}", std::process::id()));
+    for (dir, rung) in [("flop-agent", 1), ("flop-agent-06", 0)] {
+        let state = root.join(dir).join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(root.join(dir).join("keys")).unwrap();
+        std::fs::write(state.join("multi_turn_mode"), "auto\n").unwrap();
+        std::fs::write(
+            state.join("escalation.json"),
+            format!("{{\"rung\":{},\"ema_latency_secs\":103.0,\"seed_reason\":\"test\"}}", rung),
+        )
+        .unwrap();
+    }
+    let out = Command::new(bin())
+        .args(["self-test", "--staging", "--root", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{}", text);
+    assert!(text.contains("escalation18dec: auto ladder"), "{}", text);
+    assert!(text.contains("multi_turn_mode=Auto escalation rung=1"), "{}", text);
+    assert!(text.contains("multi_turn_mode=Auto escalation rung=0"), "{}", text);
+    assert!(text.contains("target_gn=4000000"), "rung1 target: {}", text);
+}

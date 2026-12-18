@@ -29,6 +29,8 @@ pub struct SessionRequest {
     pub sizing_reason: String, // adaptive escrow audit trail (guards::adaptive_escrow)
     pub context_tokens: usize, // history trim band: short 16000; long ladder 24000/32000/36000
     pub cap_gflops: Option<f64>, // miner capGflopsPerSec when known (long gate >=1000)
+    pub target_gn: f64, // auto-ladder Gn target (bridge TARGET_GN early-close); 0 = none
+    pub rung: Option<usize>, // auto-ladder rung this session tests; None = explicit/off/legacy
 }
 
 /// Session-open mode per agent (15 Dec 2026): state/session_open_mode
