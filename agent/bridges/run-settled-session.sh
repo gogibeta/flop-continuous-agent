@@ -94,9 +94,17 @@ ESCROW_CAP_FLOP="${ESCROW_CAP_FLOP:-2.5}"
 # a 1200s session plus open/close overhead can exceed 1500s, and a
 # timeout kill before the CLI prints JSON means no voucher even if the
 # miner delivered.
-# Hard guard: wrapper timeout is fixed at 1800s (>=300s outer bound
-# for the SDK 0.17.2 255s text turn, 17 Dec — never kill a slow reply).
-TIMEOUT_SECS="${TIMEOUT_SECS:-1800}"; case "$TIMEOUT_SECS" in 1800|3600|4200) ;; *) TIMEOUT_SECS=1800 ;; esac; if [ "${MAX_DURATION:-1200}" -gt 1200 ] 2>/dev/null; then TIMEOUT_SECS=4200; fi
+# Aligned timeout trio (#95): daemon passes TIMEOUT_SECS =
+# WRAPPER_TIMEOUT_SECS = max(1800, MAX_DURATION+600) and its own
+# outer kill is wrapper+60; the bridge close-poll budget reads
+# WRAPPER_TIMEOUT_SECS. One value everywhere — the old table
+# (1800/3600/4200 by duration>1200) disagreed with both.
+TIMEOUT_SECS="${WRAPPER_TIMEOUT_SECS:-${TIMEOUT_SECS:-1800}}"
+case "$TIMEOUT_SECS" in ''|*[!0-9]*) TIMEOUT_SECS=1800 ;; esac
+case "$MAX_DURATION" in ''|*[!0-9]*) MAX_DURATION=1200 ;; esac
+if [ "$TIMEOUT_SECS" -lt $((MAX_DURATION + 300)) ]; then TIMEOUT_SECS=$((MAX_DURATION + 600)); fi
+if [ "$TIMEOUT_SECS" -gt 7200 ]; then TIMEOUT_SECS=7200; fi
+WRAPPER_TIMEOUT_SECS="$TIMEOUT_SECS"; export WRAPPER_TIMEOUT_SECS
 # Default 1536 (was 8192, before that 2048, before that 96): the
 # friend's fresh-wallet deploy (docs/LESSONS-2026-12-11.md) verified
 # live that --max-tokens 4096 makes every offer session fail matching
@@ -158,7 +166,8 @@ PYEOF
 [ -n "${ENDPOINT:-}" ] || fail "ENDPOINT is required (https origin from the offer)"
 [ -n "${MAX_FLOP:-}" ] || fail "MAX_FLOP is required (escrow in FLOP; escrow = spend)"
 [ -n "${PROMPT:-}" ]   || fail "PROMPT is required (a real job, not a fake loop)"
-case "$TURNS" in 1|2|3|4|5|6|7|8) ;; *) if [ "$TURNS" -ge 17 ] 2>/dev/null && [ "$TURNS" -le 128 ]; then :; else fail "TURNS must be 1..8 short or 17..128 regime-B long, got: $TURNS"; fi ;; esac
+case "$TURNS" in ''|*[!0-9]*) fail "TURNS must be an integer 1..128, got: $TURNS" ;; esac
+if [ "$TURNS" -lt 1 ] || [ "$TURNS" -gt 128 ]; then fail "TURNS must be 1..128 (auto ladder 8..48, explicit to 128; no 9-16 gap), got: $TURNS"; fi
 if [ "$TURNS" != "1" ]; then
   [ "$SESSION_OPEN_MODE" = "sdk" ] || fail "multi-turn (TURNS=$TURNS) requires sdk bridge mode"
   [ "$VIA" = "offer" ] || fail "multi-turn (TURNS=$TURNS) is signed-offer only (force is maxTurns=1)"
@@ -203,10 +212,15 @@ try:
     sdk_mult = float(sys.argv[7])
 except ValueError:
     sdk_mult = -1
-long_mode = 17 <= turns <= 128
-# Long escrow band is exact: 1.6 funded / 1.0 low; long duration 3600.
-long_ok = (not long_mode) or (2400 <= duration <= 3600 and 1.0 <= esc <= 2.5)
-max_duration = 3600 if (funded or long_mode) else 1200
+# Long shape = turns>=17 OR duration>1200 (auto rung0/1 are
+# 8/12 turns on 2400/3600s channels — the truncation fix).
+# Escrow floor 1.0 binds turns>=17 here and every auto session
+# by daemon formula max(1.0,2fee,live_min,target tariff) cap2.5.
+long_mode = turns >= 17 or duration > 1200
+long_ok = (not long_mode) or (2400 <= duration <= 3600 and esc <= 2.5 and (turns < 17 or esc >= 1.0))
+# Multi-turn (auto/explicit) may use a 3600s channel under CLI
+# guards — duration only, escrow/fee/mult hard caps unchanged.
+max_duration = 3600 if (funded or turns > 1) else 1200
 ok = (0.5 <= esc <= cap <= hard_cap and 0 < fee <= fee_max <= hard_fee
       and 600 <= duration <= max_duration and long_ok
       and (not sdk or 0 < sdk_mult <= hard_mult))
@@ -232,6 +246,7 @@ if [ "$SESSION_OPEN_MODE" = "sdk" ]; then
         "FEE_ESTIMATE=$FEE_ESTIMATE" "FEE_MAX_FLOP=$FEE_MAX"
         "ESCROW_CAP_FLOP=$ESCROW_CAP_FLOP" "SDK_MAX_MULT=${SDK_MAX_MULT:-48}" "FUNDED_SDK=${FUNDED_SDK:-0}"
         "TURNS=$TURNS" "HISTORY_TOKENS=${HISTORY_TOKENS:-16000}"
+        "TARGET_GN=${TARGET_GN:-0}" "WRAPPER_TIMEOUT_SECS=$WRAPPER_TIMEOUT_SECS"
     node "$SDK_BRIDGE"
   )
 else
@@ -693,6 +708,7 @@ row = {
     "per_turn_latency_ms": obj.get("per_turn_latency_ms"),
     "avg_turn_latency_ms": obj.get("avg_turn_latency_ms"),
     "context_tokens": obj.get("context_tokens"),
+    "target_gn": obj.get("target_gn"),
 }
 tmp = dst + ".tmp." + str(os.getpid())
 json.dump(row, open(tmp, "w"), indent=2); os.replace(tmp, dst)

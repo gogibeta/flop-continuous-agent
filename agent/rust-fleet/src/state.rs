@@ -495,6 +495,8 @@ impl AgentState {
             "parked_escrow_flop": self.parked_summary().1,
             "parked_unknown": self.parked_summary().2,
             "parked_deadline_at": self.parked_summary().3,
+            "multi_turn_mode": self.get("multi_turn_mode"),
+            "escalation": self.get_json("escalation.json").unwrap_or(json!({"rung":0,"turns":8,"target_gn":2500000})),
             "engine": "rust-fleetd",
         });
         let path = self.cfg.dash_dir().join("status.json");

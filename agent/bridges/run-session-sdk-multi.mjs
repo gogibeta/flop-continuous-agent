@@ -103,10 +103,17 @@ if (env.SDK_MAX_MULT) {
 if (!miner || !model || !endpoint) fail('MINER, MODEL and ENDPOINT are required');
 if (!endpoint.startsWith('https://')) fail(`ENDPOINT must be an https origin, got: ${endpoint}`);
 if (via !== 'offer') fail(`multi-turn is signed-offer only, VIA must be offer, got: ${via}`);
-if (!((turns >= 2 && turns <= 8) || (turns >= 17 && turns <= 128))) fail(`TURNS must be 2..8 short or 17..128 regime-B long for the multi bridge, got ${env.TURNS}`);
-const isLong = turns >= 17;
+if (!(Number.isInteger(turns) && turns >= 2 && turns <= 128)) fail(`TURNS must be 2..128 for the multi bridge (auto ladder 8..48, no 9-16 gap), got ${env.TURNS}`);
+// Long shape = turns>=17 OR duration>1200: auto rung0/1 run
+// 8/12 turns on 2400/3600s channels (the canary-truncation
+// fix) and need the 900s evidence close reserve, not 700s.
+const isLong = turns >= 17 || maxDurationSeconds > 1200;
 TURN_BUDGET_MS = isLong ? 900_000 : 700_000; // close buffer only; turn projection added separately
-const expectedHistory = /32b/i.test(model) ? 12000 : turns >= 25 ? 36000 : turns >= 18 ? 32000 : turns >= 17 ? 24000 : 16000;
+const targetGn = Number(env.TARGET_GN || '0');
+if (!(Number.isFinite(targetGn) && targetGn >= 0)) fail(`TARGET_GN must be a non-negative Gn target, got ${env.TARGET_GN}`);
+const expectedHistory = /32b/i.test(model)
+  ? (turns >= 30 ? 24000 : turns >= 17 ? 16000 : 12000)
+  : (turns >= 30 ? 36000 : turns >= 24 ? 32000 : turns >= 17 ? 24000 : 16000);
 const historyTokens = Number(env.HISTORY_TOKENS || expectedHistory);
 if (![12000,16000,24000,32000,36000].includes(historyTokens)) fail(`HISTORY_TOKENS must be a context band 12000/16000/24000/32000/36000, got ${env.HISTORY_TOKENS}`);
 if (!Array.isArray(prompts) || prompts.length !== turns || prompts.some((p) => typeof p !== 'string' || !p.trim())) {
@@ -114,7 +121,8 @@ if (!Array.isArray(prompts) || prompts.length !== turns || prompts.some((p) => t
 }
 if (env.PROMPT && env.PROMPT !== prompts[0]) fail('PROMPT must equal PROMPTS_JSON[0]');
 if (!(maxTokens >= 1024 && maxTokens <= 1536)) fail(`MAX_TOKENS must be 1024-1536 per turn (hard guard), got ${maxTokens}`);
-// Regime-B long channel (17-30 turns) needs a 3600s channel.
+// Long channel (turns>=17 or duration>1200) is 2400-3600s;
+// short multi stays 600-1200s.
 if (isLong) {
   if (!(maxDurationSeconds >= 2400 && maxDurationSeconds <= 3600)) fail(`long multi-turn MAX_DURATION must be 2400-3600, got ${maxDurationSeconds}`);
 } else if (!(maxDurationSeconds >= 600 && maxDurationSeconds <= 1200)) fail(`MAX_DURATION must be 600-1200, got ${maxDurationSeconds}`);
@@ -131,8 +139,11 @@ if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
   fail(`escrow ${env.MAX_FLOP} outside 0.5-${escrowCap} (cap <=27 funded / <=2.5 friends, wrapper-enforced)`);
 }
 if (feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
-if (isLong && !(escrowFlop >= 1.0 && escrowFlop <= 2.5)) {
-  fail(`long multi-turn escrow must be 1.0-2.5 (scaled by turns/balance, tariff headroom), got ${env.MAX_FLOP}`);
+if (turns >= 17 && !(escrowFlop >= 1.0 && escrowFlop <= 2.5)) {
+  fail(`long multi-turn (turns>=17) escrow must be 1.0-2.5, got ${env.MAX_FLOP}`);
+}
+if (isLong && escrowFlop > 2.5) {
+  fail(`long multi-turn escrow cap 2.5 (funded 27 is a ceiling, never a target), got ${env.MAX_FLOP}`);
 }
 
 
@@ -194,6 +205,8 @@ if (DRY) {
       miner, model, endpoint, via, rpc, indexerUrl,
       maxFlop: env.MAX_FLOP, maxFlopRaw: maxFlopRaw.toString(),
       maxTokens, maxDurationSeconds, turns, historyTokens, long: isLong,
+      targetGn, closeReserveSecs: TURN_BUDGET_MS / 1000,
+      wrapperTimeoutSecs: Number(env.WRAPPER_TIMEOUT_SECS || 0) || null,
       promptChars: prompts.map((p) => p.length),
       maxFeeMultiplierRaw: (sdkMaxMult * SCALE).toString(),
       maxFeeMultiplier: `${sdkMaxMult}x`,
@@ -342,7 +355,7 @@ try {
   const signedList = mine.filter(({ offer }) => !offer.forward
     && u8aEq(offer.modelHash, identity.modelHash) && offer.precision === identity.precision
     && offer.minEscrow <= maxFlopRaw
-    && offer.maxTurns >= (isLong ? 64 : turns)
+    && offer.maxTurns >= (turns >= 17 ? 64 : turns)
     && offer.maxDuration >= rt.maxDuration
     && (headBlock === 0n || BigInt(offer.expiry ?? 0) > headBlock + 60n))
     .sort((a, b) => {
@@ -356,7 +369,7 @@ try {
   if (!signed) {
     const diag = mine.map(({ offer }) => `fwd=${!!offer.forward} model=${u8aEq(offer.modelHash, identity.modelHash)} prec=${offer.precision}/${identity.precision} minEsc=${offer.minEscrow} maxTurns=${offer.maxTurns} maxDur=${offer.maxDuration}/${rt.maxDuration} expiry=${offer.expiry} head=${headBlock}`).join(' | ');
     console.error(`sdk multi bridge: offer reject diag miner_offers=${mine.length} ${diag.slice(0, 900)}`);
-    throw new Error(`no live signed offer matches the miner, model, escrow, duration and maxTurns>=${isLong ? 64 : turns}; verify the offer source or wait for fresh terms. No channel was submitted`);
+    throw new Error(`no live signed offer matches the miner, model, escrow, duration and maxTurns>=${turns >= 17 ? 64 : turns}; verify the offer source or wait for fresh terms. No channel was submitted`);
   }
   // Try up to 3 offers: ancient-birth/invalid-tx is proven
   // never-included, safe to retry next offer (live 17 Dec).
@@ -469,7 +482,7 @@ try {
   // settlement, 'force' when evidence present but still Open past
   // grace, or throws with channel state for reclaim tracking.
   const pollEvidenceSettle = async (scanFrom) => {
-    const wrapperBudgetMs = Number(env.WRAPPER_TIMEOUT_SECS || (isLong ? 4200 : 1800)) * 1000;
+    const wrapperBudgetMs = Number(env.WRAPPER_TIMEOUT_SECS || (maxDurationSeconds + 600)) * 1000;
     const deadline = Math.min(Date.now() + 600_000, bridgeStartedMs + wrapperBudgetMs - 120_000);
     for (;;) {
       const { block, channel } = await retry429(() => rt.snapshot(channelId), 'snapshot');
@@ -574,7 +587,7 @@ try {
         console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
         break;
       }
-      if (!isLong && t > 0 && t < 3 && promptGenEnabled) {
+      if (turns <= 12 && t > 0 && t < 3 && promptGenEnabled) {
         // Follow-up from the miner's actual last reply, only when
         // the channel can afford generation (<=75s total, 30s per
         // attempt) AND still keep the full turn+close budget.
@@ -672,6 +685,14 @@ try {
         : new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
       messages.push({ role: 'assistant', content: lastReply });
       console.error(`sdk multi bridge: turn ${t + 1}/${turns} verified gN=${receipt.gN} aggregate_gn=${session.aggregateGn()} completion_tokens=${receipt.completionTokens ?? '?'}`);
+      // Auto-ladder TARGET_GN: rung proven once acked Gn reaches
+      // target — close and settle the acked prefix now instead
+      // of serving extra turns into deadline/tariff risk.
+      if (targetGn > 0 && ackedGn() >= BigInt(Math.floor(targetGn))) {
+        stoppedReason = outerStopped = `target_gn_reached: acked_gn=${ackedGn()} >= target ${Math.floor(targetGn)} after ${receipts.length} turns`;
+        console.error(`sdk multi bridge: stopping: ${stoppedReason}`);
+        break;
+      }
     }
     if (!ackedCheckpoint) throw new Error('no acked turns');
     const settlement = await settlePrefix();
@@ -690,7 +711,7 @@ try {
       per_turn_gn: receipts.map((r) => r.gN.toString()),
       per_turn_completion_tokens: receipts.map((r) => r.completionTokens?.toString() ?? null),
       stopped_reason: stoppedReason, evidence_status: outerEvidenceStatus,
-      context_tokens: historyTokens,
+      context_tokens: historyTokens, target_gn: targetGn || null,
       per_turn_latency_ms: turnLatenciesMs,
       avg_turn_latency_ms: turnLatenciesMs.length ? Math.round(turnLatenciesMs.reduce((a, b) => a + b, 0) / turnLatenciesMs.length) : null,
       prompt_sources: promptSources.slice(0, receipts.length),

@@ -62,14 +62,17 @@ Dry test without touching a live system:
   first settled session (miner receives >=0.425, escrow >=0.5)
   unlocks refill `max(10, 2x settled)`, cap 1000/day, 24h cooldown.
   Queue-busy/429 responses are normal; nonce rules are handled.
-- Regime-B long mode (explicit flag only, never default):
-  `echo canary17 > <agent>/state/multi_turn_mode` after attempt
-  reset, then canary24, then canary30 (history 24k/32k/36k);
-  14B primary/32B opportunistic signed offer duration3600/
-  maxTurns>=64/minEscrow<=1.6/capGflops>=1000-if-known, escrow
-  1.6 funded / 1.0 low, attempts 24/day. Full `on30` only after
-  canary30 proof. Rollback: `echo on > .../multi_turn_mode`
-  (scaled short multi) or `echo off > ...` (single).
+- Auto-escalation ladder (default, 18 Dec 2026 #95):
+  `echo auto > <agent>/state/multi_turn_mode` (setup default;
+  missing/`on`/invalid also mean auto). Rung state lives in
+  `state/escalation.json` (default rung 0: 8 turns/2400s/2.5M
+  Gn target, up to rung 6: 48 turns/3600s/40M Gn); clean
+  settles step up, settle-stage failures step down 2,
+  turn-stage down 1, never-ack/preopen never move it. Seed a
+  rung only with recorded proof (edit `rung` + `seed_reason`).
+  Manual override: `echo canary17 > .../multi_turn_mode`
+  (any N 2..128); rollback: `echo off > ...` (single-turn) or
+  back to `auto`.
 - Fees: spends refuse at >=49x multiplier / fee >1.0 (CLI path)
   or above the per-agent SDK ceiling / fee gate (funded SDK
   path; defaults 85x/1.0, live funded 100x/1.25) without burning

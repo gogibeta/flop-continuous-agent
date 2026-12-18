@@ -7,15 +7,14 @@
   `@flop-labs/cli` by default), `run-session-sdk.mjs` (funded-only
   SDK-direct open, `maxFeeMultiplierRaw` per-agent (default 85x, max 100x; fee gate <=1.25 funded-only), enabled per agent via
   `state/session_open_mode` = `sdk`), `run-session-sdk-multi.mjs`
-  (multi-turn DEFAULT every agent: scaled `ChannelSession.chatTurn`
-  turns on one signed-offer channel — starter/dip 3, bootstrap 4,
-  funded 8, regime-B long 17-30 canary ladder
-  (canary17@24k -> canary24@32k -> canary30@32-36k, 14B
-  primary/32B opportunistic, duration3600/maxTurns>=64/
-  minEscrow<=1.6/cap>=1000-if-known, escrow 1.6 funded/1.0 low);
-  `state/multi_turn_mode` missing/`on` = scaled multi,
-  `canaryN|onN` explicit, `off` = emergency rollback only;
-  friends/low under CLI guards escrow<=2.5/fee<=1.0/48x bridge),
+  (multi-turn auto-escalation ladder DEFAULT every agent,
+  18 Dec 2026 #95: flag `auto`/missing/`on`/invalid = persisted
+  rung in `state/escalation.json`, rungs 8..48 turns /
+  2400-3600s / 2.5M..40M Gn target, clean settle +1,
+  settle-fail -2, turn-fail -1, parallel 1 until 2 cleans at
+  rung>=2; explicit `canaryN|onN` 2..128 and `off` are manual
+  overrides; friends/low under CLI guards
+  escrow<=2.5/fee<=1.0/48x bridge),
   `claim-async-faucet.mjs` (faucet fallback; native Rust is default),
   `reclaim-timeout.mjs` (reclaim fallback; native is shadow),
   `find-channel-by-tx.mjs` (hourly stranded-channel scan).

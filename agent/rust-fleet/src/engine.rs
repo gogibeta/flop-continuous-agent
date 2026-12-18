@@ -7,6 +7,7 @@
 use crate::balance_mode::{self, BalanceMode, ModeResolution};
 use crate::candidates::*;
 use crate::config::{AgentConfig, FleetConfig};
+use crate::escalation::{self, FlagMode, LadderOutcome};
 use crate::faucet;
 use crate::fee;
 use crate::guards::*;
@@ -74,7 +75,11 @@ pub struct SpendCtx {
     pub mult: Option<f64>,
     pub now: i64,
     pub parallel: usize,
-    pub turns: usize, // wanted turns: multi-turn default all agents (17 Dec user order)
+    pub turns: usize, // wanted turns: auto-ladder rung turns, explicit canaryN/onN, or legacy scaled
+    pub auto_rung: Option<usize>, // Some(rung) when this cycle tests the auto ladder
+    pub target_gn: f64, // rung Gn target (0 when not auto)
+    pub duration_wanted: i64, // rung channel duration (0 = legacy duration rules)
+    pub ema_latency_secs: f64, // persisted turn-latency EMA for turns_eff projection
     pub excluded_miners: BTreeSet<String>,
 }
 impl SpendCtx {
@@ -143,7 +148,7 @@ impl SpendCtx {
         // — never below live min, floor, or fee ratio. Refill
         // keys on miner-paid (>=0.425), not escrow size, and
         // payable is tariff-capped far below 1.0 at canary Gn.
-        if (2..=8).contains(&self.turns) {
+        if self.auto_rung.is_none() && (2..17).contains(&self.turns) {
             let cap = 1.0f64.max(live_min).max(self.ratio_floor);
             if sizing.escrow > cap {
                 sizing.reason = format!("{} escrow_capped_canary={:.6} (ugoz toward-min)", sizing.reason, cap);
@@ -160,7 +165,7 @@ impl SpendCtx {
 
 /// Everything offer_scan produced for one cycle.
 pub struct SpendInputs {
-    pub candidates: Vec<Candidate>, // top-30 cheapest_le_cap, sorted
+    pub candidates: Vec<Candidate>, // union of top-30 funded/low + top-30 long-sorted (#95)
     pub catalog: Vec<CatalogChoice>,
     pub live_pick: Option<(Value, i64)>, // (json, age_secs)
     pub mailbox: Vec<Value>,
@@ -867,6 +872,19 @@ impl Engine {
             sort_funded(&mut sorted, now);
         }
         let top: Vec<Candidate> = sorted.into_iter().take(30).collect();
+        // Long/auto candidates must survive truncation (#95): the
+        // old top-30 was funded/low-sorted only, so long-shaped
+        // miners (3600s, cap>=4000, 14B/32B) could be truncated
+        // away before sort_long_offer ever saw them. Union both
+        // top-30s, dedup by miner+model hash.
+        let mut long_sorted = all.clone();
+        sort_long_offer(&mut long_sorted, now);
+        let mut candidates = top.clone();
+        for c in long_sorted.into_iter().take(30) {
+            if !candidates.iter().any(|x| x.miner == c.miner && x.model_hash == c.model_hash) {
+                candidates.push(c);
+            }
+        }
         let mut force: Vec<Candidate> = all
             .iter()
             .filter(|c| c.min_escrow <= 0.8)
@@ -915,7 +933,7 @@ impl Engine {
         );
         (
             SpendInputs {
-                candidates: top,
+                candidates,
                 catalog,
                 live_pick,
                 mailbox,
@@ -1394,24 +1412,67 @@ impl Engine {
         let floor = escrow_floor(g, low);
         let ratio = ratio_floor(g, floor, fee);
         let target = spend_target(g, balance, fee, reserve, ratio, low);
-        // Parallel >1 funded-sdk approved only; >85x spacing rule
-        // forces single (counted attempts >=30min apart there).
-        // Multi-turn DEFAULT for every agent (user order 17 Dec:
-        // "always do multiple turn"): missing/invalid/on flag =
-        // scaled short multi (starter/dip 3, bootstrap 4,
-        // funded-cli/funded-sdk 8); explicit canaryN/onN honoured
-        // (regime-B long ladder canary17@24k -> canary24@32k ->
-        // canary30@32-36k, explicit flag only, canary proof after
-        // attempt reset before each step/full arm); explicit off =
-        // emergency rollback only. Friends/low execute multi via
-        // the SDK bridge under CLI guards (escrow<=2.5, fee<=1.0,
-        // refuse >=49x) — bridge use grants no funded caps.
-        // Canary forces parallel=1.
-        let (mt_turns, mt_canary) = resolve_multi_turn(
-            &st.get("multi_turn_mode"), mode, balance, low, starter,
-            sdk_path && st.cfg.funded_sdk_approved);
-        st.put("multi_turn_default", &format!("{} turns canary={} mode={} ctx={}k escrow_long={}", mt_turns, mt_canary as u8, mode.label(), long_context_tokens(mt_turns) / 1000, long_escrow(sdk_path)));
-        let parallel = if mt_canary { 1 } else if sdk_path && st.cfg.funded_sdk_approved
+        // Auto-escalation ladder (18 Dec, #95): flag auto /
+        // missing / on / invalid = the persisted rung for this
+        // agent (state/escalation.json, default rung0; seeded
+        // rung1 at deploy for agents with settled-but-truncated
+        // canaries). Explicit canaryN/onN (2..128) and off stay
+        // as manual overrides. Invalid used to fall through to
+        // scaled 128 turns — the typo trap is closed.
+        // Affordability: degrade rung-by-rung, and a low wallet
+        // that cannot afford even rung0 escrow (>=1.0) degrades
+        // to legacy low-balance sizing instead of refusing every
+        // session; that session does not test/move the ladder.
+        let flag_raw = st.get("multi_turn_mode");
+        let flag_mode = escalation::parse_flag(&flag_raw);
+        let esc_state = load_escalation(st);
+        let (mt_turns, mt_canary, auto_rung, target_gn, duration_wanted) = match flag_mode {
+            FlagMode::Off => (1, false, None, 0.0, 0),
+            FlagMode::Explicit { turns, canary } => (turns, canary, None, 0.0, 0),
+            FlagMode::Auto => {
+                match escalation::affordable_rung(esc_state.rung, balance, fee, reserve, g.escrow_cap) {
+                    Some(r) => {
+                        let spec = escalation::rung(r);
+                        if r < esc_state.rung {
+                            st.log("INFO", &format!(
+                                "escalation: rung {} degraded to {} for affordability (balance={:.6} fee={:.6} reserve={:.6})",
+                                esc_state.rung, r, balance, fee, reserve), now);
+                        }
+                        (spec.turns, false, Some(r), spec.target_gn, spec.duration_secs)
+                    }
+                    None if low || starter => {
+                        let turns = scaled_default_turns(mode, balance, low, starter).min(8);
+                        st.log("INFO", &format!(
+                            "escalation: rung {} unaffordable at balance={:.6} fee={:.6} reserve={:.6} — degrading to legacy low sizing {} turns (ladder unmoved)",
+                            esc_state.rung, balance, fee, reserve, turns), now);
+                        (turns, true, None, 0.0, 0)
+                    }
+                    None => {
+                        // Funded but reserve/parked escrow blocks
+                        // even rung0: keep rung shape; affordability
+                        // gates below refuse honestly, no burn.
+                        let spec = escalation::rung(esc_state.rung);
+                        (spec.turns, false, Some(esc_state.rung), spec.target_gn, spec.duration_secs)
+                    }
+                }
+            }
+        };
+        st.put("multi_turn_default", &format!(
+            "{} turns canary={} mode={} flag={} auto_rung={} target_gn={:.0} duration_wanted={} ema_latency={:.0}s parallel_unlocked={}",
+            mt_turns, mt_canary as u8, mode.label(),
+            if flag_raw.is_empty() { "(missing)" } else { &flag_raw },
+            auto_rung.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
+            target_gn, duration_wanted, esc_state.ema_latency_secs, esc_state.parallel_unlocked));
+        // Parallel: canary/explicit-off/low/starter always 1.
+        // Auto: 1 until 2 consecutive cleans at rung>=2 unlock it,
+        // then funded-sdk approved <=3 under existing guards
+        // (mult<=85 spacing rule included). Explicit onN keeps
+        // the legacy funded parallel rule.
+        let parallel = if mt_canary || mt_turns <= 1 || low || starter {
+            1
+        } else if auto_rung.is_some() && !esc_state.parallel_unlocked {
+            1
+        } else if sdk_path && st.cfg.funded_sdk_approved
             && mult.map(|m| m <= 85.0).unwrap_or(false) {
             st.cfg.max_parallel.clamp(1, 3)
         } else { 1 };
@@ -1502,6 +1563,10 @@ impl Engine {
             now,
             parallel,
             turns: mt_turns,
+            auto_rung,
+            target_gn,
+            duration_wanted,
+            ema_latency_secs: esc_state.ema_latency_secs,
             excluded_miners: BTreeSet::new(),
         };
         // High-mult probe budget (funded SDK): breakeven settle is
@@ -1511,11 +1576,12 @@ impl Engine {
             st.log(
                 "INFO",
                 &format!(
-                    "spend: high-mult probe budget exhausted attempts_today={} budget={} mult={:.2}x (>85x; full {} in dips)",
+                    "spend: high-mult probe budget exhausted attempts_today={} budget={} mult={:.2}x (>85x; full {} in dips); auto rung {:?} fires on first cycle at mult<=85x or after UTC-midnight budget reset (cycles ~120s, no burn meanwhile)",
                     attempts.count,
                     HIGH_MULT_ATTEMPT_BUDGET,
                     mult.unwrap_or(0.0),
-                    g.max_attempts_per_day
+                    g.max_attempts_per_day,
+                    ctx.auto_rung
                 ),
                 now,
             );
@@ -1700,6 +1766,65 @@ impl Engine {
         }
     }
 
+    /// Escrow for a concrete candidate under the cycle shape:
+    /// auto ladder formula, legacy long band, or adaptive sizing.
+    fn ctx_escrow(&self, ctx: &SpendCtx, g: &crate::config::Guards, snapshot_min: f64, live_min: f64, model: &str, paid_per_gn: Option<f64>) -> (f64, EscrowSizing) {
+        let sizing = ctx.escrow_sizing(g, snapshot_min, live_min, model, paid_per_gn);
+        let escrow = if ctx.auto_rung.is_some() {
+            escalation::escrow_for(ctx.target_gn, ctx.fee, live_min, g.escrow_cap)
+        } else if is_long_turns(ctx.turns) {
+            long_escrow_for(ctx.turns, ctx.sdk_path, ctx.balance, ctx.fee, ctx.reserve, live_min)
+        } else {
+            sizing.escrow
+        };
+        (escrow, sizing)
+    }
+    fn ctx_context(&self, ctx: &SpendCtx, model: &str) -> usize {
+        match ctx.auto_rung {
+            Some(r) => escalation::context_tokens(r, model),
+            None => context_tokens_for_turns(ctx.turns, model),
+        }
+    }
+    /// Auto proof gate: the offer must grant the full rung shape
+    /// (duration + maxTurns), otherwise a clean settle would
+    /// step the ladder up on a shape that was never tested.
+    /// Latency/settleable projection may still reduce effective
+    /// turns for a concrete miner; the clean bar is vs effective.
+    fn auto_offer_gate(&self, ctx: &SpendCtx, offer_max_turns: i64, live_dur: i64) -> Option<String> {
+        if ctx.auto_rung.is_none() { return None; }
+        if live_dur < ctx.duration_wanted {
+            return Some(format!("offer duration {} < rung duration {}", live_dur, ctx.duration_wanted));
+        }
+        if offer_max_turns < ctx.turns as i64 {
+            return Some(format!("offer maxTurns {} < rung turns {}", offer_max_turns, ctx.turns));
+        }
+        None
+    }
+    fn plan_duration_turns(&self, ctx: &SpendCtx, g: &crate::config::Guards, live_dur: i64, offer_max_turns: i64) -> (u32, usize) {
+        if ctx.auto_rung.is_some() {
+            let duration = ctx.duration_wanted as u32;
+            let eff = escalation::turns_eff(ctx.turns, offer_max_turns, None, duration as i64, ctx.ema_latency_secs);
+            (duration, eff)
+        } else if ctx.turns > 8 {
+            // Explicit 9-128 turns: long channel (9-16 was the
+            // rejected gap; it truncates on 1200s like canary8).
+            let duration = live_dur.clamp(2400, 3600) as u32;
+            (duration, effective_turns(ctx.turns, duration as i64, offer_max_turns))
+        } else {
+            let duration = session_duration(g, Some(live_dur as f64));
+            (duration, effective_turns(ctx.turns, duration as i64, offer_max_turns))
+        }
+    }
+    fn sizing_reason(&self, ctx: &SpendCtx, escrow: f64, model: &str, cap_gflops: Option<f64>, sizing: &EscrowSizing) -> String {
+        match ctx.auto_rung {
+            Some(r) => format!("auto-rung{}[turns={} ctx={} duration={} target_gn={:.0} escrow={:.6} ema_latency={:.0}s cap_gflops={:?}]",
+                r, ctx.turns, self.ctx_context(ctx, model), ctx.duration_wanted, ctx.target_gn, escrow, ctx.ema_latency_secs, cap_gflops),
+            None if is_long_turns(ctx.turns) => format!("regimeB-long[turns={} ctx={} escrow={} cap_gflops={:?}]",
+                ctx.turns, self.ctx_context(ctx, model), escrow, cap_gflops),
+            None => sizing.reason.clone(),
+        }
+    }
+
     /// 1) Catalog 14B choices, up to 3 gated candidates (master).
     fn catalog_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<SessionRequest> {
         let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
@@ -1726,8 +1851,7 @@ impl Engine {
                 st.log("INFO", &format!("spend: catalog miner {} busy in_progress={:?} waiting={:?} — next choice", miner, choice.in_progress, choice.waiting), ctx.now);
                 continue;
             }
-            let sizing = ctx.escrow_sizing(g, choice.min_escrow, choice.min_escrow, "qwen/qwen3-14b", None);
-            let escrow = sizing.escrow;
+            let (escrow, _sizing) = self.ctx_escrow(ctx, g, choice.min_escrow, choice.min_escrow, "qwen/qwen3-14b", None);
             if !ctx.affordable(g, escrow) {
                 st.log(
                     "INFO",
@@ -1769,11 +1893,16 @@ impl Engine {
                     continue;
                 }
             };
-            let sizing = ctx.escrow_sizing(g, choice.min_escrow, live_min, "qwen/qwen3-14b", None);
-            // Regime-B long: fixed escrow band (1.6 funded / 1.0
-            // low), tariff guard in bridge stops turns payable>escrow.
-            let escrow = if is_long_turns(ctx.turns) { long_escrow_for(ctx.turns, ctx.sdk_path, ctx.balance, ctx.fee, ctx.reserve, live_min) } else { sizing.escrow };
-            if sizing.excessive_live_min && !is_long_turns(ctx.turns) {
+            let (escrow, sizing) = self.ctx_escrow(ctx, g, choice.min_escrow, live_min, "qwen/qwen3-14b", None);
+            if live_min > escrow + 1e-9 {
+                st.log("INFO", &format!("spend: catalog miner {} skipped — live_min={} above escrow cap {:.6}, no attempt burned", miner, live_min, escrow), ctx.now);
+                continue;
+            }
+            if let Some(why) = self.auto_offer_gate(ctx, offer_max_turns, live_dur) {
+                st.log("INFO", &format!("spend: catalog miner {} auto gate skip: {}", miner, why), ctx.now);
+                continue;
+            }
+            if sizing.excessive_live_min && !is_long_turns(ctx.turns) && ctx.auto_rung.is_none() {
                 st.log("INFO", &format!("spend: catalog miner {} skipped — regime-B live_min={} exceeds cap, no attempt burned", miner, live_min), ctx.now);
                 continue;
             }
@@ -1793,8 +1922,12 @@ impl Engine {
                 st.log("INFO", &format!("spend: catalog miner {} fleet-busy/full — next choice", miner), ctx.now);
                 continue;
             }
-            let duration = if is_long_turns(ctx.turns) { live_dur.clamp(2400, 3600) as u32 } else { session_duration(g, Some(live_dur as f64)) };
-            let turns_eff = effective_turns(ctx.turns, duration as i64, offer_max_turns);
+            let (duration, turns_eff) = self.plan_duration_turns(ctx, g, live_dur, offer_max_turns);
+            if ctx.auto_rung.is_some() && turns_eff < 2 {
+                st.log("INFO", &format!("spend: catalog miner {} auto turns_eff={} <2 (ema={:.0}s duration={}) — skip, no counted downgrade", miner, turns_eff, ctx.ema_latency_secs, duration), ctx.now);
+                self.registry.release(miner, &st.cfg.address, ctx.now);
+                continue;
+            }
             let fallback_reason = single_fallback_reason(ctx.turns, turns_eff, offer_max_turns, duration as i64, "offer");
             if !fallback_reason.is_empty() {
                 st.log("INFO", &format!("spend: catalog miner {} single-turn fallback reason={} wanted_turns={} offer_max_turns={} duration={}", miner, fallback_reason, ctx.turns, offer_max_turns, duration), ctx.now);
@@ -1817,9 +1950,11 @@ impl Engine {
                 single_fallback_reason: fallback_reason,
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
-                sizing_reason: if is_long_turns(ctx.turns) { format!("regimeB-long[turns={} ctx={} escrow={} cap_gflops={:?}]", ctx.turns, long_context_tokens(ctx.turns), escrow, choice.cap_gflops) } else { sizing.reason.clone() },
-                context_tokens: long_context_tokens(ctx.turns),
+                sizing_reason: self.sizing_reason(ctx, escrow, "qwen/qwen3-14b", choice.cap_gflops, &sizing),
+                context_tokens: self.ctx_context(ctx, "qwen/qwen3-14b"),
                 cap_gflops: choice.cap_gflops,
+                target_gn: ctx.target_gn,
+                rung: ctx.auto_rung,
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
@@ -1836,8 +1971,9 @@ impl Engine {
         // Regime-B long is signed-offer only: force-open is
         // maxTurns=1, a counted single would waste the long
         // attempt — skip to offer path / next cycle, no burn.
-        if is_long_turns(ctx.turns) {
-            st.log("INFO", &format!("spend: live-pick skipped — long {} turns signed-offer only (force maxTurns=1)", ctx.turns), ctx.now);
+        if is_long_turns(ctx.turns) || ctx.auto_rung.is_some() {
+            st.log("INFO", &format!("spend: live-pick skipped — {} turns{} signed-offer only (force maxTurns=1)", ctx.turns,
+                ctx.auto_rung.map(|r| format!(" auto-rung{}", r)).unwrap_or_default()), ctx.now);
             return None;
         }
         let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
@@ -1935,8 +2071,10 @@ impl Engine {
             prompt_idx: ctx.prompt_idx,
             sdk_path: ctx.sdk_path,
             sizing_reason: sizing.reason.clone(),
-            context_tokens: long_context_tokens(1),
+            context_tokens: context_tokens_for_turns(1, &pick.model),
             cap_gflops: None,
+            target_gn: 0.0,
+            rung: None,
         };
         let d = self.prepare_session(st, ctx, req);
         if d.is_none() {
@@ -1951,7 +2089,7 @@ impl Engine {
         let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
         let g = &g_owned;
         let mut sorted = inputs.candidates.clone();
-        if is_long_turns(ctx.turns) {
+        if is_long_turns(ctx.turns) || ctx.auto_rung.is_some() {
             // Regime-B long: 14B primary, 32B opportunistic,
             // cap>=1000 / duration3600 / minEscrow<=1.6 first.
             sort_long_offer(&mut sorted, ctx.now);
@@ -1993,8 +2131,7 @@ impl Engine {
                 st.log("INFO", &format!("spend: offer miner {} busy in_progress={:?} waiting={:?} — next candidate", cand.miner, cand.in_progress, cand.waiting), ctx.now);
                 continue;
             }
-            let sizing = ctx.escrow_sizing(g, cand.min_escrow, cand.min_escrow, &cand.model_slug, cand.paid_per_gn);
-            let escrow = sizing.escrow;
+            let (escrow, _sizing) = self.ctx_escrow(ctx, g, cand.min_escrow, cand.min_escrow, &cand.model_slug, cand.paid_per_gn);
             if !ctx.affordable(g, escrow) {
                 skips += 1;
                 if skips <= 3 {
@@ -2034,12 +2171,16 @@ impl Engine {
                     continue;
                 }
             };
-            let sizing = ctx.escrow_sizing(g, cand.min_escrow, live_min, &cand.model_slug, cand.paid_per_gn);
-            // Regime-B long escrow: 1.6 funded / 1.0 low (bridge
-            // tariff guard cumulativeGn*2e-8*1.025<=escrow stops
-            // turns; top replicable 30 turns settled at 0.813).
-            let escrow = if is_long_turns(ctx.turns) { long_escrow_for(ctx.turns, ctx.sdk_path, ctx.balance, ctx.fee, ctx.reserve, live_min) } else { sizing.escrow };
-            if sizing.excessive_live_min && !is_long_turns(ctx.turns) {
+            let (escrow, sizing) = self.ctx_escrow(ctx, g, cand.min_escrow, live_min, &cand.model_slug, cand.paid_per_gn);
+            if live_min > escrow + 1e-9 {
+                st.log("INFO", &format!("spend: offer miner {} skipped — live_min={} above escrow cap {:.6}, no attempt burned", cand.miner, live_min, escrow), ctx.now);
+                continue;
+            }
+            if let Some(why) = self.auto_offer_gate(ctx, offer_max_turns, live_dur) {
+                st.log("INFO", &format!("spend: offer miner {} auto gate skip: {}", cand.miner, why), ctx.now);
+                continue;
+            }
+            if sizing.excessive_live_min && !is_long_turns(ctx.turns) && ctx.auto_rung.is_none() {
                 st.log("INFO", &format!("spend: offer miner {} skipped — regime-B live_min={} exceeds cap, no attempt burned", cand.miner, live_min), ctx.now);
                 continue;
             }
@@ -2069,12 +2210,12 @@ impl Engine {
                 st.log("INFO", &format!("spend: offer miner {} fleet-busy/full — next candidate", cand.miner), ctx.now);
                 continue;
             }
-            let duration = if is_long_turns(ctx.turns) {
-                live_dur.clamp(2400, 3600) as u32
-            } else {
-                session_duration(g, Some(live_dur as f64))
-            };
-            let turns_eff = effective_turns(ctx.turns, duration as i64, offer_max_turns);
+            let (duration, turns_eff) = self.plan_duration_turns(ctx, g, live_dur, offer_max_turns);
+            if ctx.auto_rung.is_some() && turns_eff < 2 {
+                st.log("INFO", &format!("spend: offer miner {} auto turns_eff={} <2 (ema={:.0}s duration={}) — skip, no counted downgrade", cand.miner, turns_eff, ctx.ema_latency_secs, duration), ctx.now);
+                self.registry.release(&cand.miner, &st.cfg.address, ctx.now);
+                continue;
+            }
             let fallback_reason = single_fallback_reason(ctx.turns, turns_eff, offer_max_turns, duration as i64, "offer");
             if !fallback_reason.is_empty() {
                 st.log("INFO", &format!("spend: offer miner {} single-turn fallback reason={} wanted_turns={} offer_max_turns={} duration={}", cand.miner, fallback_reason, ctx.turns, offer_max_turns, duration), ctx.now);
@@ -2099,9 +2240,11 @@ impl Engine {
                 single_fallback_reason: fallback_reason,
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
-                sizing_reason: if is_long_turns(ctx.turns) { format!("regimeB-long[turns={} ctx={} escrow={} cap_gflops={:?}]", ctx.turns, long_context_tokens(ctx.turns), escrow, cand.cap_gflops) } else { sizing.reason.clone() },
-                context_tokens: if cand.model_slug.contains("32b") { 12_000 } else { long_context_tokens(ctx.turns) },
+                sizing_reason: self.sizing_reason(ctx, escrow, &cand.model_slug, cand.cap_gflops, &sizing),
+                context_tokens: self.ctx_context(ctx, &cand.model_slug),
                 cap_gflops: cand.cap_gflops,
+                target_gn: ctx.target_gn,
+                rung: ctx.auto_rung,
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
@@ -2169,6 +2312,14 @@ impl Engine {
                                 "spend: settleable sizing miner {} turns {}->{} session_rate={:.0} duration={} quick240_turns={} (pallet cap rate x blocks)",
                                 req.miner, req.turns, cap_turns, cap_read.session_cap_rate, req.duration, quick240), now);
                             req.turns = cap_turns;
+                            // Prompts truncate WITH turns: the
+                            // bridge requires exactly TURNS prompts
+                            // (old code truncated turns only and
+                            // the bridge rejected the session).
+                            req.prompts.truncate(cap_turns);
+                            if let Some(first) = req.prompts.first() {
+                                req.prompt = first.clone();
+                            }
                             req.sizing_reason = format!("{} settleable_turn_cap={} session_rate={:.0}", req.sizing_reason, cap_turns, cap_read.session_cap_rate);
                         }
                     }
@@ -2351,7 +2502,17 @@ impl Engine {
         env.insert("FEE_ESTIMATE".into(), esc6(req.fee_estimate));
         env.insert("FEE_MAX_FLOP".into(), g.fee_max.to_string());
         env.insert("ESCROW_CAP_FLOP".into(), g.escrow_cap.to_string());
-        env.insert("TIMEOUT_SECS".into(), g.wrapper_timeout_secs.max(req.duration as u64 + 600).to_string());
+        // Aligned timeout trio (#95): daemon outer = wrapper + 60,
+        // wrapper TIMEOUT_SECS = WRAPPER_TIMEOUT_SECS (bridge
+        // close-poll budget reads the latter; it was never passed,
+        // so bridge assumed 1800/4200 while wrapper enforced its
+        // own table). One value: max(1800, duration+600).
+        let wrapper_timeout = g.wrapper_timeout_secs.max(req.duration as u64 + 600);
+        env.insert("TIMEOUT_SECS".into(), wrapper_timeout.to_string());
+        env.insert("WRAPPER_TIMEOUT_SECS".into(), wrapper_timeout.to_string());
+        if req.target_gn > 0.0 {
+            env.insert("TARGET_GN".into(), format!("{:.0}", req.target_gn));
+        }
         env.insert("RPC".into(), req.rpc.clone());
         env.insert("MAX_DURATION".into(), req.duration.to_string());
         env.insert("MAX_TOKENS".into(), g.max_tokens.to_string());
@@ -2397,7 +2558,7 @@ impl Engine {
         let wrapper_c = wrapper.clone();
         let env_c = env.clone();
         let base_c = st.cfg.base_dir.clone();
-        let timeout_c = g.wrapper_timeout_secs.max(req.duration as u64 + 600) + 60;
+        let timeout_c = wrapper_timeout + 60;
         let handle = std::thread::spawn(move || {
             session::run_with_timeout("bash", &[wrapper_c], &env_c, Some(&base_c), Duration::from_secs(timeout_c))
         });
@@ -2640,6 +2801,45 @@ impl Engine {
                 }
             }
         }
+        // Auto-ladder update (#95): only sessions that tested a
+        // rung move it, on proven outcome only. EMA folds in
+        // measured per-turn latencies either way. Parallel batch
+        // siblings each apply their own proven outcome; the file
+        // write is last-writer-wins per agent (batch is one agent).
+        let mut ladder_action = String::new();
+        if let Some(rung_tested) = req.rung {
+            let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
+            let verified = last.get("verified_turns").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let acked_t = last.get("acked_turns").and_then(|v| v.as_f64()).unwrap_or(verified);
+            let acked_gn = last.get("acked_gn").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok())
+                .or_else(|| last.get("aggregate_gn").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()))
+                .unwrap_or(0.0);
+            let channel = last.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+            let ladder = classify_ladder_outcome(outcome, ec, verified, acked_t, acked_gn, channel, req.turns, req.target_gn);
+            let mut esc = load_escalation(st);
+            // A sibling/operator may have moved the rung since
+            // plan; apply against the rung this session tested
+            // only when state still sits there, else just record.
+            if esc.rung == rung_tested {
+                ladder_action = escalation::apply(&mut esc, ladder, now2);
+            } else {
+                ladder_action = format!("rung moved {}->{} since plan; outcome {} recorded, no double-step", rung_tested, esc.rung, ladder.label());
+                if ladder != LadderOutcome::NoChange {
+                    esc.last_outcome = ladder.label().to_string();
+                    esc.last_change = ladder_action.clone();
+                    esc.updated_at = now2;
+                }
+            }
+            if let Some(samples) = last.get("per_turn_latency_ms").and_then(|v| v.as_array()) {
+                let secs: Vec<f64> = samples.iter().filter_map(|v| v.as_f64()).map(|ms| ms / 1000.0).collect();
+                esc.observe_latencies(&secs);
+            }
+            save_escalation(st, &esc);
+            st.log("INFO", &format!(
+                "escalation: {} (outcome={:?} ladder={} acked={:.0}/{} acked_gn={:.0} target_gn={:.0} ema_latency={:.0}s parallel_unlocked={})",
+                ladder_action, outcome, ladder.label(), acked_t, req.turns, acked_gn, req.target_gn,
+                esc.ema_latency_secs, esc.parallel_unlocked), now2);
+        }
         // Fee-loss ledger: Failed/Unknown counted attempts burned
         // (at least) the open fee; Settled bought vouchers and
         // Preopen spent no tx fee, so neither counts.
@@ -2698,6 +2898,9 @@ impl Engine {
             "prompt_gen_reasons": last.get("prompt_gen_reasons").cloned().unwrap_or(json!(null)),
             "stopped_reason": last.get("stopped_reason").cloned().unwrap_or(json!(null)),
             "context_tokens": req.context_tokens,
+            "rung": req.rung,
+            "target_gn": req.target_gn,
+            "ladder_action": ladder_action,
             "cap_gflops": req.cap_gflops,
             "per_turn_latency_ms": last.get("per_turn_latency_ms").cloned().unwrap_or(json!(null)),
             "avg_turn_latency_ms": last.get("avg_turn_latency_ms").cloned().unwrap_or(json!(null)),
@@ -3620,126 +3823,83 @@ pub fn candidate_json(c: &Candidate) -> Value {
 
 /// Identity CLI cache: fresh only on a confirmed match timestamp
 /// within TTL; corrupt/future timestamps re-verify.
-/// Multi-turn DEFAULT for every agent (user order 17 Dec 2026:
-/// "always do multiple turn"). Flag state/multi_turn_mode:
-/// missing/invalid/on = scaled short multi by mode/balance
-/// (starter/dip-queue 3, bootstrap 4, funded-cli/funded-sdk 8);
-/// canary = scaled short, parallel=1; canaryN/onN explicit
-/// (2..8 short any agent; regime-B long 17..30 explicit only —
-/// ladder canary17@24k -> canary24@32k -> canary30@32-36k,
-/// canary proof after attempt reset before each step, full
-/// on30 arm only after 30-turn proof); off = emergency
-/// rollback single-turn only. Long is NOT the scaled default:
-/// no agent enters 17-30 turns without an explicit flag.
-/// Effective turns then scale down by offer maxTurns + channel
-/// duration in effective_turns(); single only as logged fallback
-/// (long wanted + no long offer = skip candidate, never a
-/// counted single-turn downgrade on the offer/catalog paths).
+///
+/// Multi-turn shape resolution (18 Dec 2026, #95): the auto
+/// escalation ladder (escalation.rs) is the default for every
+/// agent — flag auto/missing/on/invalid all mean the persisted
+/// rung. Explicit canaryN/onN (2..128, no 9-16 gap) and off are
+/// manual overrides only. The old scaled default (32/64/128
+/// turns by balance) survives solely as the low-wallet degrade
+/// path, capped at 8 turns, when even rung0 escrow is
+/// unaffordable.
 pub fn scaled_default_turns(mode: BalanceMode, balance: f64, low: bool, starter: bool) -> usize {
-    // User override 17 Dec: maximum turns possible, proper
-    // research conversation continuing — not random short.
-    // Effective turns scale by offer maxTurns/duration and the
-    // bridge deadline/latency/tariff stops settle the verified
-    // prefix, so wanted=128 is safe on a 3600 channel.
     if starter || low || balance < 0.90 { 32 }
     else if balance < 3.0 { 64 }
     else { match mode { BalanceMode::DipQueue => 32, BalanceMode::Bootstrap => 64, _ => 128 } }
 }
-pub fn resolve_multi_turn(flag: &str, mode: BalanceMode, balance: f64, low: bool, starter: bool, _funded_sdk: bool) -> (usize, bool) {
-    let scaled = scaled_default_turns(mode, balance, low, starter);
-    match flag.trim() {
-        "off" => (1, false),
-        "canary" => (scaled.min(3), true),
-        "" | "on" => (scaled, false),
-        v => {
-            let (turns, canary) = parse_multi_turn_mode(v);
-            if turns <= 1 { (scaled, false) } // invalid = default multi, never silent single
-            else { (turns, canary) } // long explicit any agent; escrow 1.6 funded / 1.0 low, affordability+fee guards bind
-        }
-    }
-}
-/// Explicit canaryN/onN parser. Missing/off/invalid = (1,false)
-/// here; resolve_multi_turn turns missing/invalid into the
-/// scaled default and honours only explicit off as single.
+/// Legacy explicit-flag view: (turns, canary); auto = (0,false)
+/// sentinel (ladder decides), off = (1,false).
 pub fn parse_multi_turn_mode(v: &str) -> (usize, bool) {
-    // canary2..8|on2..8 short; canary17..30|on17..30 regime-B
-    // long (14B primary/32B opportunistic, offer duration3600,
-    // maxTurns>=64, minEscrow<=1.6, capGflops>=1000 if known,
-    // history ladder 24k/32k/36k, max_tokens 1536, escrow
-    // 1.6 funded / 1.0 low; voucher = Gn*2e-8, context Gn/turn
-    // 1.0-1.8M is the lever). canaryLong=17 (ladder step 1),
-    // onLong=30 (full arm, only after canary30 proof).
-    // Canary forces parallel=1; on* parallel<=3 funded distinct
-    // miners (existing guard), attempts 24/day unchanged.
-    let v = v.trim();
-    match v {
-        "canaryLong" => return (128, true),
-        "onLong" => return (128, false),
-        _ => {}
+    match escalation::parse_flag(v) {
+        FlagMode::Explicit { turns, canary } => (turns, canary),
+        FlagMode::Off => (1, false),
+        FlagMode::Auto => (0, false),
     }
-    for (prefix, canary) in [("canary", true), ("on", false)] {
-        if let Some(rest) = v.strip_prefix(prefix) {
-            if let Ok(n) = rest.parse::<usize>() {
-                if (2..=8).contains(&n) || (17..=128).contains(&n) { return (n, canary); }
-            }
-            return (1, false);
-        }
-    }
-    (1, false)
 }
 pub fn is_long_turns(turns: usize) -> bool { turns >= 17 }
-/// History trim band (est. tokens, chars/4 in bridge): short
-/// 16k; long ladder 17 turns @24k, 24 @32k, 30 @36k (32-36k).
-/// Context is the Gn lever: retained history is re-read every
-/// turn, so Gn/turn grows toward 1.0-1.8M on 14B.
-pub fn long_context_tokens(turns: usize) -> usize {
-    if turns >= 17 { 24_000 } else { 16_000 } // 24k band: serve-latency/settle tradeoff vs 36k (188s/turn, ack401)
+/// History trim band for explicit/legacy shapes (auto uses the
+/// rung table): 14B 16k short, 24k at 17+, 32k at 24+, 36k at
+/// 30+; 32B 12k short, 16k at 17+, 24k at 30+ (the old code
+/// pinned every long shape to 24k and every 32B to 12k).
+pub fn context_tokens_for_turns(turns: usize, model_slug: &str) -> usize {
+    if model_slug.to_lowercase().contains("32b") {
+        if turns >= 30 { 24_000 } else if turns >= 17 { 16_000 } else { 12_000 }
+    } else if turns >= 30 {
+        36_000
+    } else if turns >= 24 {
+        32_000
+    } else if turns >= 17 {
+        24_000
+    } else {
+        16_000
+    }
 }
-/// Regime-B long escrow: 1.6 funded-SDK / 1.0 low+friends.
-/// Top replicable settle: 14B 30 turns, 39.8M Gn, 0.796
-/// voucher, escrow 0.813 — 1.6 leaves tariff headroom, bridge
-/// stops turns when cumulativeGn*2e-8*1.025 would exceed it.
-pub fn long_escrow(sdk_path: bool) -> f64 { if sdk_path { 1.0 } else { 0.8 } }
-/// 100+ turn escrow: tariff guard caps Gn at escrow/2.05e-8, so
-/// 1.6 stops ~78M Gn (~40-70 turns). Scale to 2.5 (friends cap)
-/// at >=100 wanted, 2.0 at >=64, capped by balance-fee-reserve;
-/// below 1.0 affordable returns 1.0 so affordability gate skips.
+pub fn long_context_tokens(turns: usize) -> usize {
+    context_tokens_for_turns(turns, "qwen/qwen3-14b")
+}
+/// Long escrow floor: 1.0 for every path (the old 0.8 low value
+/// was rejected by wrapper+bridge, which require >=1.0 long).
+pub fn long_escrow(_sdk_path: bool) -> f64 { 1.0 }
+/// Explicit long escrow: max(1.0, 2*fee, live_min) capped 2.5 —
+/// the 2*fee term keeps fee<=50% escrow satisfiable (the old
+/// formula ignored the ratio, so fee>0.5 killed every long).
 pub fn long_escrow_for(turns: usize, sdk_path: bool, balance: f64, fee: f64, reserve: f64, live_min: f64) -> f64 {
-    // Escrow toward min (ugoz, #93): 1.0 funded / 0.8 low,
-    // raised only to the live minEscrow when the offer demands
-    // it. Reachable Gn (cap/time) tariff payable << 0.8; the
-    // old 1.6/2.5 was lockup + reclaim exposure, not voucher.
-    // Unaffordable returns the full amount so the affordability
-    // gate skips the candidate with no attempt burned.
-    let _ = turns;
-    let _ = (balance, fee, reserve);
-    long_escrow(sdk_path).max(live_min)
+    let _ = (turns, sdk_path, balance, reserve);
+    1.0f64.max(2.0 * fee).max(live_min).min(escalation::AUTO_ESCROW_CAP)
 }
 /// Long offer gate: 14B primary / 32B opportunistic (params
-/// >=14), offer maxTurns>=64, maxDuration>=3600,
-/// minEscrow<=1.6, miner capGflopsPerSec>=1000 where data
-/// exists (unknown cap allowed, deprioritised in sort).
+/// >=14), offer maxTurns>=64, maxDuration>=2400,
+/// minEscrow<=1.6, miner capGflopsPerSec>=4000 where known
+/// (settleable ceiling cap*3300 blocks).
 pub fn long_offer_ok(params_b: f64, offer_max_turns: i64, live_dur: i64, live_min: f64, cap_gflops: Option<f64>) -> bool {
     params_b >= 14.0 && offer_max_turns >= 64 && live_dur >= 2400 && live_min <= 1.6
-        && cap_gflops.map(|c| c >= 4000.0).unwrap_or(true) // settleable ceiling cap*3300 blocks
+        && cap_gflops.map(|c| c >= 4000.0).unwrap_or(true)
 }
-/// Deadline-feasible turn cap from channel duration: first turn
-/// + follow-ups, bridge stops when <=525s remain and aborts
-/// follow-ups when average turn latency exceeds 100s (30 turns
-/// x 100s + close fits the 3600s channel; slower settles the
-/// verified prefix). >3 short turns only on a full 1200s channel.
+/// Deadline-feasible turn cap for explicit/legacy shapes (auto
+/// uses escalation::turns_eff with the latency EMA). Turns 9-16
+/// are long-channel shapes now, not a rejected gap.
 pub fn deadline_turn_cap(duration_secs: i64, wanted: usize) -> usize {
     if wanted <= 1 { return 1; }
-    if is_long_turns(wanted) {
-        return if duration_secs >= 2400 { wanted.min(128) } else { 1 };
+    if wanted > 8 {
+        return if duration_secs >= 2400 { wanted.min(128) } else if is_long_turns(wanted) { 1 } else { wanted.min(8) };
     }
     if duration_secs >= 1200 { wanted.min(8) }
     else if duration_secs >= 900 { wanted.min(3) }
     else { wanted.min(2) }
 }
-/// Effective turns for one signed offer: wanted scaled by
-/// duration deadline + offer maxTurns (missing/0 maxTurns fails
-/// closed to single fallback, reason logged by caller).
+/// Effective turns for one signed offer (explicit/legacy):
+/// wanted scaled by duration deadline + offer maxTurns
+/// (missing/0 maxTurns fails closed to single fallback).
 pub fn effective_turns(wanted: usize, duration_secs: i64, offer_max_turns: i64) -> usize {
     if wanted <= 1 { return 1; }
     deadline_turn_cap(duration_secs, wanted)
@@ -3751,8 +3911,76 @@ pub fn single_fallback_reason(wanted: usize, effective: usize, offer_max_turns: 
     if wanted <= 1 { return "explicit_off".into(); }
     if via == "force" { return "force_maxTurns1".into(); }
     if offer_max_turns < 2 { return format!("offer_maxTurns={}", offer_max_turns); }
-    if is_long_turns(wanted) && duration_secs < 2400 { return format!("long_duration={}<2400", duration_secs); }
+    if wanted > 8 && duration_secs < 2400 { return format!("long_duration={}<2400", duration_secs); }
     format!("duration={}", duration_secs)
+}
+
+/// Load persisted ladder state; missing/corrupt = rung0 default.
+pub fn load_escalation(st: &AgentState) -> escalation::Escalation {
+    st.get_json("escalation.json")
+        .map(|v| escalation::Escalation::from_json(&v))
+        .unwrap_or_default()
+}
+/// Persist ladder state atomically (fsync path via put_json is
+/// telemetry-fast; escalation loss only replays one rung step,
+/// it can never double-spend — attempts/balance state is the
+/// critical set). Written pretty for operator inspection.
+pub fn save_escalation(st: &AgentState, e: &escalation::Escalation) {
+    let path = st.cfg.state_dir().join("escalation.json");
+    let _ = crate::util::atomic_write_str(
+        &path,
+        &serde_json::to_string_pretty(&e.to_json()).unwrap_or_default(),
+    );
+}
+
+/// Classify a finished auto session for the ladder from proven
+/// outcome + last_session evidence. Pure; unit-tested.
+/// - Settled + clean bar + no TOPLOC/ack-401 = Clean
+/// - Settled otherwise = SettledNotClean
+/// - Failed/Unknown with verified>0 at settle stage = SettleFail
+///   (includes TOPLOC/close-stall classes even at verified=0
+///   reporting, and ack_401 with verified>0)
+/// - Failed/Unknown, channel opened, verified=0, turn stage
+///   = TurnFail
+/// - Preopen / never-ack / open-stage / zero-cost = NoChange
+pub fn classify_ladder_outcome(
+    outcome: Outcome,
+    error_class: &str,
+    verified_turns: f64,
+    acked_turns: f64,
+    acked_gn: f64,
+    channel: &str,
+    effective_turns: usize,
+    target_gn: f64,
+) -> LadderOutcome {
+    let evidence_problem = matches!(error_class, "toploc_evidence_missing" | "ack_401");
+    match outcome {
+        Outcome::Settled => {
+            if !evidence_problem
+                && escalation::is_clean(acked_turns, effective_turns, acked_gn, target_gn)
+            {
+                LadderOutcome::Clean
+            } else {
+                LadderOutcome::SettledNotClean
+            }
+        }
+        Outcome::Preopen => LadderOutcome::NoChange,
+        Outcome::Failed | Outcome::Unknown => {
+            if crate::guards::is_never_ack_error(error_class) {
+                return LadderOutcome::NoChange;
+            }
+            let stage = failure_stage(error_class, verified_turns, channel);
+            if stage == "settle" && (verified_turns > 0.0 || evidence_problem
+                || error_class == "coop_close_stalled")
+            {
+                LadderOutcome::SettleFail
+            } else if stage == "turn" && !channel.is_empty() {
+                LadderOutcome::TurnFail
+            } else {
+                LadderOutcome::NoChange
+            }
+        }
+    }
 }
 pub fn identity_cache_fresh(verified_at: i64, now: i64, ttl_secs: i64) -> bool {
     verified_at > 0 && now >= verified_at && now - verified_at < ttl_secs
@@ -3905,15 +4133,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new() };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides
@@ -3928,26 +4156,41 @@ mod tests {
         assert_eq!(parse_multi_turn_mode("on2"), (2, false));
         assert_eq!(parse_multi_turn_mode("on8"), (8, false));
         assert_eq!(parse_multi_turn_mode("off"), (1, false));
-        assert_eq!(parse_multi_turn_mode(""), (1, false));
-        assert_eq!(parse_multi_turn_mode("canary9"), (1, false));
+        // Auto ladder default (#95): missing/on/auto/invalid all
+        // resolve to the ladder sentinel, NEVER scaled 128.
+        assert_eq!(parse_multi_turn_mode(""), (0, false));
+        assert_eq!(parse_multi_turn_mode("on"), (0, false));
+        assert_eq!(parse_multi_turn_mode("auto"), (0, false));
+        assert_eq!(parse_multi_turn_mode("garbage"), (0, false));
+        assert_eq!(parse_multi_turn_mode("CANARY2"), (0, false));
+        assert_eq!(parse_multi_turn_mode("canary9"), (9, true), "9-16 gap closed");
+        assert_eq!(parse_multi_turn_mode("canary12"), (12, true));
+        assert_eq!(parse_multi_turn_mode("canary16"), (16, true));
         assert_eq!(parse_multi_turn_mode("canary17"), (17, true));
         assert_eq!(parse_multi_turn_mode("canary24"), (24, true));
         assert_eq!(parse_multi_turn_mode("canary30"), (30, true));
         assert_eq!(parse_multi_turn_mode("on30"), (30, false));
         assert_eq!(parse_multi_turn_mode("canary48"), (48, true));
         assert_eq!(parse_multi_turn_mode("on128"), (128, false));
-        assert_eq!(parse_multi_turn_mode("on129"), (1, false));
-        assert_eq!(parse_multi_turn_mode("canary16"), (1, false));
+        assert_eq!(parse_multi_turn_mode("on129"), (0, false), "invalid -> auto, not 128");
         assert_eq!(parse_multi_turn_mode("canaryLong"), (128, true));
         assert_eq!(parse_multi_turn_mode("onLong"), (128, false));
         assert_eq!(deadline_turn_cap(3600, 128), 128);
         assert_eq!(deadline_turn_cap(3000, 30), 30); assert_eq!(deadline_turn_cap(1200, 30), 1);
+        assert_eq!(deadline_turn_cap(3600, 12), 12);
+        assert_eq!(deadline_turn_cap(1200, 12), 8);
+        // Context bands per shape/model (was 24k all long, 12k all 32B).
         assert_eq!(long_context_tokens(17), 24_000);
-        assert_eq!(long_context_tokens(24), 24_000);
-        assert_eq!(long_context_tokens(128), 24_000);
+        assert_eq!(long_context_tokens(24), 32_000);
+        assert_eq!(long_context_tokens(30), 36_000);
+        assert_eq!(long_context_tokens(128), 36_000);
         assert_eq!(long_context_tokens(8), 16_000);
+        assert_eq!(context_tokens_for_turns(17, "qwen/qwen3-32b-fp8"), 16_000);
+        assert_eq!(context_tokens_for_turns(30, "qwen/qwen3-32b-fp8"), 24_000);
+        assert_eq!(context_tokens_for_turns(8, "qwen/qwen3-32b-fp8"), 12_000);
+        // Long escrow floor 1.0 all paths + fee-ratio term.
         assert_eq!(long_escrow(true), 1.0);
-        assert_eq!(long_escrow(false), 0.8);
+        assert_eq!(long_escrow(false), 1.0, "0.8 rejected by wrapper/bridge");
         assert!(long_offer_ok(14.0, 64, 3600, 1.6, Some(4000.0)));
         assert!(long_offer_ok(32.0, 1024, 3600, 0.49, None), "32B opportunistic, unknown cap allowed");
         assert!(!long_offer_ok(8.0, 1024, 3600, 0.49, Some(5000.0)), "8B not long");
@@ -3956,28 +4199,43 @@ mod tests {
         assert!(long_offer_ok(14.0, 1024, 2400, 0.49, Some(5000.0)), "2400 duration long ok");
         assert!(!long_offer_ok(14.0, 1024, 3600, 1.7, Some(5000.0)), "minEscrow>1.6");
         assert!(!long_offer_ok(14.0, 1024, 3600, 0.49, Some(3999.0)), "known cap<4000 gated");
-        assert_eq!(parse_multi_turn_mode("CANARY2"), (1, false));
         assert_eq!(deadline_turn_cap(1200, 8), 8);
         assert_eq!(deadline_turn_cap(900, 8), 3);
         assert_eq!(deadline_turn_cap(600, 3), 2);
         assert_eq!(deadline_turn_cap(1200, 1), 1);
-        // Multi-turn default all agents (17 Dec user order):
-        assert_eq!(resolve_multi_turn("", BalanceMode::DipQueue, 0.07, true, false, false), (32, false));
-        assert_eq!(resolve_multi_turn("on", BalanceMode::Bootstrap, 2.45, false, false, false), (64, false));
-        assert_eq!(resolve_multi_turn("garbage", BalanceMode::FundedCli, 10.0, false, false, false), (128, false));
-        assert_eq!(resolve_multi_turn("", BalanceMode::FundedSdk, 64.0, false, false, true), (128, false));
-        assert_eq!(resolve_multi_turn("canary2", BalanceMode::FundedSdk, 64.0, false, false, true), (2, true));
-        assert_eq!(resolve_multi_turn("canary17", BalanceMode::FundedSdk, 64.0, false, false, true), (17, true));
-        assert_eq!(resolve_multi_turn("canary17", BalanceMode::Bootstrap, 2.45, false, false, false), (17, true), "long explicit any agent, escrow 1.0 low");
         assert_eq!(long_escrow_for(128, true, 64.0, 0.32, 1.2, 0.5), 1.0);
-        assert_eq!(long_escrow_for(128, false, 3.34, 0.32, 1.2, 0.5), 0.8);
+        assert_eq!(long_escrow_for(128, false, 3.34, 0.32, 1.2, 0.5), 1.0);
+        assert!((long_escrow_for(30, true, 64.0, 0.6, 1.2, 0.5) - 1.2).abs() < 1e-9, "2*fee ratio term");
         assert_eq!(long_escrow_for(128, true, 64.0, 0.32, 1.2, 1.6), 1.6, "live min raises escrow");
-        assert_eq!(resolve_multi_turn("off", BalanceMode::FundedSdk, 64.0, false, false, true), (1, false), "explicit rollback only");
         assert_eq!(effective_turns(8, 1200, 1024), 8);
         assert_eq!(effective_turns(8, 900, 1024), 3);
         assert_eq!(effective_turns(4, 1200, 1), 1);
+        assert_eq!(effective_turns(12, 3600, 1024), 12);
         assert_eq!(single_fallback_reason(4, 1, 1, 1200, "offer"), "offer_maxTurns=1");
         assert_eq!(single_fallback_reason(4, 1, 1024, 1200, "force"), "force_maxTurns1");
         assert_eq!(single_fallback_reason(8, 8, 1024, 1200, "offer"), "");
+    }
+    #[test]
+    fn ladder_outcome_classification() {
+        use LadderOutcome::*;
+        // Clean: settled, acked>=80% eff, no evidence problem.
+        assert_eq!(classify_ladder_outcome(Outcome::Settled, "opened", 12.0, 12.0, 4_100_000.0, "0x1", 12, 4_000_000.0), Clean);
+        // Clean via Gn bar despite fewer turns.
+        assert_eq!(classify_ladder_outcome(Outcome::Settled, "opened", 5.0, 5.0, 3_300_000.0, "0x1", 12, 4_000_000.0), Clean);
+        // Truncated settle (live canary shape): holds, not clean.
+        assert_eq!(classify_ladder_outcome(Outcome::Settled, "opened", 3.0, 3.0, 330_000.0, "0x1", 8, 2_500_000.0), SettledNotClean);
+        // TOPLOC/ack401 taints even a full settle.
+        assert_eq!(classify_ladder_outcome(Outcome::Settled, "ack_401", 12.0, 12.0, 4_100_000.0, "0x1", 12, 4_000_000.0), SettledNotClean);
+        // Settle-stage fail with verified work (agent-08 live shape).
+        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "toploc_evidence_missing", 7.0, 7.0, 1_614_084.0, "0x1", 8, 2_500_000.0), SettleFail);
+        assert_eq!(classify_ladder_outcome(Outcome::Failed, "coop_close_stalled", 5.0, 5.0, 0.0, "0x1", 12, 4_000_000.0), SettleFail);
+        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "opened", 5.0, 5.0, 0.0, "0x1", 12, 4_000_000.0), SettleFail, "verified>0 unsettled = settle stage");
+        // Turn-stage: opened, zero verified.
+        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "opened", 0.0, 0.0, 0.0, "0x1", 12, 4_000_000.0), TurnFail);
+        // Never-ack / preopen / open-stage: no move.
+        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "ack_timeout", 0.0, 0.0, 0.0, "0x1", 12, 4_000_000.0), NoChange);
+        assert_eq!(classify_ladder_outcome(Outcome::Preopen, "no_live_offer", 0.0, 0.0, 0.0, "", 12, 4_000_000.0), NoChange);
+        assert_eq!(classify_ladder_outcome(Outcome::Failed, "nonce_used", 0.0, 0.0, 0.0, "", 12, 4_000_000.0), NoChange);
+        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "", 0.0, 0.0, 0.0, "", 12, 4_000_000.0), NoChange);
     }
 }

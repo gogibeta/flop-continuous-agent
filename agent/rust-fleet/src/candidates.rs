@@ -694,9 +694,15 @@ pub fn best_live_offer_turns(cli_json: &Value, low_eligible: bool, min_turns: us
 }
 /// Full live terms incl. offer maxTurns (0 when field absent:
 /// multi-turn fails closed, long-turn strategy caps at it).
+/// Multi-turn picks by HEADROOM first (duration tier 3600 >
+/// 2400 > 1200, then maxTurns>=64), escrow second: the old
+/// cheapest-first key handed auto/long sessions a 1200s offer
+/// from a miner that also had a 3600s offer, and the duration
+/// gate then skipped the miner entirely (#95). Single-turn
+/// keeps the legacy low/funded keys.
 pub fn best_live_offer_full(cli_json: &Value, low_eligible: bool, min_turns: usize) -> Option<(f64, i64, i64)> {
     let offers = rows_of(cli_json);
-    let mut best: Option<((i64, f64, i64, i64), f64, i64, i64)> = None;
+    let mut best: Option<((i64, i64, f64, i64, i64), f64, i64, i64)> = None;
     for o in &offers {
         let i = inner(o);
         let esc = match i.get("minEscrow").and_then(flop_amount) {
@@ -707,9 +713,10 @@ pub fn best_live_offer_full(cli_json: &Value, low_eligible: bool, min_turns: usi
         if esc <= 0.0 || dur < 600 {
             continue;
         }
-        // Regime-B long channel (17-30 turns, 17 Dec research):
-        // offer must grant maxDuration>=3600 and minEscrow<=1.6.
-        if min_turns >= 17 && (dur < 3600 || esc > 1.6) {
+        // Regime-B long channel: offer must grant
+        // maxDuration>=2400 (headroom sort prefers 3600) and
+        // minEscrow<=1.6.
+        if min_turns >= 17 && (dur < 2400 || esc > 1.6) {
             continue;
         }
         if min_turns > 1 {
@@ -719,15 +726,25 @@ pub fn best_live_offer_full(cli_json: &Value, low_eligible: bool, min_turns: usi
                 continue;
             }
         }
-        let key = if low_eligible {
+        let mt_val = i.get("maxTurns").and_then(json_f64).unwrap_or(0.0);
+        let key = if min_turns > 1 {
+            (
+                if dur >= 3600 { 0 } else if dur >= 2400 { 1 } else if dur >= 1200 { 2 } else { 3 },
+                if mt_val >= 64.0 { 0 } else { 1 },
+                esc,
+                0,
+                -dur,
+            )
+        } else if low_eligible {
             (
                 if esc <= 0.5 { 0 } else { 1 },
-                esc,
                 if dur >= 1200 { 0 } else { 1 },
+                esc,
+                0,
                 -dur,
             )
         } else {
-            (if dur >= 1200 { 0 } else { 1 }, esc, 0, -dur)
+            (if dur >= 1200 { 0 } else { 1 }, 0, esc, 0, -dur)
         };
         if best.as_ref().map(|(k, _, _, _)| key < *k).unwrap_or(true) {
             let mt = i.get("maxTurns").and_then(json_f64).unwrap_or(0.0) as i64;
@@ -1052,6 +1069,17 @@ mod tests {
         ]});
         assert_eq!(best_live_offer_full(&long, false, 17), Some((0.98, 3600, 64)));
         assert_eq!(best_live_offer_full(&long, false, 30), Some((0.98, 3600, 64)));
+        // Headroom beats cheap for multi-turn (#95): a 3600s
+        // offer wins over a cheaper 1200s offer from the same
+        // miner, funded and low alike.
+        let headroom = serde_json::json!({"data":[
+            {"offer":{"minEscrow":0.49,"maxDuration":1200,"maxTurns":1024}},
+            {"offer":{"minEscrow":0.98,"maxDuration":3600,"maxTurns":1024}},
+            {"offer":{"minEscrow":0.60,"maxDuration":2400,"maxTurns":1024}}
+        ]});
+        assert_eq!(best_live_offer_full(&headroom, false, 12), Some((0.98, 3600, 1024)));
+        assert_eq!(best_live_offer_full(&headroom, true, 12), Some((0.98, 3600, 1024)));
+        assert_eq!(best_live_offer_full(&headroom, false, 1), Some((0.49, 1200, 1024)), "single keeps cheap-first");
     }
     #[test]
     fn catalog_real_shape_pick_fallbacks() {

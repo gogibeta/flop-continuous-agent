@@ -154,8 +154,24 @@ pub fn build_fleet_payload(root: &Path, now: i64) -> Value {
                 a["multi_turn_mode"] = json!(read_trim(&base.join("state/multi_turn_mode")));
                 a["health"] = std::fs::read_to_string(base.join("state/health.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({"status":"unknown","problems":[]}));
                 a["multi_turn_default"] = json!(read_trim(&base.join("state/multi_turn_default")));
-                // Regime-B long ladder state (17-30 explicit only).
-                a["regime_b_long"] = json!("canary8 gate; passing-32B>14B>unproven-32B; escrow toward min 1.0 funded/0.8 low (live_min raises); settleable cap-rate sizing; capacity re-read before open");
+                // Auto-escalation ladder (#95): rung/target/EMA
+                // straight from state/escalation.json.
+                let esc = std::fs::read_to_string(base.join("state/escalation.json")).ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .unwrap_or(json!({"rung":0,"turns":8,"target_gn":2500000,"duration_secs":2400}));
+                a["escalation"] = esc.clone();
+                a["escalation_summary"] = json!(format!(
+                    "rung {} · {} turns · ctx {}k · {}s · target {:.1}M Gn (~{:.2} voucher) · EMA {:.0}s · parallel {}",
+                    esc.get("rung").and_then(|v| v.as_u64()).unwrap_or(0),
+                    esc.get("turns").and_then(|v| v.as_u64()).unwrap_or(8),
+                    esc.get("ctx_14b").and_then(|v| v.as_u64()).unwrap_or(16000) / 1000,
+                    esc.get("duration_secs").and_then(|v| v.as_i64()).unwrap_or(2400),
+                    esc.get("target_gn").and_then(|v| crate::util::json_f64(v)).unwrap_or(2_500_000.0) / 1e6,
+                    esc.get("target_voucher").and_then(|v| crate::util::json_f64(v)).unwrap_or(0.05),
+                    esc.get("ema_latency_secs").and_then(|v| crate::util::json_f64(v)).unwrap_or(90.0),
+                    if esc.get("parallel_unlocked").and_then(|v| v.as_bool()).unwrap_or(false) { "unlocked" } else { "1" },
+                ));
+                a["regime_b_long"] = json!("auto ladder: clean +1 (2 consec rung>=3), settle-fail -2, turn-fail -1; escrow max(1.0,2fee,live_min,target tariff) cap2.5; passing-32B>14B>unproven-32B; settleable cap-rate sizing; capacity re-read before open");
                 a["network_paid_share_2h"] = json!(read_trim(&base.join("state/network_paid_share_2h")));
                 a["last_capacity_read"] = json!(read_trim(&base.join("state/last_capacity_read")));
                 a["cooled_domains"] = std::fs::read_to_string(base.join("state/cooled_domains.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}));
@@ -423,7 +439,7 @@ pub fn render_index(cfg: &DashboardConfig, now: i64) -> String {
             esc(a["last_spend"].as_str().unwrap_or(""))
         ));
         panels.push_str(&format!(
-            "<section id=\"tab-agent-{}\" hidden><h2>{}</h2><p>Address: <code>{}</code></p><p>Balance: {} FLOP · Vouchers: {} · refillUnlocked: {}</p>{}<p>Mode: {} (mode balance {} FLOP, onboarding {}, funded-sdk approved {}) · effective caps escrow {} / fee {} / ceiling {}x · next threshold: {}</p><p>Faucet: {}</p><p>Last spend: {}</p><p>Next: {}</p></section>",
+            "<section id=\"tab-agent-{}\" hidden><h2>{}</h2><p>Address: <code>{}</code></p><p>Balance: {} FLOP · Vouchers: {} · refillUnlocked: {}</p>{}<p>Mode: {} (mode balance {} FLOP, onboarding {}, funded-sdk approved {}) · effective caps escrow {} / fee {} / ceiling {}x · next threshold: {}</p><p>Escalation: {}</p><p>Faucet: {}</p><p>Last spend: {}</p><p>Next: {}</p></section>",
             num, esc(label),
             esc(a["address"].as_str().unwrap_or("")),
             a["balance"], a["vouchers"], esc(a["refill_unlocked"].as_str().unwrap_or("unknown")),
@@ -438,6 +454,7 @@ pub fn render_index(cfg: &DashboardConfig, now: i64) -> String {
             a["funded_sdk_approved"],
             a["effective_escrow_cap"], a["effective_fee_max"], a["effective_ceiling_mult"],
             esc(a["next_threshold"].as_str().unwrap_or("")),
+            esc(a["escalation_summary"].as_str().unwrap_or("rung 0")),
             esc(a["faucet"].as_str().unwrap_or("")),
             esc(a["last_spend"].as_str().unwrap_or("")),
             esc(a["next_action"].as_str().unwrap_or("")),

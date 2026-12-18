@@ -8,6 +8,7 @@ mod candidates;
 mod config;
 mod dashboard;
 mod engine;
+mod escalation;
 mod faucet;
 mod faucet_native;
 mod fee;
@@ -257,6 +258,12 @@ fn self_test(cfg: &FleetConfig) -> i32 {
             )
             .label()
         );
+        let esc = std::fs::read_to_string(a.state_dir().join("escalation.json")).ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .map(|v| escalation::Escalation::from_json(&v)).unwrap_or_default();
+        println!("    multi_turn_mode={:?} escalation rung={} turns={} target_gn={:.0} ema_latency={:.0}s parallel_unlocked={}",
+            escalation::parse_flag(&std::fs::read_to_string(a.state_dir().join("multi_turn_mode")).unwrap_or_default()),
+            esc.rung, escalation::rung(esc.rung).turns, escalation::rung(esc.rung).target_gn, esc.ema_latency_secs, esc.parallel_unlocked);
         let flag = std::fs::read_to_string(a.state_dir().join("faucet_native_mode")).ok();
         let sflag = std::fs::read_to_string(a.state_dir().join("session_open_mode")).ok();
         println!(
@@ -372,6 +379,10 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     assert_eq!(balance_mode::resolve(Some(balance_mode::BalanceMode::FundedSdk), Some(2.999999), 0.0, false, true, true).mode, balance_mode::BalanceMode::Bootstrap, "sdk hard-off below 3.0");
     assert_eq!(balance_mode::resolve(Some(balance_mode::BalanceMode::DipQueue), Some(1.10), 0.0, false, false, false).mode, balance_mode::BalanceMode::Bootstrap);
     println!("  lifecycle17dec: dip-queue <0.90 enter / >=1.10 exit, bootstrap 0.90-3.0, funded-cli >=3.0 exit <2.60, funded-sdk >=3.0+approved(own run-loop)+session sdk hard-off <3.0; caps sdk-only escrow<=27 ceiling (adaptive sizing) fee<=1.25 ceil<=100x else 2.5/1.0/49x; sniper wakes all dip-queue; starter onboarding bootstrap-sized until first settle; stuck wallets kept (no replacement)");
+    println!("  escalation18dec: auto ladder rungs 0:8t/16k/2400s/2.5MGn 1:12t/24k/3600s/4M 2:17t/24k/3600s/6M 3:24t/32k/3600s/10M 4:30t/36k/3600s/15M 5:40t/36k/3600s/25M 6:48t/36k/3600s/40M (32B ctx 12/12/16/16/24/24/24k); clean settle +1 (2 consec at rung>=3), settle-fail -2, turn-fail -1, never-ack/open/preopen no move; parallel1 until 2 cleans at rung>=2; escrow max(1.0,2fee,live_min,target*2.05e-8*1.1) cap2.5; flag auto/missing/on/invalid=ladder, canaryN/onN 2..128 explicit, off rollback");
+    assert_eq!(escalation::parse_flag("garbage"), escalation::FlagMode::Auto);
+    assert_eq!(escalation::turns_eff(8, 1024, None, 1200, 103.0), 3, "old canary truncation reproduced");
+    assert_eq!(escalation::turns_eff(12, 1024, None, 3600, 103.0), 12);
     println!("  guard math spot checks: ok");
     println!("self-test {}", if ok { "PASS" } else { "FAIL" });
     if ok {
