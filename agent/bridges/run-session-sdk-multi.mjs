@@ -159,7 +159,19 @@ function rpcList(primary) {
   // GetBlock RPS 429 kills SDK-internal queries mid-open (live
   // 17 Dec); latency gap vs PublicNode is ~15ms, prefer stable.
   const rank = (u) => /publicnode/.test(u) ? 0 : /dwellir/.test(u) ? 1 : /getblock/.test(u) ? 3 : 2;
-  return all.sort((a, b) => rank(a) - rank(b));
+  const sorted = all.sort((a, b) => rank(a) - rank(b));
+  // Parallel siblings must not herd one RPC primary (#96):
+  // rotate among the stable three by attempt id; GetBlock
+  // (RPS-429-prone) stays last.
+  const stable = sorted.filter((u) => !/getblock/.test(u));
+  const rest = sorted.filter((u) => /getblock/.test(u));
+  if (stable.length > 1) {
+    const seed = String(env.SESSION_ATTEMPT_ID || miner);
+    let h = 0; for (const c of seed) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+    const k = h % Math.min(3, stable.length);
+    return [...stable.slice(k), ...stable.slice(0, k), ...rest];
+  }
+  return sorted;
 }
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 async function retry429(fn, label, tries = 5) {
@@ -168,7 +180,7 @@ async function retry429(fn, label, tries = 5) {
     try { return await fn(); } catch (e) {
       last = e;
       if (!is429(e?.message || e) || i === tries - 1) throw e;
-      const wait = [2000, 5000, 10000, 20000][i] || 20000;
+      const wait = ([2000, 5000, 10000, 20000][i] || 20000) + Math.floor(Math.random() * 1500); // jitter: parallel retries must not re-collide (#96)
       console.error(`rpc 429 on ${label}: backoff ${wait}ms (try ${i + 1}/${tries})`);
       await sleepMs(wait);
     }
@@ -185,7 +197,7 @@ const promptGenEnabled = promptGenRequested && promptGenKeyPresent;
 const promptTopic = env.PROMPT_TOPIC || '';
 const promptSources = prompts.map(() => 'fallback');
 const promptGenReasons = prompts.map(() => null);
-let outerReceipts = []; let outerSession = null; let outerStopped = null; let outerAcked = null; let outerEvidenceStatus = null; const bridgeStartedMs = Date.now();
+let outerReceipts = []; let outerTurnLatenciesMs = []; let outerSession = null; let outerStopped = null; let outerAcked = null; let outerEvidenceStatus = null; const bridgeStartedMs = Date.now();
 async function maybeGeneratePrompt(kind, fallback, timeoutMs, totalTimeoutMs, priorReply = '') {
   // Dynamic import: a partial deploy without prompt-gen.mjs must
   // degrade to pool prompts, never break the bridge.
@@ -329,6 +341,14 @@ try {
   if (multRaw > sdkMaxMult * SCALE) {
     fail(`direct session open refused: chain fee multiplier ${(Number(multRaw) / 1e18).toFixed(2)}x exceeds ceiling ${sdkMaxMult}x`, 75);
   }
+  // Live fee-ratio guard (#96): escrow was sized at plan fee;
+  // a multiplier jump before open could breach fee<=50% escrow
+  // or fee_max while still under the mult ceiling. Refuse
+  // pre-open (attempt refunded). Fee ~= 0.0118 x multiplier.
+  const liveFee = 0.0118 * (Number(multRaw) / 1e18);
+  if (liveFee > feeMax + 0.02 || liveFee > 0.5 * escrowFlop + 0.02) {
+    fail(`fee ceiling: live fee ~${liveFee.toFixed(4)} exceeds fee_max ${feeMax} or 50% of escrow ${escrowFlop} at ${(Number(multRaw) / 1e18).toFixed(2)}x — refusing pre-open`, 75);
+  }
   console.error(`sdk multi bridge: chain fee multiplier ${(Number(multRaw) / 1e18).toFixed(2)}x within ${sdkMaxMult}x ceiling; opening via=offer turns=${turns} escrow=${env.MAX_FLOP}`);
 
   const options = {
@@ -359,7 +379,7 @@ try {
     && offer.maxDuration >= rt.maxDuration
     && (headBlock === 0n || BigInt(offer.expiry ?? 0) > headBlock + 60n))
     .sort((a, b) => {
-      const tier = (o) => headBlock > 0n && BigInt(o.offer.expiry ?? 0) >= headBlock + 120n ? 0 : 1;
+      const tier = (o) => { const e = BigInt(o.offer.expiry ?? 0); return headBlock > 0n && e >= headBlock + 600n ? 0 : headBlock > 0n && e >= headBlock + 120n ? 1 : 2; }; // longest-lived bucket first (#96)
       if (tier(a) !== tier(b)) return tier(a) - tier(b);
       const pa = BigInt(a.offer.pricePerGn ?? 0), pb = BigInt(b.offer.pricePerGn ?? 0);
       if (pa !== pb) return pa < pb ? -1 : 1;
@@ -398,6 +418,14 @@ try {
   if (!openedTx) throw new Error(`all ${Math.min(3, signedList.length)} offers invalid-tx (ancient birth); no channel submitted`, { cause: lastCause });
   channelId = openedTx.channelId;
   const channelHex = u8aToHex(channelId);
+  // Wallet-lock release proof for the daemon (#96): nonce is
+  // consumed only now that openChannelWithOffer returned.
+  try {
+    if (env.FLOP_DIR && env.SESSION_ATTEMPT_ID) {
+      fs.mkdirSync(path.join(env.FLOP_DIR, 'state'), { recursive: true });
+      fs.writeFileSync(path.join(env.FLOP_DIR, 'state', `session_opened-${env.SESSION_ATTEMPT_ID}`), channelHex);
+    }
+  } catch { /* daemon falls back to its 900s cap */ }
   console.error(`sdk multi bridge: channel ${channelHex} opened, offer maxTurns=${chosenOffer.maxTurns}`);
 
   // --- session phase (mirrors runDirectSession) ---
@@ -455,6 +483,12 @@ try {
       const elapsed = block > channel.authoredOpenedAt ? block - channel.authoredOpenedAt : 1n;
       const duration = elapsed < channel.maxDuration ? elapsed : channel.maxDuration;
       if (cap === null || gn <= cap * duration) return block;
+      // Cap-allowance wait must not eat the 900s close reserve
+      // (#96): stop waiting at expiry-900 and let reclaim track.
+      const remaining = channel.openedAt + channel.maxDuration - block;
+      if (remaining <= 900n) {
+        throw Object.assign(new Error(`cooperative close not settled; cap allowance wait hit close reserve remaining_blocks=${remaining} (reclaim tracks channel)`), { code: 'RECONCILIATION_UNKNOWN' });
+      }
       await sleepMs(6000);
     }
   };
@@ -483,20 +517,20 @@ try {
   // grace, or throws with channel state for reclaim tracking.
   const pollEvidenceSettle = async (scanFrom) => {
     const wrapperBudgetMs = Number(env.WRAPPER_TIMEOUT_SECS || (maxDurationSeconds + 600)) * 1000;
-    const deadline = Math.min(Date.now() + 600_000, bridgeStartedMs + wrapperBudgetMs - 120_000);
+    const deadline = bridgeStartedMs + wrapperBudgetMs - 120_000; // poll the full wrapper budget, not 600s (#96)
     for (;;) {
       const { block, channel } = await retry429(() => rt.snapshot(channelId), 'snapshot');
       if (!channel) throw new Error('channel disappeared during close poll');
       if (channel.state === 'Closed') {
-        return { channelId, txHash: null, cooperative: null, aggregateGn: ackedGn(), settlement_unknown_closed: true };
+        return { channelId, txHash: null, cooperative: null, aggregateGn: ackedGn(), settlement_unknown_closed: true, channel_state: 'Closed' };
       }
       if (channel.state === 'Settling') {
-        return { channelId, txHash: null, cooperative: null, force_posted: false, settlement_unknown_closed: true, aggregateGn: ackedGn() };
+        return { channelId, txHash: null, cooperative: null, force_posted: false, settlement_unknown_closed: true, channel_state: 'Settling', aggregateGn: ackedGn() };
       }
       const ev = await evidencePresent();
       const expired = block > channel.openedAt + channel.maxDuration;
       const remainingBlocks = channel.openedAt + channel.maxDuration - block;
-      if (ev === true && channel.state === 'Open' && !expired && remainingBlocks <= 120n) return 'force';
+      if (ev === true && channel.state === 'Open' && !expired && remainingBlocks <= 900n) return 'force'; // force inside close reserve, before expiry (#96)
       if (Date.now() > deadline || (expired && ev !== true)) {
         throw Object.assign(new Error(`cooperative close not settled; evidence=${ev} state=${channel.state} expired=${expired} (reclaim tracks channel)`), { code: 'RECONCILIATION_UNKNOWN' });
       }
@@ -505,6 +539,9 @@ try {
   };
   const settlePrefix = async () => {
     if (!ackedCheckpoint) throw new Error('no acked checkpoint to settle');
+    // Refresh session-auth challenge before cooperative close
+    // too (ack-401 at settle stage, live 18 Dec) (#96).
+    try { await rt.info(channelId, key); } catch (e) { console.error(`sdk multi bridge: pre-close challenge refresh failed: ${e?.message || e}`); }
     const scanFrom = await waitForSettlement();
     try {
       const result = await retry429(() => rt.close(coopClaim(), key, scanFrom), 'close');
@@ -540,7 +577,7 @@ try {
         break;
       }
       if (channel.state !== 'PendingAck') throw new Error(`unexpected channel state ${channel.state}`);
-      if (Date.now() > openWaitDeadline) throw new Error('miner acknowledgement timed out');
+      if (Date.now() > openWaitDeadline) throw new Error('ACK_TIMEOUT miner acknowledgement timed out (never-ack)');
       await rt.pause();
     }
     if (!sameAccount(opened.miner, miner) || !u8aEq(opened.agentKey, key.publicKey)
@@ -575,13 +612,18 @@ try {
     const capRate = (opened.snapshotCap === null || opened.currentCap === null)
       ? 0n : opened.snapshotCap < opened.currentCap ? opened.snapshotCap : opened.currentCap;
     // Settleable ceiling: Gn <= cap x elapsed at settle landing;
-    // reserve 300 blocks of evidence/settle time before expiry.
-    const settleableCeilingGn = capRate > 0n && opened.maxDuration > 300n
-      ? capRate * (opened.maxDuration - 300n) : 0n;
+    // reserve the full 900s close reserve before expiry (#96,
+    // was 300 while close reserve elsewhere was 900).
+    const settleableCeilingGn = capRate > 0n && opened.maxDuration > 900n
+      ? capRate * (opened.maxDuration - 900n) : 0n;
     console.error(`sdk multi bridge: cap_rate=${capRate} settleable_ceiling_gn=${settleableCeilingGn} history_tokens=${historyTokens}`);
     let lastInfoRefreshMs = Date.now();
     for (let t = 0; t < turns; t++) {
-      const projectedTurnMs = turnLatenciesMs.length ? turnLatenciesMs[turnLatenciesMs.length - 1] * 1.15 : 180_000;
+      const projectedTurnMs = turnLatenciesMs.length
+        ? Math.max(turnLatenciesMs[turnLatenciesMs.length - 1] * 1.15,
+            turnLatenciesMs.reduce((a, b) => a + b, 0) / turnLatenciesMs.length,
+            Math.max(...turnLatenciesMs)) + 30_000 // ack/checkpoint allowance (#96)
+        : 180_000;
       if (t > 0 && channelDeadlineMs - Date.now() <= TURN_BUDGET_MS + projectedTurnMs) {
         stoppedReason = outerStopped = `deadline: ${Math.max(0, Math.round((channelDeadlineMs - Date.now()) / 1000))}s left <= close ${TURN_BUDGET_MS/1000}s + projected turn ${Math.round(projectedTurnMs/1000)}s`;
         console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
@@ -592,7 +634,7 @@ try {
         // the channel can afford generation (<=75s total, 30s per
         // attempt) AND still keep the full turn+close budget.
         // Otherwise the static pool follow-up is used untouched.
-        if (channelDeadlineMs - Date.now() > TURN_BUDGET_MS + 45_000) {
+        if (channelDeadlineMs - Date.now() > TURN_BUDGET_MS + 45_000 + projectedTurnMs) {
           const gen = await maybeGeneratePrompt(
             'followup', prompts[t], 15_000, 45_000, lastReply.slice(0, 3000));
           promptSources[t] = gen.source; promptGenReasons[t] = gen.reason || null;
@@ -632,7 +674,7 @@ try {
       }
       // Refresh session-auth challenge before TTL expiry (ack 401
       // live at turn 16): rt.info updates the closure challenge.
-      if (t > 0 && (t % 5 === 0 || Date.now() - lastInfoRefreshMs > 600_000)) {
+      if (t > 0 && (t % 3 === 0 || Date.now() - lastInfoRefreshMs > 240_000)) { // ack-401 cadence (#96)
         let refreshed = false;
         for (let attempt = 0; attempt < 2 && !refreshed; attempt++) {
           try { await rt.info(channelId, key); lastInfoRefreshMs = Date.now(); refreshed = true; console.error(`sdk multi bridge: session challenge refreshed before turn ${t + 1}`); }
@@ -677,9 +719,12 @@ try {
         break;
       }
       receipts.push(receipt);
-      ackedCheckpoint = session.lastCosignedCheckpoint();
+      const cpNow = session.lastCosignedCheckpoint();
+      // Never overwrite with null/older checkpoint (#96).
+      if (cpNow && (!ackedCheckpoint || cpNow.throughTurn >= ackedCheckpoint.throughTurn)) ackedCheckpoint = cpNow;
       outerAcked = ackedCheckpoint;
       turnLatenciesMs.push(Date.now() - turnStartedMs);
+      outerTurnLatenciesMs = turnLatenciesMs;
       lastReply = structured
         ? renderDirectChat(receipt, request).content
         : new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
@@ -703,6 +748,8 @@ try {
       settle_tx: settlement.txHash,
       cooperative: 'cooperative' in settlement && settlement.cooperative,
       force_posted: !!settlement.force_posted,
+      settlement_unknown_closed: !!settlement.settlement_unknown_closed,
+      channel_state: settlement.channel_state || null,
       acked_turns: ackedCheckpoint ? ackedCheckpoint.throughTurn + 1 : null,
       acked_gn: ackedCheckpoint ? String(ackedCheckpoint.aggregateGn) : null,
       verified_turns: receipts.length,
@@ -729,7 +776,7 @@ try {
         if (channel?.state === 'Open' && block > channel.openedAt + channel.maxDuration) await refund();
         else if (channel?.state !== 'Closed' && cause?.code !== 'RECONCILIATION_UNKNOWN') {
           const settled = await settlePrefix();
-          console.log(JSON.stringify({ reply: '', miner, channel: channelHex, settle_tx: settled.txHash, cooperative: !!settled.cooperative, force_posted: !!settled.force_posted, verified_turns: receipts.length, acked_turns: ackedCheckpoint.throughTurn + 1, acked_gn: String(ackedGn()), aggregate_gn: String(ackedGn()), per_turn_gn: receipts.map((r) => String(r.gN)), stopped_reason: outerStopped, evidence_status: outerEvidenceStatus, open_mode: 'sdk-multi-recovery', max_fee_multiplier: `${sdkMaxMult}x` }));
+          console.log(JSON.stringify({ reply: '', miner, channel: channelHex, settle_tx: settled.txHash, cooperative: !!settled.cooperative, force_posted: !!settled.force_posted, settlement_unknown_closed: !!settled.settlement_unknown_closed, channel_state: settled.channel_state || null, per_turn_latency_ms: outerTurnLatenciesMs, verified_turns: receipts.length, acked_turns: ackedCheckpoint.throughTurn + 1, acked_gn: String(ackedGn()), aggregate_gn: String(ackedGn()), per_turn_gn: receipts.map((r) => String(r.gN)), stopped_reason: outerStopped, evidence_status: outerEvidenceStatus, open_mode: 'sdk-multi-recovery', max_fee_multiplier: `${sdkMaxMult}x` }));
           process.exit(0);
         }
       } else {
@@ -757,6 +804,7 @@ try {
     acked_turns: outerAcked ? outerAcked.throughTurn + 1 : null,
     acked_gn: outerAcked ? String(outerAcked.aggregateGn) : null,
     per_turn_gn: outerReceipts.map((r) => String(r.gN)),
+    per_turn_latency_ms: outerTurnLatenciesMs,
     cooperative: null,
     stopped_reason: outerStopped, evidence_status: outerEvidenceStatus,
     channel: chan,

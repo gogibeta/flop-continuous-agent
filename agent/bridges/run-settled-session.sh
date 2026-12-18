@@ -643,9 +643,20 @@ err_l = (err + " " + text).lower()
 # Never-ack first (17 Dec): miner never accepted -> daemon cools 6h.
 # Runtime/genesis fail-fast classes are proven pre-open (refundable).
 verified_n = obj.get("verified_turns") or obj.get("acked_turns") or 0
-if "requiredtoploc" in err_l.replace(" ", "") or "toploc evidence" in err_l or "evidence=none" in err_l or "evidence=false" in err_l:
+# Final-field classification first (#96): intermediate stderr
+# poll lines (evidence=none, recovered 429/401) must not taint
+# a session whose final JSON proves settlement/pending.
+settled_final = cooperative is True or bool(settle_tx)
+pending_final = bool(obj.get("settlement_unknown_closed")) or bool(obj.get("force_posted"))
+if settled_final:
+    error_class = "opened"
+elif pending_final and verified_n:
+    error_class = "settlement_pending"
+elif obj.get("evidence_status") == "none" and verified_n and not settled_final:
     error_class = "toploc_evidence_missing"
-elif "cooperative close not settled" in err_l or "close is in progress" in err_l or "settlement_unknown_closed" in err_l:
+elif "requiredtoploc" in err_l.replace(" ", "") or "toploc evidence" in err_l:
+    error_class = "toploc_evidence_missing"
+elif "cooperative close not settled" in err_l or "close is in progress" in err_l:
     error_class = "coop_close_stalled"
 elif verified_n and ("401" in err_l and "ack" in err_l):
     error_class = "ack_401"
@@ -704,6 +715,8 @@ row = {
     "acked_turns": obj.get("acked_turns"),
     "acked_gn": obj.get("acked_gn"),
     "force_posted": obj.get("force_posted"),
+    "settlement_unknown_closed": obj.get("settlement_unknown_closed"),
+    "channel_state": obj.get("channel_state"),
     "evidence_status": obj.get("evidence_status"),
     "per_turn_latency_ms": obj.get("per_turn_latency_ms"),
     "avg_turn_latency_ms": obj.get("avg_turn_latency_ms"),
@@ -713,7 +726,8 @@ row = {
 tmp = dst + ".tmp." + str(os.getpid())
 json.dump(row, open(tmp, "w"), indent=2); os.replace(tmp, dst)
 PY
-cp "$FLOP_DIR/state/last_session-${SESSION_ATTEMPT_ID:-solo}.json" "$FLOP_DIR/state/last_session.json" 2>/dev/null || true
+# Atomic shared copy: parallel siblings must not tear it (#96).
+cp "$FLOP_DIR/state/last_session-${SESSION_ATTEMPT_ID:-solo}.json" "$FLOP_DIR/state/.last_session.json.tmp.$$" 2>/dev/null && mv "$FLOP_DIR/state/.last_session.json.tmp.$$" "$FLOP_DIR/state/last_session.json" 2>/dev/null || true
 echo "CLI exit code: $RUN_EXIT (124 = timeout; settlement may still have landed — check flopscan-txs-after.json)"
 if [ -s "$OUT_DIR/flopscan-after.json" ]; then
   echo "Balance after: $(balance_flop "$OUT_DIR/flopscan-after.json") FLOP"

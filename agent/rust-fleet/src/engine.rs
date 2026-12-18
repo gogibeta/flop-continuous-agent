@@ -81,6 +81,7 @@ pub struct SpendCtx {
     pub duration_wanted: i64, // rung channel duration (0 = legacy duration rules)
     pub ema_latency_secs: f64, // persisted turn-latency EMA for turns_eff projection
     pub excluded_miners: BTreeSet<String>,
+    pub excluded_domains: BTreeSet<String>, // parallel siblings: distinct endpoint domain too (#96)
 }
 impl SpendCtx {
     /// Master per-path escrow target: funded = spend_target; low-balance
@@ -1110,8 +1111,8 @@ impl Engine {
                 self.record_sizing_sample(st, escrow, c - b, now);
                 st.del(file);
             }
-            (None, _) => st.del("escrow_sizing_pending.json"),
-            _ if now - ts > 21_600 => st.del("escrow_sizing_pending.json"),
+            (None, _) => st.del(file),
+            _ if now - ts > 21_600 => st.del(file),
             _ => {}
         }
     }
@@ -1468,7 +1469,11 @@ impl Engine {
         // then funded-sdk approved <=3 under existing guards
         // (mult<=85 spacing rule included). Explicit onN keeps
         // the legacy funded parallel rule.
-        let parallel = if mt_canary || mt_turns <= 1 || low || starter {
+        // Probe after breaker/health pause is ONE session, never
+        // a parallel batch (#96).
+        let probe_single = st.fail_tracker().probe_pending
+            || st.get_json("health.json").and_then(|h| h.get("auto_pause").and_then(|v| v.as_bool())).unwrap_or(false);
+        let parallel = if probe_single || mt_canary || mt_turns <= 1 || low || starter {
             1
         } else if auto_rung.is_some() && !esc_state.parallel_unlocked {
             1
@@ -1568,6 +1573,7 @@ impl Engine {
             duration_wanted,
             ema_latency_secs: esc_state.ema_latency_secs,
             excluded_miners: BTreeSet::new(),
+            excluded_domains: BTreeSet::new(),
         };
         // High-mult probe budget (funded SDK): breakeven settle is
         // ~52% at 100x escrow5 vs ~26% at 42x, so above 85x only
@@ -1636,6 +1642,14 @@ impl Engine {
             slot_ctx.prompt_tokens = prompt_pool::session_prompt_tokens(slot_ctx.prompt_idx, slot_ctx.turns, st.cfg.num as usize, seq)
                 + ((slot_ctx.turns.saturating_sub(1)) as f64) * 1536.0;
             slot_ctx.excluded_miners = reqs.iter().map(|r| r.miner.clone()).collect();
+            slot_ctx.excluded_domains = reqs.iter().map(|r| endpoint_domain(&r.endpoint)).collect();
+            // Fee-loss worst case: stop adding slots once the
+            // already-collected siblings could exhaust the budget
+            // by failing; at most one slot may cross it, exactly
+            // like sequential sessions (#96).
+            if !reqs.is_empty()
+                && st.nonsettled_fee_today(now) + reqs.len() as f64 * fee
+                    >= fee_loss_budget(Some(balance)).unwrap_or(f64::MAX) { break; }
             let req = if low {
                 self.catalog_path(st, inputs, &slot_ctx)
                     .or_else(|| self.live_pick_path(st, inputs, &slot_ctx))
@@ -1662,7 +1676,10 @@ impl Engine {
                 }
             };
             match req {
-                Some(r) => { reserved += r.escrow + fee; reqs.push(r); }
+                // Reserve worst-case fee (fee_max), not plan fee:
+                // a mult jump before open must not eat the reclaim
+                // reserve cumulatively across slots (#96).
+                Some(r) => { reserved += r.escrow + g.fee_max.max(fee); reqs.push(r); }
                 None => break,
             }
         }
@@ -1835,7 +1852,7 @@ impl Engine {
                 break;
             }
             let miner = &choice.account;
-            if ctx.excluded_miners.contains(miner) || self.miner_blocked(st, miner, ctx.now) {
+            if ctx.excluded_miners.contains(miner) || ctx.excluded_domains.contains(&endpoint_domain(&choice.origin)) || self.miner_blocked(st, miner, ctx.now) {
                 st.log("INFO", &format!("spend: catalog miner {} cooled/blacklisted — next choice", miner), ctx.now);
                 continue;
             }
@@ -1918,7 +1935,7 @@ impl Engine {
                 );
                 continue;
             }
-            if !self.registry.claim_with_limit(miner, &st.cfg.address, ctx.now, ctx.parallel) {
+            if !self.registry.claim_with_limit_ttl(miner, &st.cfg.address, ctx.now, ctx.parallel, (ctx.duration_wanted + 1800).max(5400)) {
                 st.log("INFO", &format!("spend: catalog miner {} fleet-busy/full — next choice", miner), ctx.now);
                 continue;
             }
@@ -2025,7 +2042,7 @@ impl Engine {
             );
             return None;
         }
-        if ctx.excluded_miners.contains(&pick.miner) || self.miner_blocked(st, &pick.miner, ctx.now) {
+        if ctx.excluded_miners.contains(&pick.miner) || ctx.excluded_domains.contains(&endpoint_domain(&pick.endpoint)) || self.miner_blocked(st, &pick.miner, ctx.now) {
             st.log("INFO", &format!("spend: live-pick miner {} cooled/blacklisted — offer path", pick.miner), ctx.now);
             return None;
         }
@@ -2043,7 +2060,7 @@ impl Engine {
         if !self.probe_ok_cool(st, &pick.endpoint, &pick.model, &pick.miner, ctx.now, "live-pick") {
             return None;
         }
-        if !self.registry.claim_with_limit(&pick.miner, &st.cfg.address, ctx.now, ctx.parallel) {
+        if !self.registry.claim_with_limit_ttl(&pick.miner, &st.cfg.address, ctx.now, ctx.parallel, (ctx.duration_wanted + 1800).max(5400)) {
             st.log("INFO", &format!("spend: live-pick miner {} fleet-busy/full — offer path", pick.miner), ctx.now);
             return None;
         }
@@ -2118,7 +2135,7 @@ impl Engine {
                 }
                 continue;
             }
-            if ctx.excluded_miners.contains(&cand.miner) || self.miner_blocked(st, &cand.miner, ctx.now) {
+            if ctx.excluded_miners.contains(&cand.miner) || ctx.excluded_domains.contains(&endpoint_domain(&cand.endpoint)) || self.miner_blocked(st, &cand.miner, ctx.now) {
                 continue;
             }
             if self.registry.in_use_by_other(&cand.miner, &st.cfg.address, ctx.now) {
@@ -2199,14 +2216,16 @@ impl Engine {
             // must not leak a fleet claim): 14B primary / 32B
             // opportunistic, maxTurns>=64, duration>=3600,
             // minEscrow<=1.6, capGflops>=1000 where known.
-            if is_long_turns(ctx.turns) {
+            if is_long_turns(ctx.turns) || ctx.auto_rung.is_some() {
                 let params = model_params_b(&cand.model_slug).unwrap_or(0.0);
-                if !long_offer_ok(params, offer_max_turns, live_dur, live_min, cand.cap_gflops) {
+                // Auto rungs 0/1 also need 14B+: smaller models
+                // cannot reach target Gn (#96).
+                if params < 14.0 || (is_long_turns(ctx.turns) && !long_offer_ok(params, offer_max_turns, live_dur, live_min, cand.cap_gflops)) {
                     st.log("INFO", &format!("spend: offer miner {} long gate skip model={} params={} maxTurns={} dur={} live_min={} cap_gflops={:?}", cand.miner, cand.model_slug, params, offer_max_turns, live_dur, live_min, cand.cap_gflops), ctx.now);
                     continue;
                 }
             }
-            if !self.registry.claim_with_limit(&cand.miner, &st.cfg.address, ctx.now, ctx.parallel) {
+            if !self.registry.claim_with_limit_ttl(&cand.miner, &st.cfg.address, ctx.now, ctx.parallel, (ctx.duration_wanted + 1800).max(5400)) {
                 st.log("INFO", &format!("spend: offer miner {} fleet-busy/full — next candidate", cand.miner), ctx.now);
                 continue;
             }
@@ -2463,6 +2482,23 @@ impl Engine {
     fn execute_session_batch(&self, st: &AgentState, req: &SessionRequest, now: i64, mult: Option<f64>, batch_size: usize, batch_id: &str) -> Outcome {
         let g_owned = self.agent_guards(&st.cfg, req.sdk_path);
         let g = &g_owned;
+        // Wallet/nonce lock BEFORE counting the attempt, held
+        // until the bridge proves the channel opened (#96). The
+        // old lock started after counting, timed out into
+        // proceed-anyway, and dropped 60s after the wrapper
+        // marker — before prompt-gen/RPC/open finality — so
+        // parallel siblings and reclaim could race the nonce.
+        // Fail-closed: lock timeout = no attempt, no burn.
+        let wallet_lock = crate::util::FileLock::acquire(
+            &st.cfg.state_dir().join("wallet_tx.lock"),
+            Duration::from_secs(900),
+            1800,
+        );
+        if wallet_lock.is_none() {
+            st.log("WARN", "spend: wallet_tx lock timeout — refusing attempt (no burn, nonce safety)", now);
+            self.registry.release(&req.miner, &st.cfg.address, now);
+            return Outcome::Preopen;
+        }
         let (_attempt_count, attempt_id) = st.begin_attempt(now, &req.label, &req.miner, req.escrow);
         st.log(
             "INFO",
@@ -2532,28 +2568,17 @@ impl Engine {
             let _ = crate::util::atomic_write_str(&prompts_path, &serde_json::to_string(&req.prompts).unwrap_or_else(|_| "[]".into()));
             #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&prompts_path, std::fs::Permissions::from_mode(0o600)); }
             env.insert("PROMPTS_FILE".into(), prompts_path.display().to_string());
-            env.insert("PROMPT_GEN".into(), "1".into());
+            // Parallel batch: pool prompts only. Prompt-gen
+            // initial (up to 60s) delayed opens inside the wallet
+            // lock and herded the free API (#96).
+            env.insert("PROMPT_GEN".into(), if batch_size > 1 { "0".into() } else { "1".into() });
             env.insert("PROMPT_TOPIC".into(), prompt_pool::PROMPT_TOPICS[req.prompt_idx % prompt_pool::PROMPT_TOPICS.len()].to_string());
         }
         env.insert("SESSION_ATTEMPT_ID".into(), attempt_id.clone());
-        // Per-wallet tx serialization (Phase 3): session-open and
-        // native/Node reclaim share the account nonce. Reclaim holds
-        // wallet_tx.lock for at most ~90s (shadow ~10s); wait up to
-        // 180s, then proceed anyway (never block earning on a stuck
-        // reclaim — stale-nonce refetch covers the residual race).
-        // Parallel: hold wallet_tx.lock only through open window.
-        // Wrapper writes state/session_opening-<id> just before
-        // CLI/bridge; keep lock 60s past marker (nonce consumed),
-        // then release while inference continues.
-        let wallet_lock = crate::util::FileLock::acquire(
-            &st.cfg.state_dir().join("wallet_tx.lock"),
-            Duration::from_secs(300),
-            600,
-        );
-        if wallet_lock.is_none() {
-            st.log("WARN", "spend: wallet_tx lock timeout — proceeding (reclaim may race nonce)", now);
-        }
-        let marker = st.cfg.state_dir().join(format!("session_opening-{}", attempt_id));
+        // Bridge writes session_opened-<id> after
+        // openChannelWithOffer returns (nonce consumed on chain);
+        // the wrapper opening marker alone proved nothing (#96).
+        let marker = st.cfg.state_dir().join(format!("session_opened-{}", attempt_id));
         let _ = std::fs::remove_file(&marker);
         let wrapper_c = wrapper.clone();
         let env_c = env.clone();
@@ -2562,12 +2587,16 @@ impl Engine {
         let handle = std::thread::spawn(move || {
             session::run_with_timeout("bash", &[wrapper_c], &env_c, Some(&base_c), Duration::from_secs(timeout_c))
         });
-        if wallet_lock.is_some() {
-            let deadline = std::time::Instant::now() + Duration::from_secs(240);
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(900);
             while !marker.exists() && !handle.is_finished() && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(500));
             }
-            if marker.exists() { std::thread::sleep(Duration::from_secs(60)); }
+            if marker.exists() {
+                std::thread::sleep(Duration::from_secs(10));
+            } else if !handle.is_finished() {
+                st.log("WARN", "spend: opened marker not seen in 900s — releasing wallet lock (bridge may be stuck pre-open)", now_epoch());
+            }
             drop(wallet_lock);
         }
         let res = handle.join().unwrap_or(session::CommandResult {
@@ -2620,6 +2649,11 @@ impl Engine {
         // recorder failures were silent and stranded escrow).
         let coop_settled = last.get("cooperative").and_then(|v| v.as_bool()).unwrap_or(false)
             && last.get("settle_tx").and_then(|v| v.as_str()).map(|t| !t.is_empty()).unwrap_or(false);
+        if coop_settled {
+            if let Some(channel) = last.get("channel").and_then(|v| v.as_str()) {
+                st.remove_known_channel(channel);
+            }
+        }
         if let Some(channel) = last.get("channel").and_then(|v| v.as_str()).filter(|_| !coop_settled) {
             match st.upsert_known_channel_full(
                 channel,
@@ -2657,6 +2691,14 @@ impl Engine {
         st.put("last_escrow_sizing", &req.sizing_reason);
         let mut outcome = session::classify_outcome_batch(&snap, &last, res.rc, mf_v, batch_size);
         let coop_only = batch_size <= 1 && session::coop_only_unproven(&snap, &last, mf_v);
+        // Closed/Settling/force-posted with acked work is
+        // settlement-pending, not a failure: no breaker, fee-loss,
+        // blacklist or ladder demotion while mint/finalize lags
+        // (#96; bridge/wrapper propagate the flags).
+        let settlement_pending = outcome != Outcome::Settled
+            && (last.get("settlement_unknown_closed").and_then(|v| v.as_bool()).unwrap_or(false)
+                || last.get("force_posted").and_then(|v| v.as_bool()).unwrap_or(false))
+            && last.get("acked_turns").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0;
         if coop_only {
             st.log("WARN", "spend: cooperative close without proven voucher delta — outcome Unknown for breaker/sizing (coop-only downgrade)", now_epoch());
             // Mint may lag: pending sizing probe resolves later.
@@ -2675,11 +2717,16 @@ impl Engine {
         // debited nothing: do not count toward pause/demotion/
         // fee-loss (report §4.6). Classified Preopen for ledgers.
         let zero_cost = matches!(outcome, Outcome::Unknown | Outcome::Failed)
-            && session::zero_cost_unknown(
+            && !settlement_pending
+            && ((batch_size > 1
+                && last.get("channel").and_then(|v| v.as_str()).unwrap_or("").is_empty()
+                && matches!(last.get("error_class").and_then(|v| v.as_str()).unwrap_or(""),
+                    "no_live_offer" | "fee_ceiling" | "rpc_429" | "rpc_failed" | "preflight_bridge" | "nonce_used" | "runtime_incompatible" | "genesis_mismatch"))
+            || session::zero_cost_unknown(
                 last.get("channel").and_then(|v| v.as_str()).unwrap_or(""),
                 balance_before,
                 balance_after,
-            );
+            ));
         if zero_cost {
             st.log("INFO", "spend: Unknown with zero cost proven (no channel, balance unchanged) — not counted toward pause/fee-loss", now_epoch());
             outcome = Outcome::Preopen;
@@ -2703,6 +2750,11 @@ impl Engine {
             match delta {
                 Some(d) if batch_size <= 1 => self.record_sizing_sample(st, req.escrow, d, now),
                 Some(_) => {} // parallel: shared delta, batch total only, no per-record sample
+                None if batch_size > 1 => {
+                    // Parallel: one pending per sibling triple-
+                    // counted the shared batch delta in the
+                    // resolver (#96). Expected-Gn field suffices.
+                }
                 None => {
                     // Voucher mint may lag; pending probe resolved
                     // on a later cycle when MintFleet moves. Only
@@ -2718,7 +2770,9 @@ impl Engine {
             }
         }
         let now2 = now_epoch();
-        match outcome {
+        if settlement_pending {
+            st.log("INFO", "spend: settlement pending (closed/settling/force-posted, acked work) — no breaker/fee-loss/blacklist penalty", now2);
+        } else { match outcome {
             Outcome::Settled => {
                 st.record_miner_outcome(&req.miner, true, now2);
                 st.note_outcome(g, outcome, now2, true);
@@ -2767,7 +2821,7 @@ impl Engine {
                 // refusals refund: 24/day binds real attempts only
                 // (live 01: 4 Preopen counted, 8 GetBlock-429 Unknown).
                 if last.get("channel").and_then(|v| v.as_str()).unwrap_or("").is_empty()
-                    && st.refund_attempt_id(now, Some(&attempt_id))
+                    && st.refund_attempt_id_spacing(now, Some(&attempt_id), batch_size <= 1)
                 {
                     st.log(
                         "INFO",
@@ -2800,7 +2854,7 @@ impl Engine {
                     }
                 }
             }
-        }
+        } }
         // Auto-ladder update (#95): only sessions that tested a
         // rung move it, on proven outcome only. EMA folds in
         // measured per-turn latencies either way. Parallel batch
@@ -2815,24 +2869,25 @@ impl Engine {
                 .or_else(|| last.get("aggregate_gn").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()))
                 .unwrap_or(0.0);
             let channel = last.get("channel").and_then(|v| v.as_str()).unwrap_or("");
-            let ladder = classify_ladder_outcome(outcome, ec, verified, acked_t, acked_gn, channel, req.turns, req.target_gn);
-            let mut esc = load_escalation(st);
-            // A sibling/operator may have moved the rung since
-            // plan; apply against the rung this session tested
-            // only when state still sits there, else just record.
-            if esc.rung == rung_tested {
-                ladder_action = escalation::apply(&mut esc, ladder, now2);
+            let ladder = if settlement_pending {
+                LadderOutcome::SettledNotClean
             } else {
-                ladder_action = format!("rung moved {}->{} since plan; outcome {} recorded, no double-step", rung_tested, esc.rung, ladder.label());
-                if ladder != LadderOutcome::NoChange {
-                    esc.last_outcome = ladder.label().to_string();
-                    esc.last_change = ladder_action.clone();
-                    esc.updated_at = now2;
-                }
-            }
+                classify_ladder_outcome(outcome, ec, verified, acked_t, acked_gn, channel, req.turns, req.wanted_turns, req.target_gn)
+            };
+            // Serialise ladder load-apply-save across parallel
+            // siblings; apply_parallel makes failure demotion and
+            // clean streaks deterministic (#96).
+            let _esc_lock = crate::util::FileLock::acquire(
+                &st.cfg.state_dir().join("escalation.lock"), Duration::from_secs(30), 120);
+            let mut esc = load_escalation(st);
+            ladder_action = escalation::apply_parallel(&mut esc, ladder, rung_tested, now2);
             if let Some(samples) = last.get("per_turn_latency_ms").and_then(|v| v.as_array()) {
+                // One EMA sample per session (mean), not per turn:
+                // per-turn alpha made EMA = last session only (#96).
                 let secs: Vec<f64> = samples.iter().filter_map(|v| v.as_f64()).map(|ms| ms / 1000.0).collect();
-                esc.observe_latencies(&secs);
+                if !secs.is_empty() {
+                    esc.observe_latencies(&[secs.iter().sum::<f64>() / secs.len() as f64]);
+                }
             }
             save_escalation(st, &esc);
             st.log("INFO", &format!(
@@ -2843,7 +2898,7 @@ impl Engine {
         // Fee-loss ledger: Failed/Unknown counted attempts burned
         // (at least) the open fee; Settled bought vouchers and
         // Preopen spent no tx fee, so neither counts.
-        if matches!(outcome, Outcome::Failed | Outcome::Unknown) {
+        if !settlement_pending && matches!(outcome, Outcome::Failed | Outcome::Unknown) {
             st.add_nonsettled_fee(now2, req.fee_estimate);
         }
         st.append_session_record(&json!({
@@ -2873,6 +2928,7 @@ impl Engine {
             "settle_tx": last.get("settle_tx").and_then(|v| v.as_str()).unwrap_or(""),
             "cooperative": last.get("cooperative").cloned().unwrap_or(json!(null)),
             "coop_only_unproven": coop_only,
+            "settlement_pending": settlement_pending,
             "zero_cost_unknown": zero_cost,
             "balance_before": balance_before,
             "balance_after": balance_after.or_else(|| last.get("balance_after")
@@ -2933,8 +2989,8 @@ impl Engine {
             // agent_raw = aggregateGn*20_000_000_000 + verified_turns*basePerTurn(1),
             // units 1e-18 => voucher = Gn*2e-8 + turns*1e-18. Miner = 85% of agent.
             "expected_voucher_gn_2e8": last.get("aggregate_gn").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).map(|gn| gn * 2e-8 + last.get("verified_turns").and_then(|v| v.as_f64()).unwrap_or(0.0) * 1e-18),
-            "balance_delta_batch": match (balance_before, balance_after) {
-                (Some(b), Some(a)) => json!(a - b), _ => json!(null) },
+            "balance_delta_batch": if batch_size <= 1 { match (balance_before, balance_after) {
+                (Some(b), Some(a)) => json!(a - b), _ => json!(null) } } else { json!(null) },
         }));
         st.put(
             "last_spend_decision",
@@ -3951,13 +4007,14 @@ pub fn classify_ladder_outcome(
     acked_gn: f64,
     channel: &str,
     effective_turns: usize,
+    rung_turns: usize,
     target_gn: f64,
 ) -> LadderOutcome {
     let evidence_problem = matches!(error_class, "toploc_evidence_missing" | "ack_401");
     match outcome {
         Outcome::Settled => {
             if !evidence_problem
-                && escalation::is_clean(acked_turns, effective_turns, acked_gn, target_gn)
+                && escalation::is_clean_rung(acked_turns, effective_turns, rung_turns, acked_gn, target_gn)
             {
                 LadderOutcome::Clean
             } else {
@@ -4133,15 +4190,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new() };
+            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides
@@ -4219,23 +4276,26 @@ mod tests {
     fn ladder_outcome_classification() {
         use LadderOutcome::*;
         // Clean: settled, acked>=80% eff, no evidence problem.
-        assert_eq!(classify_ladder_outcome(Outcome::Settled, "opened", 12.0, 12.0, 4_100_000.0, "0x1", 12, 4_000_000.0), Clean);
+        assert_eq!(classify_ladder_outcome(Outcome::Settled, "opened", 12.0, 12.0, 4_100_000.0, "0x1", 12, 12, 4_000_000.0), Clean);
         // Clean via Gn bar despite fewer turns.
-        assert_eq!(classify_ladder_outcome(Outcome::Settled, "opened", 5.0, 5.0, 3_300_000.0, "0x1", 12, 4_000_000.0), Clean);
+        assert_eq!(classify_ladder_outcome(Outcome::Settled, "opened", 5.0, 5.0, 3_300_000.0, "0x1", 12, 12, 4_000_000.0), Clean);
         // Truncated settle (live canary shape): holds, not clean.
-        assert_eq!(classify_ladder_outcome(Outcome::Settled, "opened", 3.0, 3.0, 330_000.0, "0x1", 8, 2_500_000.0), SettledNotClean);
+        assert_eq!(classify_ladder_outcome(Outcome::Settled, "opened", 3.0, 3.0, 330_000.0, "0x1", 8, 8, 2_500_000.0), SettledNotClean);
         // TOPLOC/ack401 taints even a full settle.
-        assert_eq!(classify_ladder_outcome(Outcome::Settled, "ack_401", 12.0, 12.0, 4_100_000.0, "0x1", 12, 4_000_000.0), SettledNotClean);
+        // #96: truncated shape (3 of rung-12 turns, low Gn) must
+        // not prove the rung even though 3/3 effective acked.
+        assert_eq!(classify_ladder_outcome(Outcome::Settled, "opened", 3.0, 3.0, 330_000.0, "0x1", 3, 12, 4_000_000.0), SettledNotClean);
+        assert_eq!(classify_ladder_outcome(Outcome::Settled, "ack_401", 12.0, 12.0, 4_100_000.0, "0x1", 12, 12, 4_000_000.0), SettledNotClean);
         // Settle-stage fail with verified work (agent-08 live shape).
-        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "toploc_evidence_missing", 7.0, 7.0, 1_614_084.0, "0x1", 8, 2_500_000.0), SettleFail);
-        assert_eq!(classify_ladder_outcome(Outcome::Failed, "coop_close_stalled", 5.0, 5.0, 0.0, "0x1", 12, 4_000_000.0), SettleFail);
-        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "opened", 5.0, 5.0, 0.0, "0x1", 12, 4_000_000.0), SettleFail, "verified>0 unsettled = settle stage");
+        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "toploc_evidence_missing", 7.0, 7.0, 1_614_084.0, "0x1", 8, 8, 2_500_000.0), SettleFail);
+        assert_eq!(classify_ladder_outcome(Outcome::Failed, "coop_close_stalled", 5.0, 5.0, 0.0, "0x1", 12, 12, 4_000_000.0), SettleFail);
+        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "opened", 5.0, 5.0, 0.0, "0x1", 12, 12, 4_000_000.0), SettleFail, "verified>0 unsettled = settle stage");
         // Turn-stage: opened, zero verified.
-        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "opened", 0.0, 0.0, 0.0, "0x1", 12, 4_000_000.0), TurnFail);
+        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "opened", 0.0, 0.0, 0.0, "0x1", 12, 12, 4_000_000.0), TurnFail);
         // Never-ack / preopen / open-stage: no move.
-        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "ack_timeout", 0.0, 0.0, 0.0, "0x1", 12, 4_000_000.0), NoChange);
-        assert_eq!(classify_ladder_outcome(Outcome::Preopen, "no_live_offer", 0.0, 0.0, 0.0, "", 12, 4_000_000.0), NoChange);
-        assert_eq!(classify_ladder_outcome(Outcome::Failed, "nonce_used", 0.0, 0.0, 0.0, "", 12, 4_000_000.0), NoChange);
-        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "", 0.0, 0.0, 0.0, "", 12, 4_000_000.0), NoChange);
+        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "ack_timeout", 0.0, 0.0, 0.0, "0x1", 12, 12, 4_000_000.0), NoChange);
+        assert_eq!(classify_ladder_outcome(Outcome::Preopen, "no_live_offer", 0.0, 0.0, 0.0, "", 12, 12, 4_000_000.0), NoChange);
+        assert_eq!(classify_ladder_outcome(Outcome::Failed, "nonce_used", 0.0, 0.0, 0.0, "", 12, 12, 4_000_000.0), NoChange);
+        assert_eq!(classify_ladder_outcome(Outcome::Unknown, "", 0.0, 0.0, 0.0, "", 12, 12, 4_000_000.0), NoChange);
     }
 }

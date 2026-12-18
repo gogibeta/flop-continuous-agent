@@ -93,6 +93,13 @@ impl Registry {
         self.claim_with_limit(miner, me, now, 1)
     }
     pub fn claim_with_limit(&self, miner: &str, me: &str, now: i64, per_agent_max: usize) -> bool {
+        self.claim_with_limit_ttl(miner, me, now, per_agent_max, self.ttl_secs)
+    }
+    /// Claim with an explicit TTL. Big channels run 2400-3600s
+    /// plus close poll (wrapper duration+600); the old fixed
+    /// 1900s TTL expired mid-session and voided the distinct-
+    /// miner guarantee exactly on big parallel sessions (#96).
+    pub fn claim_with_limit_ttl(&self, miner: &str, me: &str, now: i64, per_agent_max: usize, ttl_secs: i64) -> bool {
         if me.is_empty() || miner.is_empty() || per_agent_max == 0 {
             return false;
         }
@@ -115,7 +122,7 @@ impl Registry {
         }
         m.insert(
             miner.to_string(),
-            json!({"agent": me, "expires": now + self.ttl_secs, "claimed_utc": iso_utc(now)}),
+            json!({"agent": me, "expires": now + ttl_secs.max(self.ttl_secs), "claimed_utc": iso_utc(now)}),
         );
         self.save(&m);
         true
@@ -208,4 +215,15 @@ mod tests {
         for i in 0..4 { assert!(r.claim_with_limit(&format!("x{}",i), &format!("a{}",i), now, 1)); }
         assert!(!r.claim_with_limit("x9", "a9", now, 1), "fleet 8 session cap");
     }
+    #[test]
+    fn long_ttl_claim_survives_big_session() {
+        // #96: 3600s channel + close poll outlived 1900s TTL.
+        let r = Registry::new(tmp(), 8, 1900);
+        let now = 3_000_000;
+        assert!(r.claim_with_limit_ttl("big", "a1", now, 3, 5400));
+        assert!(!r.claim_with_limit_ttl("big", "a2", now + 2000, 3, 5400), "still claimed mid-session");
+        assert!(!r.claim_with_limit_ttl("big", "a2", now + 4200, 3, 5400));
+        assert!(r.claim_with_limit_ttl("big", "a2", now + 5401, 3, 5400), "expires after TTL");
+    }
+
 }
