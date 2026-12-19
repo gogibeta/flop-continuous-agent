@@ -16,9 +16,52 @@ pub fn effective_reserve(g: &Guards, balance: Option<f64>) -> f64 {
 
 /// fee_too_high: escrow<=0, fee<=0/missing, fee>cap, or fee>50% escrow.
 pub fn fee_too_high(g: &Guards, escrow: f64, fee: Option<f64>) -> bool {
+    fee_too_high_shape(g, escrow, fee, None)
+}
+/// #99 user-approved tariff exemption: when `tariff_floor` is
+/// Some (full-context shape only) and escrow >= that floor,
+/// the fee<=50%-of-escrow ratio does not bind; fee_max and
+/// positivity still bind. Escrow below the floor keeps the
+/// ratio (exemption can never shrink escrow under tariff).
+pub fn fee_too_high_shape(g: &Guards, escrow: f64, fee: Option<f64>, tariff_floor: Option<f64>) -> bool {
     match fee {
         None => true,
-        Some(fee) => escrow <= 0.0 || fee <= 0.0 || fee > g.fee_max || fee > g.fee_ratio_max * escrow,
+        Some(fee) => {
+            let ratio_ok = match tariff_floor {
+                Some(floor) if escrow >= floor => true,
+                _ => fee <= g.fee_ratio_max * escrow,
+            };
+            escrow <= 0.0 || fee <= 0.0 || fee > g.fee_max || !ratio_ok
+        }
+    }
+}
+/// Pre-open duration fit (#99): seconds the pallet cap rate
+/// needs to make target Gn settleable; fit = need <= 60% of
+/// channel duration. None when rate unknown (fail-open).
+pub fn capacity_need_secs(target_gn: f64, session_cap_rate: f64) -> Option<f64> {
+    if target_gn > 0.0 && session_cap_rate > 0.0 {
+        Some((target_gn / session_cap_rate).ceil())
+    } else {
+        None
+    }
+}
+pub fn capacity_fit_ok(target_gn: f64, session_cap_rate: f64, duration_secs: i64) -> bool {
+    match capacity_need_secs(target_gn, session_cap_rate) {
+        Some(need) => need <= 0.6 * duration_secs as f64,
+        None => true,
+    }
+}
+/// 2-strikes model:miner (#99): same model on same miner
+/// failed twice with no settle in 24h -> blocked. Key is
+/// "model|miner" in the fleet outcomes map.
+pub fn miner_model_two_strikes(e: Option<&MinerOutcome>, now: i64) -> bool {
+    match e {
+        Some(e) => {
+            e.failed >= 2
+                && e.settled == 0
+                && parse_iso(&e.last_utc).map(|t| now - t < 86_400).unwrap_or(false)
+        }
+        None => false,
     }
 }
 /// Ceiling gate, FAIL-CLOSED (15 Dec 2026 race fix): a missing/stale
@@ -79,15 +122,24 @@ pub fn funded_reserve(g: &Guards, balance: f64, mult: Option<f64>) -> f64 {
 /// reserve). Unknown multiplier fails conservative (49x).
 pub fn reclaim_conservative_mult(mult: Option<f64>) -> f64 {
     match mult {
-        Some(m) if m.is_finite() && m > 0.0 => (m * 1.5).clamp(25.0, 100.0),
+        // #98: clamp raised 100 -> 125 (reserve only, no spend
+        // cap change). Open ceiling caps at 100x but the
+        // multiplier can rise after open; reserve at exactly
+        // the 100x fee (1.5016) had zero margin.
+        Some(m) if m.is_finite() && m > 0.0 => (m * 1.5).clamp(25.0, 125.0),
         _ => 49.0,
     }
 }
 pub fn reclaim_fee_reserve(known_count: usize, mult: Option<f64>) -> f64 {
+    // #98: cover EVERY parked channel's reclaim fee (cap 3),
+    // not just one — agent-01 held 2 parked channels with
+    // reserve for a single 1.5016 fee. Safer-direction only;
+    // balances today (68/71) make this costless, a drained
+    // wallet is exactly when it matters.
     if known_count == 0 {
         0.0
     } else {
-        TIMEOUT_FEE_COEFF * reclaim_conservative_mult(mult)
+        TIMEOUT_FEE_COEFF * reclaim_conservative_mult(mult) * known_count.min(3) as f64
     }
 }
 /// Reserve for a spend: base mode reserve, raised to cover one
@@ -391,7 +443,7 @@ pub const CATALOG_MAX_MULT: f64 = 60.0; // catalog free below this
 pub const CATALOG_HIGH_MULT_DAILY_BUDGET: u32 = 2; // catalog attempts/day above it
 pub const FORCE_MAX_MULT: f64 = 60.0; // live-pick force disabled above this
 pub const HIGH_MULT_THRESHOLD: f64 = 85.0;
-pub const HIGH_MULT_ATTEMPT_BUDGET: u32 = 8; // funded counted attempts/day while >85x
+pub const HIGH_MULT_ATTEMPT_BUDGET: u32 = 2; // funded counted attempts/day while >85x (user approved 19 Dec: 8->2 probes)
 pub const RECLAIM_DEFER_MULT: f64 = 70.0;
 pub const RECLAIM_DEFER_MIN_BALANCE: f64 = 15.0;
 pub const RECLAIM_DEFER_MAX_AGE_SECS: i64 = 12 * 3600;
@@ -428,7 +480,7 @@ pub fn catalog_allowed(mult: Option<f64>, catalog_attempts_today: u32) -> bool {
 pub fn force_allowed(mult: Option<f64>) -> bool {
     mult.map(|m| m <= FORCE_MAX_MULT).unwrap_or(false)
 }
-/// Funded high-mult probe budget: while >85x, at most 8 counted
+/// Funded high-mult probe budget: while >85x, at most 2 counted
 /// attempts/day; full 24 resumes in dips. Friends/CLI never reach
 /// >49x, so this binds only the funded SDK path by construction.
 pub fn high_mult_budget_exhausted(mult: Option<f64>, attempts_today: u32) -> bool {
@@ -646,6 +698,13 @@ pub struct MinerOutcome {
     pub open_failed: u32,
     pub turn_failed: u32,
     pub settle_failed: u32,
+    /// Last failure stage + epoch (#98 fleet-shared learning):
+    /// a turn/settle-stage failure by ANY fleet agent cools
+    /// the miner fleet-wide for 2h. Backtest on 234 records:
+    /// re-picks within 2h of a fleet failure settled 1 vs
+    /// failed 4; at 6h it was mixed (10 vs 7), so 2h only.
+    pub last_stage: String,
+    pub last_fail_epoch: i64,
 }
 pub fn parse_miner_outcomes(v: &Value) -> BTreeMap<String, MinerOutcome> {
     let mut out = BTreeMap::new();
@@ -669,6 +728,15 @@ pub fn parse_miner_outcomes(v: &Value) -> BTreeMap<String, MinerOutcome> {
                     open_failed: e.get("open_failed").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                     turn_failed: e.get("turn_failed").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                     settle_failed: e.get("settle_failed").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    last_stage: e
+                        .get("last_stage")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    last_fail_epoch: e
+                        .get("last_fail_epoch")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0),
                 },
             );
         }
@@ -779,6 +847,22 @@ pub fn miner_history_tier(e: Option<&MinerOutcome>) -> u8 {
         Some(e) if e.settled >= 1 && e.settled >= e.failed => 0,
         Some(e) if e.settled + e.failed >= 2 && e.settled * 2 < e.settled + e.failed => 2,
         _ => 1,
+    }
+}
+/// Fleet recent hard failure (#98): last outcome was a
+/// turn/settle-stage failure <2h ago (any agent — outcomes
+/// are fleet-shared now). Open-stage failures (never-ack /
+/// discovery) keep their own cooldown paths and do not
+/// trigger this; a later settle clears it via `last`.
+pub fn miner_recent_hard_fail(e: Option<&MinerOutcome>, now: i64) -> bool {
+    match e {
+        Some(e) => {
+            e.last == "failed"
+                && matches!(e.last_stage.as_str(), "turn" | "settle")
+                && e.last_fail_epoch > 0
+                && now - e.last_fail_epoch < 7_200
+        }
+        None => false,
     }
 }
 pub fn miner_cooled(cooled: &BTreeMap<String, f64>, miner: &str, now: i64) -> bool {
@@ -1283,14 +1367,15 @@ mod tests {
         assert_eq!(reclaim_fee_reserve(0, Some(100.0)), 0.0);
         assert_eq!(spend_reserve(0.05, 0, Some(100.0)), 0.05);
         // parked at 12x: conservative 25x floor -> 0.3754, beats 0.05
-        assert!((reclaim_fee_reserve(2, Some(12.0)) - 0.3754).abs() < 1e-9);
-        assert!((spend_reserve(0.05, 2, Some(12.0)) - 0.3754).abs() < 1e-9);
+        assert!((reclaim_fee_reserve(2, Some(12.0)) - 0.7508).abs() < 1e-9); // #98: 2 parked x 0.3754
+        assert!((spend_reserve(0.05, 2, Some(12.0)) - 0.7508).abs() < 1e-9);
         // parked at 33x: 49.5x conservative
         assert!((reclaim_conservative_mult(Some(33.0)) - 49.5).abs() < 1e-9);
         // cap at 100x; unknown mult conservative 49x
-        assert_eq!(reclaim_conservative_mult(Some(500.0)), 100.0);
+        assert_eq!(reclaim_conservative_mult(Some(500.0)), 125.0); // #98 reserve margin
         assert_eq!(reclaim_conservative_mult(None), 49.0);
-        assert!((spend_reserve(1.2, 1, Some(100.0)) - 1.5016).abs() < 1e-9);
+        assert!((spend_reserve(1.2, 1, Some(100.0)) - 1.877).abs() < 1e-9); // 125x clamp
+        assert!((spend_reserve(1.2, 2, Some(100.0)) - 3.754).abs() < 1e-9); // 2 parked
         // mult needed: 0.0526 free fits fee only below ~3.47x
         assert!((reclaim_mult_needed(Some(0.0526)).unwrap() - 3.468).abs() < 0.01);
         assert_eq!(reclaim_mult_needed(Some(0.0)), None);
@@ -1320,8 +1405,8 @@ mod tests {
         assert!(!force_allowed(Some(60.1)));
         assert!(!force_allowed(None));
         assert!(!high_mult_budget_exhausted(Some(85.0), 24), "dip: full 24");
-        assert!(!high_mult_budget_exhausted(Some(100.0), 7));
-        assert!(high_mult_budget_exhausted(Some(100.0), 8));
+        assert!(!high_mult_budget_exhausted(Some(100.0), 1));
+        assert!(high_mult_budget_exhausted(Some(100.0), 2), "#99 user-approved 2/day probes");
         assert!(!high_mult_budget_exhausted(None, 24));
         // high-mult spacing >=30min between counted attempts >85x
         assert_eq!(high_mult_spacing_wait(Some(100.0), 1000, 1000), Some(1800));
