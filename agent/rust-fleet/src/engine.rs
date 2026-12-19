@@ -152,7 +152,7 @@ impl SpendCtx {
         // keys on miner-paid (>=0.425), not escrow size, and
         // payable is tariff-capped far below 1.0 at canary Gn.
         if self.auto_rung.is_none() && (2..17).contains(&self.turns) {
-            let cap = 1.0f64.max(live_min).max(self.ratio_floor);
+            let cap = 1.0f64.max(live_min); // #101 tariff-sized: ratio floor no longer forces escrow up
             if sizing.escrow > cap {
                 sizing.reason = format!("{} escrow_capped_canary={:.6} (ugoz toward-min)", sizing.reason, cap);
                 sizing.escrow = cap;
@@ -161,8 +161,12 @@ impl SpendCtx {
         sizing
     }
     pub fn affordable(&self, g: &crate::config::Guards, escrow: f64) -> bool {
+        // #101: tariff exemption covers retained multi-turn too
+        // (Joey shape escrow 0.5-1.0); floor 0.5 = refill unlock.
         let tariff = if self.full_context {
             Some(escalation::tariff_escrow_floor(self.target_gn, 0.0))
+        } else if self.turns >= 2 {
+            Some(0.5)
         } else {
             None
         };
@@ -2282,6 +2286,13 @@ impl Engine {
             // must not leak a fleet claim): 14B primary / 32B
             // opportunistic, maxTurns>=64, duration>=3600,
             // minEscrow<=1.6, capGflops>=1000 where known.
+            // #101 explicit 9-16 turns need a >=2400s offer;
+            // clamping a 1200s offer up to 2400 made the bridge
+            // reject preopen and wasted the cycle on one miner.
+            if ctx.auto_rung.is_none() && ctx.turns > 8 && live_dur < 2400 {
+                st.log("INFO", &format!("spend: offer miner {} explicit-turns duration {} <2400 skip", cand.miner, live_dur), ctx.now);
+                continue;
+            }
             if is_long_turns(ctx.turns) || ctx.auto_rung.is_some() {
                 let params = model_params_b(&cand.model_slug).unwrap_or(0.0);
                 // Auto rungs 0/1 also need 14B+: smaller models
@@ -2466,7 +2477,7 @@ impl Engine {
             match &recheck {
                 None => true,
                 Some(r) => {
-                    fee_too_high_shape(g, req.escrow, Some(r.fee), if req.full_context { Some(escalation::tariff_escrow_floor(req.target_gn, 0.0)) } else { None })
+                    fee_too_high_shape(g, req.escrow, Some(r.fee), if req.full_context { Some(escalation::tariff_escrow_floor(req.target_gn, 0.0)) } else if req.turns >= 2 { Some(0.5) } else { None })
                         || ceiling_refuse_path(g, mult_now, ctx.sdk_path)
                         || ctx.balance - req.escrow - r.fee
                             < funded_reserve(g, ctx.balance, mult_now).max(recheck_reserve)
@@ -3559,7 +3570,27 @@ impl Engine {
                     );
                 }
                 let day = now.div_euclid(86_400);
-                let all_nums: Vec<u32> = self.cfg.agents.iter().map(|a| a.num).collect();
+                // Priority slots go to ELIGIBLE agents only (#101):
+                // an agent in 24h grant cooldown or parked
+                // (faucet_blocked_until) cannot claim, so counting
+                // it in the 3 priority slots starved eligible
+                // friends at 1800s pacing while the slot sat idle
+                // (19 Dec: rotating slot was agent-08 in cooldown,
+                // agent-01 also cooldown, 07/10 paced 30 min).
+                let all_nums: Vec<u32> = self
+                    .cfg
+                    .agents
+                    .iter()
+                    .filter(|a| {
+                        let s = AgentState::new((*a).clone());
+                        let last_grant: i64 = s.get("last_grant").parse().unwrap_or(0);
+                        let blocked_until: i64 =
+                            s.get("faucet_blocked_until").parse().unwrap_or(0);
+                        faucet::grant_cooldown_remaining(last_grant, now).is_none()
+                            && blocked_until <= now
+                    })
+                    .map(|a| a.num)
+                    .collect();
                 let approved_nums: Vec<u32> = self
                     .cfg
                     .agents
