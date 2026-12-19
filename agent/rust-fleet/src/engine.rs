@@ -3326,24 +3326,24 @@ impl Engine {
         {
             let st = AgentState::new(agent.clone());
             let now = now_epoch();
-            let oldest_age = st
+            let ages: Vec<Option<i64>> = st
                 .known_channels()
                 .iter()
-                .filter_map(|e| {
+                .map(|e| {
                     e.get("first_seen_utc")
                         .and_then(|v| v.as_str())
                         .and_then(parse_iso)
+                        .map(|seen| now - seen)
                 })
-                .map(|seen| now - seen)
-                .max();
+                .collect();
             let bal = st.balance();
             let mult = self.fee_multiplier(now);
-            if reclaim_defer(bal, mult, oldest_age) {
+            if reclaim_defer(bal, mult, &ages) {
                 return format!(
-                    "reclaim: deferred balance={:.3} mult={:.2}x oldest_channel_age={}s (submit at <=70x, balance<15, or age>12h)",
+                    "reclaim: deferred balance={:.3} mult={:.2}x channel_ages={:?} (submit at <=70x, balance<15, or all ages>12h)",
                     bal.unwrap_or(0.0),
                     mult.unwrap_or(0.0),
-                    oldest_age.unwrap_or(0)
+                    ages
                 );
             }
             let (_, parked_total, parked_unknown, _) = st.parked_summary();
