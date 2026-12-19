@@ -231,7 +231,11 @@ pub fn zero_cost_unknown(
 ) -> bool {
     channel.is_empty()
         && match (balance_before, balance_after) {
-            (Some(b), Some(a)) => (b - a).abs() <= 0.000001,
+            // Balance reads round to 4dp (67.985877 -> 67.9859 =
+            // 2.3e-5 diff); 1e-6 tolerance missed proven zero-cost
+            // RPC-timeout opens and burned the attempt (19 Dec
+            // proof, MISTAKES #100). Real fee is >=0.01.
+            (Some(b), Some(a)) => (b - a).abs() <= 0.001,
             _ => false,
         }
 }
