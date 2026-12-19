@@ -2191,6 +2191,12 @@ impl Engine {
             if ctx.excluded_miners.contains(&cand.miner) || ctx.excluded_domains.contains(&endpoint_domain(&cand.endpoint)) || self.miner_blocked_model(st, &cand.miner, &cand.model_slug, ctx.now) {
                 continue;
             }
+            // #99 audit: candidate_gate was dead code — fraud/
+            // blacklist/inactive facts gate must actually run.
+            if let Err(why) = crate::candidates::candidate_gate(cand, g.escrow_cap) {
+                st.log("INFO", &format!("spend: offer miner {} candidate_gate: {} — next candidate", cand.miner, why), ctx.now);
+                continue;
+            }
             if self.registry.in_use_by_other(&cand.miner, &st.cfg.address, ctx.now) {
                 continue;
             }
