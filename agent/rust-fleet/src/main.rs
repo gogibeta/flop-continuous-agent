@@ -788,6 +788,8 @@ fn main() {
             crate::rpc_pool::spawn(cfg.rpc_urls.clone()); // 30-min re-benchmark, fastest-healthy
             let interval = cfg.loop_interval_secs;
             let engine = Arc::new(engine::curl_engine(cfg));
+            let swept = engine.sweep_registry(util::now_epoch());
+            if swept > 0 { println!("run: registry startup sweep cleared {} stale miner claim(s) (#103)", swept); }
             // hourly stranded-escrow scan+reclaim thread (master
             // watchdog schedule: immediate, then hourly)
             {

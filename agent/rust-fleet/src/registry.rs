@@ -66,6 +66,31 @@ impl Registry {
             },
         }
     }
+    /// #103 startup sweep: a daemon restart mid-session killed
+    /// the release thread and left a 5400s claim that blocked
+    /// agent-01 (parallel=1) for 90 minutes live 19 Dec.
+    /// Called only in run mode after single-instance flock.
+    /// Clears claims claimed >2700s ago (a live big session
+    /// restarted in its last minutes is the accepted risk;
+    /// herding only, never double-spend: wallet lock + distinct
+    /// miner claim still gate opens).
+    pub fn sweep_stale(&self, now: i64) -> usize {
+        let _lock = match FileLock::acquire(&self.lock_path(), Duration::from_secs(10), 120) {
+            Some(l) => l,
+            None => return 0,
+        };
+        let m = self.load(now);
+        let before = m.len();
+        let kept: Map<String, Value> = m.into_iter().filter(|(_, e)| {
+            e.get("claimed_utc").and_then(|v| v.as_str())
+                .and_then(crate::util::parse_iso)
+                .map(|t| now - t <= 2700)
+                .unwrap_or(false)
+        }).collect();
+        let removed = before - kept.len();
+        if removed > 0 { self.save(&kept); }
+        removed
+    }
     pub fn active_agents(&self, now: i64) -> Option<std::collections::BTreeSet<String>> {
         match std::fs::read_to_string(&self.path) {
             Err(_) => Some(Default::default()),

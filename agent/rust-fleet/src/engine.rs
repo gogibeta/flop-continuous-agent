@@ -205,6 +205,7 @@ impl Engine {
             faucet_funded_state: Mutex::new(None),
         }
     }
+    pub fn sweep_registry(&self, now: i64) -> usize { self.registry.sweep_stale(now) }
     fn get_json(&self, url: &str, timeout: u64) -> Option<Value> {
         self.transport.get(url, timeout).and_then(|r| {
             if r.status == 200 || r.status == 0 {
@@ -227,12 +228,12 @@ impl Engine {
             })
         })
     }
-    /// One mailbox snapshot fleet-wide: 3 pages x 100 = 300 offers, TTL 60s.
+    /// One mailbox snapshot fleet-wide: 6 pages x 100 = 600 offers, TTL 30s.
     pub fn mailbox_snapshot(&self) -> Option<Vec<Value>> {
         let transport = self.transport.clone();
         let v = self.cache.get_or_fetch("mailbox", Duration::from_secs(30), || {
             let mut rows = Vec::new();
-            for offset in [0, 100, 200] {
+            for offset in [0, 100, 200, 300, 400, 500] { // #103 deeper snapshot: 3600s 14B offers are ~14% of mailbox
                 let url = format!(
                     "https://mailbox.testnet.flop.network/api/session-offers?limit=100&offset={}",
                     offset
@@ -891,9 +892,9 @@ impl Engine {
         // away before sort_long_offer ever saw them. Union both
         // top-30s, dedup by miner+model hash.
         let mut long_sorted = all.clone();
-        sort_long_offer(&mut long_sorted, now);
+        crate::candidates::sort_long_offer_fc(&mut long_sorted, now, true);
         let mut candidates = top.clone();
-        for c in long_sorted.into_iter().take(30) {
+        for c in long_sorted.into_iter().take(60) {
             if !candidates.iter().any(|x| x.miner == c.miner && x.model_hash == c.model_hash) {
                 candidates.push(c);
             }
@@ -1856,8 +1857,8 @@ impl Engine {
     /// turns for a concrete miner; the clean bar is vs effective.
     fn auto_offer_gate(&self, ctx: &SpendCtx, offer_max_turns: i64, live_dur: i64, model: &str) -> Option<String> {
         if ctx.auto_rung.is_none() { return None; }
-        // Full-context dossier is ~38k tokens: 32B context limit
-        // is 16384, so rung0/1 can only run on 14B (40960).
+        // Full-context dossier is ~39.8k tokens: 32B context limit
+        // is 16384, so full-context rungs 0-4 only run on 14B (40960).
         // Live proof attempt 19 Dec picked 32B and bridge
         // rejected HISTORY_TOKENS=12000 vs dossier (MISTAKES #100).
         if ctx.full_context && model.to_lowercase().contains("32b") {
@@ -2173,7 +2174,7 @@ impl Engine {
         if is_long_turns(ctx.turns) || ctx.auto_rung.is_some() {
             // Regime-B long: 14B primary, 32B opportunistic,
             // cap>=1000 / duration3600 / minEscrow<=1.6 first.
-            sort_long_offer(&mut sorted, ctx.now);
+            crate::candidates::sort_long_offer_fc(&mut sorted, ctx.now, ctx.full_context);
         } else if ctx.low {
             sort_low_offer(&mut sorted, ctx.now);
         } else {
@@ -2185,7 +2186,7 @@ impl Engine {
         let mut gated = 0;
         let mut skips = 0;
         for cand in &sorted {
-            if gated >= 8 {
+            if gated >= if ctx.auto_rung.is_some() { 16 } else { 8 } {
                 break;
             }
             if !cand.mailbox_present {
@@ -2231,6 +2232,17 @@ impl Engine {
                         ctx.now,
                     );
                 }
+                continue;
+            }
+            // #103 pre-filter known-inviable candidates BEFORE
+            // the gated budget: full-context 32B and offers
+            // shorter than the rung duration can never pass, and
+            // burning the 8-gate budget on them starved rung3
+            // (3600s) of viable 14B miners live 19 Dec.
+            if ctx.full_context && cand.model_slug.to_lowercase().contains("32b") {
+                continue;
+            }
+            if ctx.auto_rung.is_some() && cand.max_duration < ctx.duration_wanted {
                 continue;
             }
             gated += 1;
@@ -2376,6 +2388,22 @@ impl Engine {
             let fresh = self.transport
                 .get(&format!("https://testnet.flopscan.io/api/miners/{}", req.miner), 15)
                 .and_then(|r| if r.status == 200 || r.status == 0 { r.json() } else { None });
+            if fresh.is_none() && req.target_gn >= 10_000_000.0 {
+                // #103 big-session fail-closed: cap_rate decides
+                // whether 15M Gn can settle at all; flopscan 503
+                // fail-open opened cap_rate=3550 (ceiling 9.6M)
+                // for a 15M target live 19 Dec. Abort, no attempt.
+                st.log("INFO", &format!(
+                    "spend: capacity re-read unavailable miner {} target_gn={:.0} — big-session fail-closed, no attempt counted",
+                    req.miner, req.target_gn), now_epoch());
+                // Do NOT cool the miner: flopscan 503 is API
+                // flakiness, not miner fault — cooling exhausted
+                // the viable pool live 19 Dec (best miner cooled
+                // right after a clean 12/12 settle). Next cycle
+                // retries the same candidate.
+                self.registry.release(&req.miner, &st.cfg.address, now_epoch());
+                return None;
+            }
             if let Some(mj) = fresh {
                 let now = now_epoch();
                 let cap_read = capacity_of(&mj, now * 1000);
@@ -2397,7 +2425,7 @@ impl Engine {
                     return None;
                 }
                 // #99 duration fit: need=ceil(target/rate) must
-                // be <=60% of channel; fail-open unknown rate.
+                // be <=75% of channel (#103); fail-open unknown rate.
                 let need = capacity_need_secs(req.target_gn, cap_read.session_cap_rate);
                 let free_cap = cap_read.miner_cap - cap_read.committed * cap_read.session_cap_rate;
                 st.log("INFO", &format!(
@@ -2405,7 +2433,7 @@ impl Engine {
                     req.miner, need, req.duration, cap_read.session_cap_rate, free_cap, req.target_gn), now);
                 if !capacity_fit_ok(req.target_gn, cap_read.session_cap_rate, req.duration as i64) {
                     st.log("INFO", &format!(
-                        "spend: capacity fit abort miner {} need={:.0}s > 60% of {}s — no attempt counted",
+                        "spend: capacity fit abort miner {} need={:.0}s > 75% of {}s — no attempt counted",
                         req.miner, need.unwrap_or(0.0), req.duration), now);
                     st.cool_miner(&req.miner, 10.0, now);
                     self.registry.release(&req.miner, &st.cfg.address, now);

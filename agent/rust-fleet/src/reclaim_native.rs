@@ -602,6 +602,9 @@ pub fn budget_cap(free: f64, mult: Option<f64>) -> f64 {
 pub fn budget_cap_parked(free: f64, mult: Option<f64>, parked: Option<f64>) -> f64 {
     let base = budget_cap(free, mult);
     match parked.filter(|p| p.is_finite() && *p > 0.0) {
+        // Relief may exceed the below-3 base cap, but a funded
+        // wallet never exceeds its timeout-scaled reserve cap.
+        Some(p) if free >= 3.0 => base.min(0.5 * p),
         Some(p) => (0.99 * free).min(0.5 * p),
         None => base,
     }
@@ -1342,10 +1345,10 @@ pub fn run_reclaim_native(
         }
     }
 
-    // Total parked escrow known from recorded amounts (relief
-    // budget denominator); per-channel chain escrow below can
-    // only raise it for that channel's decision.
-    let (parked_total, _parked_unknown) = crate::balance_mode::locked_escrow(&known);
+    // Relief-budget denominator is THIS channel's chain escrow
+    // only (19 Dec 2026 fix): aggregating all parked escrow let
+    // other channels' escrow authorise a fee exceeding this
+    // channel's escrow (1.356 fee vs 1.15 escrow, net -0.206).
     for entry in &known {
         let Some(id) = entry_id(entry) else { continue };
         let Some(id_bytes) = hex32(&id).filter(|_| id.len() == 66) else {
@@ -1545,7 +1548,7 @@ pub fn run_reclaim_native(
             }
         };
         constructions += 1;
-        let parked = Some(parked_total.max(ch.escrow_flop()));
+        let parked = Some(ch.escrow_flop());
         let budget = fee_flop.map(|f| budget_ok_parked(fees_spent, f, free_flop, chain.mult, parked));
         if shadow {
             let row = json!({
@@ -1577,10 +1580,10 @@ pub fn run_reclaim_native(
             kept.push(entry.clone());
             continue;
         };
-        if !budget_ok_parked(fees_spent, fee, free_flop, chain.mult, Some(parked_total.max(ch.escrow_flop()))) {
+        if !budget_ok_parked(fees_spent, fee, free_flop, chain.mult, Some(ch.escrow_flop())) {
             lines.push(format!(
                 "reclaim-native: skip {id} waiting for fee dip: fee={fee:.6} cumulative budget cap={:.6} (free={}) multiplier={}",
-                free_flop.map(|f| budget_cap_parked(f, chain.mult, Some(parked_total.max(ch.escrow_flop())))).unwrap_or(0.0),
+                free_flop.map(|f| budget_cap_parked(f, chain.mult, Some(ch.escrow_flop()))).unwrap_or(0.0),
                 free_flop
                     .map(|f| format!("{f:.6}"))
                     .unwrap_or_else(|| "unknown".into()),
@@ -2071,6 +2074,10 @@ mod tests {
         assert!(!budget_ok_parked(0.0, 0.15, Some(0.0526), Some(12.0), Some(4.374)));
         // Fee cap vs recovered: never >50% of parked.
         assert!(!budget_ok_parked(0.0, 1.35, Some(44.0), Some(100.0), Some(0.6)));
+        // 19 Dec live regression: escrow 1.15, fee 1.356 at 100x,
+        // free ~63 — net-negative reclaim must refuse (cap 0.575).
+        assert!(!budget_ok_parked(0.0, 1.356, Some(63.319), Some(100.0), Some(1.15)));
+        assert!(budget_ok_parked(0.0, 0.575, Some(63.319), Some(100.0), Some(1.15)));
         assert!(budget_ok_parked(0.0, 0.29, Some(44.0), Some(100.0), Some(0.6)));
         // Unknown parked: base budget unchanged.
         assert_eq!(budget_cap_parked(0.85, Some(100.0), None), budget_cap(0.85, Some(100.0)));

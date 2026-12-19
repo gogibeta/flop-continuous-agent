@@ -50,11 +50,19 @@ pub struct Rung {
 pub const RUNGS: [Rung; 7] = [
     Rung { turns: 4,  ctx_14b: 40_000, ctx_32b: 12_000, duration_secs: 2400, target_gn: 7_500_000.0, full_context: true },
     Rung { turns: 5,  ctx_14b: 40_000, ctx_32b: 12_000, duration_secs: 2400, target_gn: 9_375_000.0, full_context: true },
-    Rung { turns: 17, ctx_14b: 24_000, ctx_32b: 16_000, duration_secs: 3600, target_gn: 10_000_000.0, full_context: false },
-    Rung { turns: 24, ctx_14b: 32_000, ctx_32b: 16_000, duration_secs: 3600, target_gn: 15_000_000.0, full_context: false },
-    Rung { turns: 30, ctx_14b: 36_000, ctx_32b: 24_000, duration_secs: 3600, target_gn: 25_000_000.0, full_context: false },
-    Rung { turns: 40, ctx_14b: 36_000, ctx_32b: 24_000, duration_secs: 3600, target_gn: 32_000_000.0, full_context: false },
-    Rung { turns: 48, ctx_14b: 36_000, ctx_32b: 24_000, duration_secs: 3600, target_gn: 40_000_000.0, full_context: false },
+    // #103 big full-context rungs (user order 19 Dec: 0.3-0.4
+    // voucher/session): proven 4t=4.979M Gn (1.245M/turn @37.8k
+    // prompt, cap_rate 5632, ceiling 15.2M on 3600s offer).
+    // Fuller ~39.8k prompt => ~1.31M/turn: 8t~10.5M/0.21,
+    // 12t~15.7M/0.31, 16t~21M/0.42. Binding constraint is
+    // calibration cap: settle needs Gn<=cap_rate*elapsed and
+    // bridge ceiling cap_rate*(duration-900), so 12t needs
+    // cap_rate>=~5600, 16t >=~7800 on a 3600s offer.
+    Rung { turns: 8,  ctx_14b: 40_000, ctx_32b: 12_000, duration_secs: 3600, target_gn: 10_000_000.0, full_context: true },
+    Rung { turns: 12, ctx_14b: 40_000, ctx_32b: 12_000, duration_secs: 3600, target_gn: 15_000_000.0, full_context: true },
+    Rung { turns: 16, ctx_14b: 40_000, ctx_32b: 12_000, duration_secs: 3600, target_gn: 20_000_000.0, full_context: true },
+    Rung { turns: 24, ctx_14b: 36_000, ctx_32b: 24_000, duration_secs: 3600, target_gn: 25_000_000.0, full_context: false },
+    Rung { turns: 30, ctx_14b: 36_000, ctx_32b: 24_000, duration_secs: 3600, target_gn: 40_000_000.0, full_context: false },
 ];
 pub const MAX_RUNG: usize = 6;
 /// Default turn-latency EMA before any sample (live median 103s;
@@ -514,8 +522,11 @@ mod tests {
         assert_eq!(RUNGS.len(), 7);
         assert_eq!(rung(0).turns, 4); assert!(rung(0).full_context);
         assert_eq!(rung(1).turns, 5); assert!(rung(1).full_context);
-        assert_eq!(rung(6).turns, 48);
-        assert_eq!(rung(99).turns, 48, "clamped");
+        assert_eq!(rung(3).turns, 12); assert!(rung(3).full_context);
+        assert!((rung(3).target_gn * 2e-8 - 0.30).abs() < 1e-9, "rung3 = 0.3 voucher target");
+        assert!((rung(4).target_gn * 2e-8 - 0.40).abs() < 1e-9, "rung4 = 0.4 voucher target");
+        assert_eq!(rung(6).turns, 30);
+        assert_eq!(rung(99).turns, 30, "clamped");
         for w in RUNGS.windows(2) {
             assert!(w[1].turns > w[0].turns);
             assert!(w[1].target_gn > w[0].target_gn);
@@ -554,7 +565,9 @@ mod tests {
         // floor((1200-700-120)/103)=3 — the live truncation.
         assert_eq!(turns_eff(8, 1024, None, 1200, 103.0), 3);
         // Rung6 at median latency caps by projection, not rung.
-        assert_eq!(turns_eff(48, 1024, None, 3600, 103.0), 25);
+        assert_eq!(turns_eff(30, 1024, None, 3600, 103.0), 25);
+        // #103 rung3 12 full-context turns fit 3600s at EMA 99s.
+        assert_eq!(turns_eff(12, 1024, None, 3600, 99.0), 12);
         // Offer maxTurns and settleable cap bind.
         assert_eq!(turns_eff(24, 10, None, 3600, 90.0), 10);
         assert_eq!(turns_eff(24, 1024, Some(5), 3600, 90.0), 5);
@@ -582,7 +595,7 @@ mod tests {
         assert_eq!(affordable_rung(1, 1.315, 0.1, 0.05, 2.5), Some(1));
         // Tiny wallet: even rung0 escrow 1.0 unaffordable -> None
         // (caller degrades to legacy low sizing, not refuse-all).
-        assert_eq!(affordable_rung(6, 0.85, 0.1, 0.05, 2.5), Some(1), "#99 tariff escrow 0.5 fits tiny wallet");
+        assert_eq!(affordable_rung(6, 0.85, 0.1, 0.05, 2.5), Some(4), "#103 rung4 full-context tariff escrow 0.5 fits tiny wallet");
         // Funded: full ladder affordable.
         assert_eq!(affordable_rung(6, 66.0, 1.19, 1.2, 27.0), Some(6));
     }
@@ -671,7 +684,7 @@ mod tests {
         assert_eq!(close_reserve_secs(8, 1200), 700);
         assert_eq!(context_tokens(1, "qwen/qwen3-14b"), 40_000);
         assert_eq!(context_tokens(1, "qwen/qwen3-32b-fp8"), 12_000);
-        assert_eq!(context_tokens(4, "qwen/qwen3-32b-fp8"), 24_000);
+        assert_eq!(context_tokens(5, "qwen/qwen3-32b-fp8"), 24_000);
         assert_eq!(context_tokens(0, "qwen/qwen3-14b"), 40_000);
     }
     #[test]
