@@ -145,7 +145,7 @@ if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
 // Tariff-escrow exemption (#99, user-approved 19 Dec): full-context
 // shape escrow is tariff-sized, fee ratio does not apply when
 // escrow >= max(0.5, targetGn*2e-8*1.1). Rust enforces live_min.
-const tariffExempt = contextReset && escrowFlop >= Math.max(0.5, targetGn * 2e-8 * 1.1);
+const tariffExempt = (contextReset && escrowFlop >= Math.max(0.5, targetGn * 2e-8 * 1.1)) || (!contextReset && turns >= 2 && escrowFlop >= 0.5 && escrowFlop <= 1.0); // #101 retained tariff-sized
 if (!tariffExempt && feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
 if (turns >= 17 && !(escrowFlop >= 1.0 && escrowFlop <= 2.5)) {
   fail(`long multi-turn (turns>=17) escrow must be 1.0-2.5, got ${env.MAX_FLOP}`);
