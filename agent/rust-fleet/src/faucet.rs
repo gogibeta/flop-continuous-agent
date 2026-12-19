@@ -1053,6 +1053,17 @@ mod tests {
         assert_eq!(priority_agents(0, &[1], &all7).len(), 2, "1 approved + 1 rotating");
         assert_eq!(priority_agents(0, &[], &all7).len(), 1, "no approved: rotating only");
         assert_eq!(priority_agents(0, &[1, 2, 3, 4], &all7).len(), 3, "IP cap truncates");
+        // #101 eligible-only priority: caller passes only agents
+        // not in grant cooldown / not parked. 19 Dec shape:
+        // eligible [6,7,10] (01+08 cooldown), approved [1,6] ->
+        // 06 plus one rotating friend shoot fast, nobody starves
+        // behind a cooldown agent's idle slot.
+        let eligible = vec![6, 7, 10];
+        let pri = priority_agents(20_806, &approved, &eligible);
+        assert_eq!(pri.len(), 2);
+        assert!(pri.contains(&6));
+        assert!(pri.contains(&7) || pri.contains(&10));
+        assert_eq!(faucet_min_interval_secs(6, 20_806, &approved, &eligible), 30);
         // terminal 403 hard backoff; reusable 403 keeps retry pace
         let o = outcome(403, json!({"reason":"forbidden_terminal","retryAfterSeconds":60}));
         assert!(!o.reusable);
