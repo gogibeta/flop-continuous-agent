@@ -1036,6 +1036,24 @@ pub fn miner_gate(g: &Guards, r: Option<&Value>, now_ms: i64) -> MinerGate {
         }
     };
     let now = now_ms as f64;
+    // #99 audit: recent finished-channel floor. A miner with
+    // >=20 finished, shrunk settle rate <0.20 and no PAID in
+    // 6h is provably dead right now (live: 0/25, 4/31 passed
+    // every old gate because timeouts were >2h old). Soft skip.
+    {
+        let mut finished = 0f64; let mut settled_n = 0f64; let mut last_paid = 0f64;
+        for x in &sess {
+            let stt = x.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            let pay = x.get("paymentStatus").and_then(|v| v.as_str()).unwrap_or("");
+            if stt == "settled" || stt == "timedout" { finished += 1.0; }
+            if stt == "settled" { settled_n += 1.0; }
+            if pay == "PAID" { last_paid = last_paid.max(ts(x)); }
+        }
+        let shrunk = (settled_n + 2.0) / (finished + 4.0);
+        if finished >= 20.0 && shrunk < 0.20 && now - last_paid > 6.0 * 3600_000.0 {
+            return MinerGate::SoftSkip;
+        }
+    }
     let paid: Vec<&Value> = sess
         .iter()
         .filter(|x| {
