@@ -111,8 +111,8 @@ function detail01(a){
   const rpc=(fleet.rpc_pool||{}),eps=rpc.endpoints||[];
   const samples=((d.escrow_sizing||{}).samples||[]).slice(-5).reverse();
   return `<div class="grid">
-  <div class="card section"><h2>Sessions (recent)</h2><table><tr><th>Outcome</th><th>Model</th><th>Escrow</th><th>Fee est</th><th>Path</th></tr>
-  ${recs.map(r=>`<tr><td>${esc(r.outcome||"")}</td><td>${esc(r.model||"")}</td><td>${esc(r.escrow??"")}</td><td>${esc(r.fee_estimate??"")}</td><td>${esc(r.path||"")}${r.turns?` · ${esc(r.verified_turns??"?")}/${esc(r.turns)} turns ctx ${esc(r.context_tokens??"-")} Gn/turn ${r.gn_per_turn!=null?Math.round(r.gn_per_turn).toLocaleString():"-"}`:""}</td></tr>`).join("")||"<tr><td colspan=5>No session records yet</td></tr>"}</table>
+  <div class="card section"><h2>Sessions (recent)</h2><table><tr><th>Outcome</th><th>Model</th><th>Gn</th><th>Voucher</th><th>Miner</th><th>Escrow</th><th>Fee est</th><th>Path</th></tr>
+  ${recs.map(r=>`<tr><td>${esc(r.outcome||"")}${r.full_context?" · full-ctx":""}</td><td>${esc(r.model||"")}</td><td>${r.aggregate_gn!=null?Number(r.aggregate_gn).toLocaleString():"-"}</td><td>${r.voucher_delta_own!=null?Number(r.voucher_delta_own).toFixed(4):(r.aggregate_gn!=null?(Number(r.aggregate_gn)*2e-8).toFixed(4):"-")}</td><td><code>${esc((r.miner||"").slice(0,10))}</code></td><td>${esc(r.escrow??"")}</td><td>${esc(r.fee_estimate??"")}</td><td>${esc(r.path||"")}${r.turns?` · ${esc(r.verified_turns??"?")}/${esc(r.turns)} turns ctx ${esc(r.context_tokens??"-")} Gn/turn ${r.gn_per_turn!=null?Math.round(r.gn_per_turn).toLocaleString():"-"}`:""}</td></tr>`).join("")||"<tr><td colspan=8>No session records yet</td></tr>"}</table>
   <p class="muted">Last session miner <code>${esc(ls.miner||"-")}</code> · model ${esc(ls.model||"-")} · escrow ${esc(ls.escrow_flop??"-")} · cooperative ${esc(ls.cooperative??"-")}</p></div>
   <div class="card section"><h2>Escrow sizing</h2><p><code>${esc(d.escrow_sizing_reason||"-")}</code></p>
   <table><tr><th>Voucher delta</th><th>Escrow</th><th>Ratio</th></tr>
