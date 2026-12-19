@@ -573,13 +573,20 @@ pub fn fee_loss_batch_full(
         && nonsettled_fee_today + collected_slots as f64 * fee
             >= budget.unwrap_or(f64::MAX)
 }
-/// Defer a reclaim submit only when balance is ample, multiplier
-/// high, and the oldest tracked channel is young (age known).
-/// Unknown age / low balance / dip => never defer (escrow needed).
-pub fn reclaim_defer(balance: Option<f64>, mult: Option<f64>, oldest_age_secs: Option<i64>) -> bool {
-    match (balance, mult, oldest_age_secs) {
-        (Some(b), Some(m), Some(age)) => {
-            b >= RECLAIM_DEFER_MIN_BALANCE && m > RECLAIM_DEFER_MULT && age <= RECLAIM_DEFER_MAX_AGE_SECS
+/// Defer reclaim submits only when balance is ample and the
+/// multiplier is high, while ANY tracked channel is young or of
+/// unknown age (19 Dec 2026 fix: the old oldest-channel rule let
+/// one >12h channel disable deferral for a young 1.15-escrow
+/// channel, which was then timeout-reclaimed at ~100x for a 1.356
+/// fee, net -0.206; unknown first_seen_utc likewise disabled it).
+/// Proceeds at <=70x, when balance <15 (escrow needed), or once
+/// every tracked channel is known to be >12h old.
+pub fn reclaim_defer(balance: Option<f64>, mult: Option<f64>, ages_secs: &[Option<i64>]) -> bool {
+    match (balance, mult) {
+        (Some(b), Some(m)) if b >= RECLAIM_DEFER_MIN_BALANCE && m > RECLAIM_DEFER_MULT => {
+            ages_secs
+                .iter()
+                .any(|age| age.map(|a| a <= RECLAIM_DEFER_MAX_AGE_SECS).unwrap_or(true))
         }
         _ => false,
     }
@@ -1478,12 +1485,16 @@ mod tests {
         assert!(!fee_loss_batch_full(5.5, 1, 0.35, raised), "5.85 < 6");
         assert!(fee_loss_batch_full(5.5, 2, 0.35, raised), "6.20 >= 6: blocked");
         assert!(!fee_loss_batch_full(99.0, 3, 0.35, None), "unknown budget never blocks slots");
-        assert!(reclaim_defer(Some(15.0), Some(71.0), Some(3600)));
-        assert!(!reclaim_defer(Some(14.9), Some(100.0), Some(3600)), "escrow needed");
-        assert!(!reclaim_defer(Some(50.0), Some(70.0), Some(3600)), "dip: submit");
-        assert!(!reclaim_defer(Some(50.0), Some(100.0), Some(12 * 3600 + 1)), "old channel");
-        assert!(!reclaim_defer(Some(50.0), Some(100.0), None), "unknown age never defers");
-        assert!(!reclaim_defer(None, Some(100.0), Some(1)));
+        assert!(reclaim_defer(Some(15.0), Some(71.0), &[Some(3600)]));
+        assert!(!reclaim_defer(Some(14.9), Some(100.0), &[Some(3600)]), "escrow needed");
+        assert!(!reclaim_defer(Some(50.0), Some(70.0), &[Some(3600)]), "dip: submit");
+        assert!(!reclaim_defer(Some(50.0), Some(100.0), &[Some(12 * 3600 + 1)]), "all channels old");
+        // 19 Dec regression: one old channel must not disable
+        // deferral for a young one; unknown age defers too.
+        assert!(reclaim_defer(Some(63.0), Some(100.0), &[Some(20 * 3600), Some(3600)]), "young channel among old");
+        assert!(reclaim_defer(Some(50.0), Some(100.0), &[None]), "unknown age defers at high mult");
+        assert!(!reclaim_defer(Some(50.0), Some(100.0), &[]), "no channels");
+        assert!(!reclaim_defer(None, Some(100.0), &[Some(1)]));
         assert!(miner_busy(Some(5), None, &g()));
         assert!(miner_busy(None, Some(10), &g()));
         assert!(!miner_busy(Some(4), Some(9), &g()));
