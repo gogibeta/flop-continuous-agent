@@ -185,7 +185,7 @@ let submitted = 0;
 // Fee guard (same 0.85 x free-balance cap as the timeout path, MISTAKES
 // #51): quote paymentInfo before ANY submit and refuse into a spike.
 // Returns the fee in FLOP, or null when the fee is too high to submit.
-async function feeOk(tx) {
+async function feeOk(tx, escrowFlop) {
   try {
     const { partialFee } = await tx.paymentInfo(pair);
     const feeFlop = Number(partialFee.toString()) / 1e18;
@@ -198,13 +198,16 @@ async function feeOk(tx) {
     // low-free wallet can pay to recover escrow >> fee (old
     // 0.85*free deadlocked it) but never >50% of recovered.
     // Unknown parked keeps the base budget.
+    // Per-channel economics (19 Dec 2026 fix): cumulative fees
+    // <= min(0.99*free, 0.5*THIS channel's chain escrow). The
+    // old aggregate-parked denominator (and the stale copy with
+    // no parked rule at all) let a 1.356 fee reclaim 1.15 escrow
+    // at 100x, net -0.206. Unknown escrow fails closed.
+    if (!Number.isFinite(escrowFlop) || escrowFlop <= 0) return null;
     const multNum = Number(mult);
-    const parkedKnown = known.reduce((t, e) => t + (typeof e === 'object' && Number(e.escrowFlop) > 0 ? Number(e.escrowFlop) : 0), 0);
-    const budget = parkedKnown > 0
-      ? Math.min(freeBal * 0.99, parkedKnown * 0.5)
-      : (freeBal >= 3
-        ? Math.min(freeBal * 0.85, Math.max(1.2, 0.015016 * (Number.isFinite(multNum) ? multNum : 0)))
-        : Math.min(1.0, freeBal * 0.85));
+    const budget = freeBal >= 3
+      ? Math.min(freeBal * 0.85, Math.max(1.2, 0.015016 * (Number.isFinite(multNum) ? multNum : 0)), escrowFlop * 0.5)
+      : Math.min(freeBal * 0.99, escrowFlop * 0.5);
     if (feesSpent + feeFlop > budget) return null;
     return feeFlop;
   } catch { return null; }
@@ -302,6 +305,7 @@ for (const entry of known) {
   try { ch = await api.query.computeChannel.channels(id); } catch (e) { logLine({ channel: id, action: 'skip', reason: 'chain query failed: ' + String(e).slice(0, 120) }); kept.push(entry); continue; }
   if (ch.isEmpty) { logLine({ channel: id, action: 'drop', reason: 'not a channel on-chain (stale id, e.g. a tx hash)' }); continue; }
   const j = ch.toJSON();
+  const escrowFlop = j.escrow != null ? Number(j.escrow) / 1e18 : null;
   // Enrich tracked entry from chain (escrow/deadline visibility).
   if (typeof entry === 'object') {
     if (j.escrow != null) entry.escrowFlop = Number(j.escrow) / 1e18;
@@ -317,7 +321,7 @@ for (const entry of known) {
   const st = j.state || {};
   if (st.closed !== undefined) { logLine({ channel: id, action: 'drop', reason: 'channel closed' }); continue; }
   const stateLabel = st.pendingAck !== undefined ? 'pendingAck'
-    : ((st.challengeEnd ?? (st.challenging && st.challenging.challengeEnd) ?? (st.finalizing && st.finalizing.challengeEnd)) != null ? 'settling'
+    : ((st.challengeEnd ?? (st.settling && st.settling.challengeEnd) ?? (st.challenging && st.challenging.challengeEnd) ?? (st.finalizing && st.finalizing.challengeEnd)) != null ? 'settling'
     : (st.open !== undefined ? 'open' : 'unknown'));
   const gateWhy = errorGate(id, stateLabel);
   if (gateWhy) { logLine({ channel: id, action: 'skip', reason: gateWhy }); console.log(`reclaim: skip ${id} ${gateWhy}`); kept.push(entry); continue; }
@@ -327,19 +331,19 @@ for (const entry of known) {
     if (!LIVE || submitted >= MAX_PER_RUN) { logLine({ channel: id, action: 'would-expireForceOpen', reason: `ackDeadline ${dl} passed, head ${head}` }); kept.push(entry); continue; }
     try {
       const tx = api.tx.computeChannel.expireForceOpen(id);
-      const feeFlop = await feeOk(tx);
+      const feeFlop = await feeOk(tx, escrowFlop);
       if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: expireForceOpen fee outside relief budget (min(0.99xfree, 0.5xparked))' }); kept.push(entry); continue; }
       if (!await submitReclaim(tx, id, 'expireForceOpen', feeFlop, stateLabel)) kept.push(entry);
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'expireForceOpen failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
     continue;
   }
-  const chalEnd = st.challengeEnd || (st.challenging && st.challenging.challengeEnd) || (st.finalizing && st.finalizing.challengeEnd);
+  const chalEnd = st.challengeEnd || (st.settling && st.settling.challengeEnd) || (st.challenging && st.challenging.challengeEnd) || (st.finalizing && st.finalizing.challengeEnd); // 19 Dec: settling state was unrecognized, finalize never fired
   if (chalEnd !== undefined && chalEnd !== null) {
     if (head < chalEnd) { logLine({ channel: id, action: 'skip', reason: `challenge window until ${chalEnd}, head ${head}` }); kept.push(entry); continue; }
     if (!LIVE || submitted >= MAX_PER_RUN) { logLine({ channel: id, action: 'would-finalize', reason: `challenge ended ${chalEnd}, head ${head}` }); kept.push(entry); continue; }
     try {
       const tx = api.tx.computeChannel.finalize(id);
-      const feeFlop = await feeOk(tx);
+      const feeFlop = await feeOk(tx, escrowFlop);
       if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: finalize fee outside relief budget (min(0.99xfree, 0.5xparked))' }); kept.push(entry); continue; }
       if (!await submitReclaim(tx, id, 'finalize', feeFlop, stateLabel)) kept.push(entry);
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'finalize failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
@@ -352,7 +356,7 @@ for (const entry of known) {
   if (!LIVE) { logLine({ channel: id, action: 'would-timeout', reason: `Open past ${timeoutAt}, head ${head}, dry-run only` }); kept.push(entry); continue; }
   try {
     const tx = api.tx.computeChannel.timeout(id);
-    const feeFlop = await feeOk(tx);
+    const feeFlop = await feeOk(tx, escrowFlop);
     if (feeFlop === null) {
       logLine({ channel: id, action: 'skip', reason: `waiting for fee dip or balance unknown: cumulative reclaim fee budget (relief min(0.99xfree,0.5xparked) when parked known; base budget otherwise) free=${freeBal ?? 'unknown'} multiplier=${mult}x` });
       kept.push(entry); continue;
