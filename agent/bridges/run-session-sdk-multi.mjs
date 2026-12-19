@@ -142,7 +142,11 @@ const escrowFlop = Number(env.MAX_FLOP);
 if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
   fail(`escrow ${env.MAX_FLOP} outside 0.5-${escrowCap} (cap <=27 funded / <=2.5 friends, wrapper-enforced)`);
 }
-if (feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
+// Tariff-escrow exemption (#99, user-approved 19 Dec): full-context
+// shape escrow is tariff-sized, fee ratio does not apply when
+// escrow >= max(0.5, targetGn*2e-8*1.1). Rust enforces live_min.
+const tariffExempt = contextReset && escrowFlop >= Math.max(0.5, targetGn * 2e-8 * 1.1);
+if (!tariffExempt && feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
 if (turns >= 17 && !(escrowFlop >= 1.0 && escrowFlop <= 2.5)) {
   fail(`long multi-turn (turns>=17) escrow must be 1.0-2.5, got ${env.MAX_FLOP}`);
 }
@@ -350,7 +354,7 @@ try {
   // or fee_max while still under the mult ceiling. Refuse
   // pre-open (attempt refunded). Fee ~= 0.0118 x multiplier.
   const liveFee = 0.0118 * (Number(multRaw) / 1e18);
-  if (liveFee > feeMax + 0.02 || liveFee > 0.5 * escrowFlop + 0.02) {
+  if (liveFee > feeMax + 0.02 || (!tariffExempt && liveFee > 0.5 * escrowFlop + 0.02)) {
     fail(`fee ceiling: live fee ~${liveFee.toFixed(4)} exceeds fee_max ${feeMax} or 50% of escrow ${escrowFlop} at ${(Number(multRaw) / 1e18).toFixed(2)}x — refusing pre-open`, 75);
   }
   console.error(`sdk multi bridge: chain fee multiplier ${(Number(multRaw) / 1e18).toFixed(2)}x within ${sdkMaxMult}x ceiling; opening via=offer turns=${turns} escrow=${env.MAX_FLOP}`);
