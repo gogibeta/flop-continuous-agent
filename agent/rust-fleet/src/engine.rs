@@ -1850,8 +1850,15 @@ impl Engine {
     /// step the ladder up on a shape that was never tested.
     /// Latency/settleable projection may still reduce effective
     /// turns for a concrete miner; the clean bar is vs effective.
-    fn auto_offer_gate(&self, ctx: &SpendCtx, offer_max_turns: i64, live_dur: i64) -> Option<String> {
+    fn auto_offer_gate(&self, ctx: &SpendCtx, offer_max_turns: i64, live_dur: i64, model: &str) -> Option<String> {
         if ctx.auto_rung.is_none() { return None; }
+        // Full-context dossier is ~38k tokens: 32B context limit
+        // is 16384, so rung0/1 can only run on 14B (40960).
+        // Live proof attempt 19 Dec picked 32B and bridge
+        // rejected HISTORY_TOKENS=12000 vs dossier (MISTAKES #100).
+        if ctx.full_context && model.to_lowercase().contains("32b") {
+            return Some(format!("full-context dossier needs 14B 40k context, model {} is 32B", model));
+        }
         if live_dur < ctx.duration_wanted {
             return Some(format!("offer duration {} < rung duration {}", live_dur, ctx.duration_wanted));
         }
@@ -1958,7 +1965,7 @@ impl Engine {
                 st.log("INFO", &format!("spend: catalog miner {} skipped — live_min={} above escrow cap {:.6}, no attempt burned", miner, live_min, escrow), ctx.now);
                 continue;
             }
-            if let Some(why) = self.auto_offer_gate(ctx, offer_max_turns, live_dur) {
+            if let Some(why) = self.auto_offer_gate(ctx, offer_max_turns, live_dur, "qwen/qwen3-14b") {
                 st.log("INFO", &format!("spend: catalog miner {} auto gate skip: {}", miner, why), ctx.now);
                 continue;
             }
@@ -2252,7 +2259,7 @@ impl Engine {
                 st.log("INFO", &format!("spend: offer miner {} skipped — live_min={} above escrow cap {:.6}, no attempt burned", cand.miner, live_min, escrow), ctx.now);
                 continue;
             }
-            if let Some(why) = self.auto_offer_gate(ctx, offer_max_turns, live_dur) {
+            if let Some(why) = self.auto_offer_gate(ctx, offer_max_turns, live_dur, &cand.model_slug) {
                 st.log("INFO", &format!("spend: offer miner {} auto gate skip: {}", cand.miner, why), ctx.now);
                 continue;
             }
