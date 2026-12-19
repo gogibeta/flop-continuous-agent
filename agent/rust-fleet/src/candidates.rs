@@ -43,8 +43,39 @@ pub struct Candidate {
     /// cap>=1000 settles ~91% vs ~41% below). None = unknown:
     /// long mode deprioritises but does not gate on missing data.
     pub cap_gflops: Option<f64>,
+    /// Mailbox reliability extras (live-verified 19 Dec 2026):
+    /// offer opens that failed, voided + force-open-expired
+    /// channels, upheld fraud. Lifetime settle_rate alone
+    /// (settled/(settled+timeout)) ranked miners with hundreds
+    /// of failed opens as equals; composite score below uses
+    /// these. All zero when source carries no reliability.
+    pub offer_open_failed: f64,
+    pub voided_count: f64,
+    pub force_expired: f64,
+    pub fraud_upheld: f64,
 }
 impl Candidate {
+    /// Composite reliability: settled over all finished/failed
+    /// attempts. Offer-open failures are weak-unattributed
+    /// (mailbox evidence field), so weighted 0.25; timeouts,
+    /// voided and force-expired count full. None = no data
+    /// (fail-open: sorts as 0, never gated on missing data).
+    /// 19 Dec sample of 300 mailbox offers: lifetime rate
+    /// median 0.487 vs composite median ~0.38 — ranking only,
+    /// no hard threshold, so a flaky/absent field cannot
+    /// block all sessions (#94 lesson).
+    pub fn reliability_score(&self) -> Option<f64> {
+        let denom = self.settled_count
+            + self.timeout_count
+            + self.voided_count
+            + self.force_expired
+            + 0.25 * self.offer_open_failed;
+        if denom > 0.0 {
+            Some((self.settled_count + 1.0) / (denom + 2.0)) // Laplace-smoothed (#99)
+        } else {
+            None
+        }
+    }
     pub fn is_14b(&self) -> bool {
         self.model_slug.to_lowercase().contains("14b")
     }
@@ -279,6 +310,10 @@ pub fn merge_candidates(
             waiting: busy_of(o, &WAITING_KEYS).or_else(|| busy_of(i, &WAITING_KEYS)),
             paid_per_gn: miner_paid_per_gn.get(&miner).copied(),
             cap_gflops: cap_of(o).or_else(|| cap_of(i)).or_else(|| miner_cap_gflops.get(&miner).copied()),
+            offer_open_failed: 0.0,
+            voided_count: 0.0,
+            force_expired: 0.0,
+            fraud_upheld: 0.0,
         };
         if cand.min_escrow <= 0.0 || cand.min_escrow > cap || cand.max_duration < 600 {
             // Master drops on snapshot terms before enrich; mailbox terms
@@ -392,6 +427,16 @@ pub fn merge_candidates(
                 cand.mailbox_present = true;
                 cand.settled_count = settled;
                 cand.timeout_count = timeout;
+                cand.offer_open_failed = rel
+                    .get("offerOpenFailedCount")
+                    .and_then(json_f64)
+                    .unwrap_or(0.0);
+                cand.voided_count = rel.get("voidedCount").and_then(json_f64).unwrap_or(0.0);
+                cand.force_expired = rel
+                    .get("forceOpenExpiredCount")
+                    .and_then(json_f64)
+                    .unwrap_or(0.0);
+                cand.fraud_upheld = rel.get("fraudUpheld").and_then(json_f64).unwrap_or(0.0);
                 cand.settle_rate = if settled + timeout > 0.0 {
                     Some(settled / (settled + timeout))
                 } else {
@@ -481,6 +526,9 @@ pub fn candidate_gate(c: &Candidate, cap: f64) -> Result<(), &'static str> {
     if c.blacklisted {
         return Err("blacklisted (facts)");
     }
+    if c.fraud_upheld > 0.0 {
+        return Err("fraud upheld (facts)");
+    }
     if c.active == Some(false) {
         return Err("inactive (facts)");
     }
@@ -533,9 +581,9 @@ pub fn sort_funded(cands: &mut [Candidate], now: i64) {
             .then(model_tier(a, now).cmp(&model_tier(b, now)))
             .then(recent_fresh(b, now).cmp(&recent_fresh(a, now)))
             .then(
-                b.settle_rate
+                b.reliability_score()
                     .unwrap_or(0.0)
-                    .partial_cmp(&a.settle_rate.unwrap_or(0.0))
+                    .partial_cmp(&a.reliability_score().unwrap_or(0.0))
                     .unwrap_or(std::cmp::Ordering::Equal),
             )
             .then(
@@ -574,9 +622,9 @@ pub fn sort_low(cands: &mut [Candidate], now: i64) {
             .then(b.is_14b().cmp(&a.is_14b()))
             .then(recent_fresh(b, now).cmp(&recent_fresh(a, now)))
             .then(
-                b.settle_rate
+                b.reliability_score()
                     .unwrap_or(0.0)
-                    .partial_cmp(&a.settle_rate.unwrap_or(0.0))
+                    .partial_cmp(&a.reliability_score().unwrap_or(0.0))
                     .unwrap_or(std::cmp::Ordering::Equal),
             )
             .then(b.max_duration.cmp(&a.max_duration))
@@ -640,9 +688,9 @@ pub fn sort_low_offer(cands: &mut [Candidate], now: i64) {
             .then(quality(a).cmp(&quality(b)))
             .then(model_rank(&a.model_slug).cmp(&model_rank(&b.model_slug)))
             .then(
-                b.settle_rate
+                b.reliability_score()
                     .unwrap_or(0.0)
-                    .partial_cmp(&a.settle_rate.unwrap_or(0.0))
+                    .partial_cmp(&a.reliability_score().unwrap_or(0.0))
                     .unwrap_or(std::cmp::Ordering::Equal),
             )
             .then(b.max_duration.cmp(&a.max_duration))
@@ -671,8 +719,9 @@ pub fn sort_long_offer(cands: &mut [Candidate], _now: i64) {
             .then(model_tier(a).cmp(&model_tier(b)))
             .then(cap_tier(a).cmp(&cap_tier(b)))
             .then((b.max_duration >= 3600).cmp(&(a.max_duration >= 3600)))
+            .then(recent_fresh(b, _now).cmp(&recent_fresh(a, _now)))
             .then((b.min_escrow <= 1.6).cmp(&(a.min_escrow <= 1.6)))
-            .then(b.settle_rate.unwrap_or(0.0).partial_cmp(&a.settle_rate.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal))
+            .then(b.reliability_score().unwrap_or(0.0).partial_cmp(&a.reliability_score().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal))
             .then(a.min_escrow.partial_cmp(&b.min_escrow).unwrap_or(std::cmp::Ordering::Equal))
             .then(b.max_duration.cmp(&a.max_duration))
     });
@@ -1126,5 +1175,38 @@ mod tests {
         assert_eq!(resolve_model_hash(&fm, &mb, "m14", "qwen/qwen3-14b"), "h14");
         assert_eq!(resolve_model_hash(&[], &mb, "mcheap", "qwen/qwen3-4b"), "h4");
         assert_eq!(resolve_model_hash(&fm, &mb, "absent", "qwen/qwen3-14b"), "");
+    }
+    #[test]
+    fn composite_reliability_and_fraud_gate() {
+        // #98: same lifetime settle rate, but one miner has
+        // hundreds of failed opens + voided channels — the
+        // composite score must rank it below the clean miner,
+        // and upheld fraud is a hard gate. Missing data = None
+        // (fail-open, never blocks all sessions).
+        let (mb, fm) = fixture();
+        let base = merge_candidates(&mb, &fm, None, None, 2.5, false);
+        let mut clean = base.iter().find(|c| c.miner == "m14").unwrap().clone();
+        clean.settled_count = 400.0;
+        clean.timeout_count = 400.0;
+        clean.offer_open_failed = 0.0;
+        clean.voided_count = 0.0;
+        clean.force_expired = 0.0;
+        let mut dirty = clean.clone();
+        dirty.miner = "mdirty".into();
+        dirty.offer_open_failed = 800.0;
+        dirty.voided_count = 100.0;
+        dirty.force_expired = 50.0;
+        assert!((clean.reliability_score().unwrap() - 0.5).abs() < 0.01);
+        assert!(dirty.reliability_score().unwrap() < 0.35);
+        let mut cands = vec![dirty.clone(), clean.clone()];
+        sort_long_offer(&mut cands, 1_765_000_000);
+        assert_eq!(cands[0].miner, "m14", "clean miner first in ladder sort");
+        dirty.fraud_upheld = 1.0;
+        assert_eq!(candidate_gate(&dirty, 2.5), Err("fraud upheld (facts)"));
+        let mut nodata = clean.clone();
+        nodata.settled_count = 0.0;
+        nodata.timeout_count = 0.0;
+        assert_eq!(nodata.reliability_score(), None);
+        assert!(candidate_gate(&nodata, 2.5).is_ok(), "no data never gates");
     }
 }
