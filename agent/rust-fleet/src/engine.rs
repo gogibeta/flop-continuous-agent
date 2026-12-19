@@ -83,6 +83,7 @@ pub struct SpendCtx {
     pub ema_latency_secs: f64, // persisted turn-latency EMA for turns_eff projection
     pub excluded_miners: BTreeSet<String>,
     pub excluded_domains: BTreeSet<String>, // parallel siblings: distinct endpoint domain too (#96)
+    pub full_context: bool, // #99 auto rung0/1 dossier shape
 }
 impl SpendCtx {
     /// Master per-path escrow target: funded = spend_target; low-balance
@@ -160,8 +161,14 @@ impl SpendCtx {
         sizing
     }
     pub fn affordable(&self, g: &crate::config::Guards, escrow: f64) -> bool {
-        !fee_too_high(g, escrow, Some(self.fee))
-            && spend_covered(g, Some(self.balance), escrow, self.fee, self.reserve, self.floor)
+        let tariff = if self.full_context {
+            Some(escalation::tariff_escrow_floor(self.target_gn, 0.0))
+        } else {
+            None
+        };
+        let floor = if self.full_context { self.floor.min(0.5) } else { self.floor };
+        !fee_too_high_shape(g, escrow, Some(self.fee), tariff)
+            && spend_covered(g, Some(self.balance), escrow, self.fee, self.reserve, floor)
     }
 }
 
@@ -1588,6 +1595,7 @@ impl Engine {
             ema_latency_secs: esc_state.ema_latency_secs,
             excluded_miners: BTreeSet::new(),
             excluded_domains: BTreeSet::new(),
+            full_context: auto_rung.map(|r| escalation::rung(r).full_context).unwrap_or(false),
         };
         // High-mult probe budget (funded SDK): breakeven settle is
         // ~52% at 100x escrow5 vs ~26% at 42x, so above 85x only
@@ -1762,7 +1770,8 @@ impl Engine {
         }
     }
 
-    fn miner_blocked(&self, st: &AgentState, miner: &str, now: i64) -> bool {
+    fn miner_blocked(&self, st: &AgentState, miner: &str, now: i64) -> bool { self.miner_blocked_model(st, miner, "", now) }
+    fn miner_blocked_model(&self, st: &AgentState, miner: &str, model: &str, now: i64) -> bool {
         // miner_cooled_off: time-cooled OR blacklisted OR own-history
         // demoted (<50% settle after 2+ tries, 2h cool), all paths.
         let outcomes = st.miner_outcomes();
@@ -1770,6 +1779,8 @@ impl Engine {
             || miner_blacklisted(&self.cfg.guards, outcomes.get(miner), now)
             || miner_stage_blacklisted(outcomes.get(miner), now)
             || miner_demoted(outcomes.get(miner), now)
+            || miner_recent_hard_fail(outcomes.get(miner), now)
+            || (!model.is_empty() && miner_model_two_strikes(outcomes.get(&format!("{}|{}", model, miner)), now))
     }
     /// Flopscan miner gate with master cooldowns: hard skip cools
     /// 120m, soft skip (refunds/saturation/capacity) cools 10m.
@@ -1820,7 +1831,7 @@ impl Engine {
     fn ctx_escrow(&self, ctx: &SpendCtx, g: &crate::config::Guards, snapshot_min: f64, live_min: f64, model: &str, paid_per_gn: Option<f64>) -> (f64, EscrowSizing) {
         let sizing = ctx.escrow_sizing(g, snapshot_min, live_min, model, paid_per_gn);
         let escrow = if ctx.auto_rung.is_some() {
-            escalation::escrow_for(ctx.target_gn, ctx.fee, live_min, g.escrow_cap)
+            escalation::escrow_for_shape(ctx.target_gn, ctx.fee, live_min, g.escrow_cap, ctx.full_context)
         } else if is_long_turns(ctx.turns) {
             long_escrow_for(ctx.turns, ctx.sdk_path, ctx.balance, ctx.fee, ctx.reserve, live_min)
         } else {
@@ -1981,7 +1992,11 @@ impl Engine {
             if !fallback_reason.is_empty() {
                 st.log("INFO", &format!("spend: catalog miner {} single-turn fallback reason={} wanted_turns={} offer_max_turns={} duration={}", miner, fallback_reason, ctx.turns, offer_max_turns, duration), ctx.now);
             }
-            let prompts = prompt_pool::session_prompts(ctx.prompt_idx, turns_eff, st.cfg.num as usize, ctx.attempts as usize);
+            let prompts = if ctx.full_context {
+                prompt_pool::full_context_prompts(ctx.prompt_idx, turns_eff, st.cfg.num as usize, ctx.attempts as usize)
+            } else {
+                prompt_pool::session_prompts(ctx.prompt_idx, turns_eff, st.cfg.num as usize, ctx.attempts as usize)
+            };
             let req = SessionRequest {
                 label: "catalog-14b".into(),
                 miner: miner.clone(),
@@ -2004,6 +2019,9 @@ impl Engine {
                 cap_gflops: choice.cap_gflops,
                 target_gn: ctx.target_gn,
                 rung: ctx.auto_rung,
+                reliability_score: None,
+                full_context: ctx.full_context,
+                max_tokens: if ctx.full_context { 256 } else { 1536 },
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
@@ -2074,7 +2092,7 @@ impl Engine {
             );
             return None;
         }
-        if ctx.excluded_miners.contains(&pick.miner) || ctx.excluded_domains.contains(&endpoint_domain(&pick.endpoint)) || self.miner_blocked(st, &pick.miner, ctx.now) {
+        if ctx.excluded_miners.contains(&pick.miner) || ctx.excluded_domains.contains(&endpoint_domain(&pick.endpoint)) || self.miner_blocked_model(st, &pick.miner, &pick.model, ctx.now) {
             st.log("INFO", &format!("spend: live-pick miner {} cooled/blacklisted — offer path", pick.miner), ctx.now);
             return None;
         }
@@ -2124,6 +2142,9 @@ impl Engine {
             cap_gflops: None,
             target_gn: 0.0,
             rung: None,
+            reliability_score: None,
+            full_context: false,
+            max_tokens: 1536,
         };
         let d = self.prepare_session(st, ctx, req);
         if d.is_none() {
@@ -2167,7 +2188,7 @@ impl Engine {
                 }
                 continue;
             }
-            if ctx.excluded_miners.contains(&cand.miner) || ctx.excluded_domains.contains(&endpoint_domain(&cand.endpoint)) || self.miner_blocked(st, &cand.miner, ctx.now) {
+            if ctx.excluded_miners.contains(&cand.miner) || ctx.excluded_domains.contains(&endpoint_domain(&cand.endpoint)) || self.miner_blocked_model(st, &cand.miner, &cand.model_slug, ctx.now) {
                 continue;
             }
             if self.registry.in_use_by_other(&cand.miner, &st.cfg.address, ctx.now) {
@@ -2273,7 +2294,11 @@ impl Engine {
             } else if turns_eff < ctx.turns {
                 st.log("INFO", &format!("spend: offer miner {} multi-turn scaled wanted={} effective={} offer_max_turns={} duration={}", cand.miner, ctx.turns, turns_eff, offer_max_turns, duration), ctx.now);
             }
-            let prompts = prompt_pool::session_prompts(ctx.prompt_idx, turns_eff, st.cfg.num as usize, ctx.attempts as usize);
+            let prompts = if ctx.full_context {
+                prompt_pool::full_context_prompts(ctx.prompt_idx, turns_eff, st.cfg.num as usize, ctx.attempts as usize)
+            } else {
+                prompt_pool::session_prompts(ctx.prompt_idx, turns_eff, st.cfg.num as usize, ctx.attempts as usize)
+            };
             let req = SessionRequest {
                 label: "signed-offer".into(),
                 miner: cand.miner.clone(),
@@ -2296,6 +2321,9 @@ impl Engine {
                 cap_gflops: cand.cap_gflops,
                 target_gn: ctx.target_gn,
                 rung: ctx.auto_rung,
+                reliability_score: cand.reliability_score(),
+                full_context: ctx.full_context,
+                max_tokens: if ctx.full_context { 256 } else { 1536 },
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
@@ -2340,6 +2368,21 @@ impl Engine {
                         "spend: capacity re-read abort miner {} ({}) session_rate={:.0} zero_share={:.2} open={} paid2h={:.2} — no attempt counted",
                         req.miner, why, cap_read.session_cap_rate, cap_read.zero_cap_share,
                         cap_read.open_count, cap_read.paid_share_2h), now);
+                    st.cool_miner(&req.miner, 10.0, now);
+                    self.registry.release(&req.miner, &st.cfg.address, now);
+                    return None;
+                }
+                // #99 duration fit: need=ceil(target/rate) must
+                // be <=60% of channel; fail-open unknown rate.
+                let need = capacity_need_secs(req.target_gn, cap_read.session_cap_rate);
+                let free_cap = cap_read.miner_cap - cap_read.committed * cap_read.session_cap_rate;
+                st.log("INFO", &format!(
+                    "spend: capacity fit miner {} need_secs={:?} duration={} rate={:.0} free_cap={:.0} target_gn={:.0}",
+                    req.miner, need, req.duration, cap_read.session_cap_rate, free_cap, req.target_gn), now);
+                if !capacity_fit_ok(req.target_gn, cap_read.session_cap_rate, req.duration as i64) {
+                    st.log("INFO", &format!(
+                        "spend: capacity fit abort miner {} need={:.0}s > 60% of {}s — no attempt counted",
+                        req.miner, need.unwrap_or(0.0), req.duration), now);
                     st.cool_miner(&req.miner, 10.0, now);
                     self.registry.release(&req.miner, &st.cfg.address, now);
                     return None;
@@ -2410,7 +2453,7 @@ impl Engine {
             match &recheck {
                 None => true,
                 Some(r) => {
-                    fee_too_high(g, req.escrow, Some(r.fee))
+                    fee_too_high_shape(g, req.escrow, Some(r.fee), if req.full_context { Some(escalation::tariff_escrow_floor(req.target_gn, 0.0)) } else { None })
                         || ceiling_refuse_path(g, mult_now, ctx.sdk_path)
                         || ctx.balance - req.escrow - r.fee
                             < funded_reserve(g, ctx.balance, mult_now).max(recheck_reserve)
@@ -2587,12 +2630,13 @@ impl Engine {
         }
         env.insert("RPC".into(), req.rpc.clone());
         env.insert("MAX_DURATION".into(), req.duration.to_string());
-        env.insert("MAX_TOKENS".into(), g.max_tokens.to_string());
+        env.insert("MAX_TOKENS".into(), req.max_tokens.to_string());
+        env.insert("CONTEXT_RESET".into(), if req.full_context { "1".into() } else { "0".into() });
         env.insert("MINER".into(), req.miner.clone());
         env.insert("MODEL".into(), req.model.clone());
         env.insert("ENDPOINT".into(), req.endpoint.clone());
         env.insert("MAX_FLOP".into(), esc6(req.escrow));
-        env.insert("PROMPT".into(), req.prompt.clone());
+        env.insert("PROMPT".into(), if req.full_context { "full-context dossier via PROMPTS_FILE".into() } else { req.prompt.clone() });
         // Multi-turn env-only contract: TURNS/PROMPTS_JSON/
         // PROMPT_GEN/PROMPT_TOPIC never argv/command.txt.
         env.insert("TURNS".into(), req.turns.to_string());
@@ -2607,7 +2651,7 @@ impl Engine {
             // Parallel batch: pool prompts only. Prompt-gen
             // initial (up to 60s) delayed opens inside the wallet
             // lock and herded the free API (#96).
-            env.insert("PROMPT_GEN".into(), if batch_size > 1 { "0".into() } else { "1".into() });
+            env.insert("PROMPT_GEN".into(), if batch_size > 1 || req.full_context { "0".into() } else { "1".into() }); // full-context dossier pre-generated, prompt-gen never delays offer race (#99)
             env.insert("PROMPT_TOPIC".into(), prompt_pool::PROMPT_TOPICS[req.prompt_idx % prompt_pool::PROMPT_TOPICS.len()].to_string());
         }
         env.insert("SESSION_ATTEMPT_ID".into(), attempt_id.clone());
@@ -2811,6 +2855,7 @@ impl Engine {
         } else { match outcome {
             Outcome::Settled => {
                 st.record_miner_outcome(&req.miner, true, now2);
+                st.record_miner_outcome(&format!("{}|{}", req.model, req.miner), true, now2);
                 st.note_outcome(g, outcome, now2, true);
             }
             Outcome::Failed => {
@@ -2822,6 +2867,7 @@ impl Engine {
                 // blacklist failure for slowness; never-ack counts.
                 if counts_toward_blacklist(now2 - now, ec) {
                     st.record_miner_outcome_stage(&req.miner, false, stage, now2);
+                    st.record_miner_outcome_stage(&format!("{}|{}", req.model, req.miner), false, stage, now2);
                 }
                 st.note_outcome(g, outcome, now2, false);
                 if is_never_ack_error(ec) {
@@ -2877,6 +2923,7 @@ impl Engine {
                     last.get("channel").and_then(|v| v.as_str()).unwrap_or(""));
                 if counts_toward_blacklist(now2 - now, ec) {
                     st.record_miner_outcome_stage(&req.miner, false, stage, now2);
+                    st.record_miner_outcome_stage(&format!("{}|{}", req.model, req.miner), false, stage, now2);
                 }
                 st.note_outcome(g, outcome, now2, false);
                 if is_never_ack_error(ec) {
@@ -2995,6 +3042,15 @@ impl Engine {
             "ladder_action": ladder_action,
             "cap_gflops": req.cap_gflops,
             "per_turn_latency_ms": last.get("per_turn_latency_ms").cloned().unwrap_or(json!(null)),
+            // #98 token-sizing evidence: bridge emits these, the
+            // record dropped them, so MAX_TOKENS could not be
+            // judged from records (keep 1536 until measured).
+            "max_tokens": req.max_tokens,
+            "full_context": req.full_context,
+            "prompt_tokens_est": req.prompts.iter().map(|p| p.len() / 4).collect::<Vec<_>>(),
+            "per_turn_completion_tokens": last.get("per_turn_completion_tokens").cloned().unwrap_or(json!(null)),
+            "finish_reason": last.get("finish_reason").cloned().unwrap_or(json!(null)),
+            "reliability_score": req.reliability_score,
             "avg_turn_latency_ms": last.get("avg_turn_latency_ms").cloned().unwrap_or(json!(null)),
             "gn_per_turn": match (last.get("aggregate_gn").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()),
                 last.get("verified_turns").and_then(|v| v.as_f64())) {
@@ -4234,15 +4290,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
+            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new(), full_context: false };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
+            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new(), full_context: false };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new() };
+            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new(), full_context: false };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides
