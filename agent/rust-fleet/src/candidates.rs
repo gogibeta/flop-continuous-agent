@@ -704,9 +704,27 @@ pub fn sort_low_offer(cands: &mut [Candidate], now: i64) {
 /// (engine gates known <1000 out of long entirely); then
 /// duration>=3600, minEscrow<=1.6, settle rate, escrow.
 pub fn sort_long_offer(cands: &mut [Candidate], _now: i64) {
+    sort_long_offer_fc(cands, _now, false)
+}
+/// #103 full-context big rungs: 14B first (32B context 16384
+/// cannot take the 39.8k dossier), duration>=3600 before
+/// reliability so the gated budget is spent on viable miners.
+fn rel_bucket(c: &Candidate) -> i64 {
+    match c.reliability_score() {
+        Some(r) if r >= 0.65 => 0,
+        Some(r) if r >= 0.55 => 1,
+        Some(_) => 2,
+        None => 3,
+    }
+}
+pub fn sort_long_offer_fc(cands: &mut [Candidate], _now: i64, full_context: bool) {
     // #93: passing 32B first (2.42x Gn/token), then 14B, then
     // unproven 32B, then other — same gate as funded sort.
-    let model_tier = |c: &Candidate| -> i64 { model_tier(c, _now) };
+    let model_tier = |c: &Candidate| -> i64 {
+        if full_context {
+            if c.is_14b() { 0 } else if is_32b(c) { 2 } else { 3 }
+        } else { model_tier(c, _now) }
+    };
     let cap_tier = |c: &Candidate| -> i64 {
         match c.cap_gflops {
             Some(v) if v >= 1000.0 => 0,
@@ -717,12 +735,17 @@ pub fn sort_long_offer(cands: &mut [Candidate], _now: i64) {
     cands.sort_by(|a, b| {
         b.mailbox_present.cmp(&a.mailbox_present)
             .then(model_tier(a).cmp(&model_tier(b)))
-            .then(cap_tier(a).cmp(&cap_tier(b)))
             .then((b.max_duration >= 3600).cmp(&(a.max_duration >= 3600)))
+            .then(cap_tier(a).cmp(&cap_tier(b)))
             .then(recent_fresh(b, _now).cmp(&recent_fresh(a, _now)))
             .then((b.min_escrow <= 1.6).cmp(&(a.min_escrow <= 1.6)))
-            .then(b.reliability_score().unwrap_or(0.0).partial_cmp(&a.reliability_score().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal))
+            // atoms_res 19 Dec (escrow buys no vouchers): inside
+            // a proven reliability bucket, cheapest min-escrow
+            // wins — raw reliability ordering paid 1.15-1.25
+            // escrow for work a 0.5-escrow proven miner settles.
+            .then(rel_bucket(a).cmp(&rel_bucket(b)))
             .then(a.min_escrow.partial_cmp(&b.min_escrow).unwrap_or(std::cmp::Ordering::Equal))
+            .then(b.reliability_score().unwrap_or(0.0).partial_cmp(&a.reliability_score().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal))
             .then(b.max_duration.cmp(&a.max_duration))
     });
 }

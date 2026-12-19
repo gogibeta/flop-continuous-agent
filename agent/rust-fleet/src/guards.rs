@@ -35,9 +35,13 @@ pub fn fee_too_high_shape(g: &Guards, escrow: f64, fee: Option<f64>, tariff_floo
         }
     }
 }
-/// Pre-open duration fit (#99): seconds the pallet cap rate
-/// needs to make target Gn settleable; fit = need <= 60% of
-/// channel duration. None when rate unknown (fail-open).
+/// Pre-open duration fit (#99, relaxed #103): seconds the
+/// pallet cap rate needs to make target Gn settleable; fit =
+/// need <= 75% of channel duration, matching the bridge
+/// settleable ceiling cap_rate*(duration-900) at 3600s
+/// (2700/3600). The old 60% rejected the proven proof miner
+/// (cap 5632) for a 15M target it can actually settle.
+/// None when rate unknown (fail-open).
 pub fn capacity_need_secs(target_gn: f64, session_cap_rate: f64) -> Option<f64> {
     if target_gn > 0.0 && session_cap_rate > 0.0 {
         Some((target_gn / session_cap_rate).ceil())
@@ -47,7 +51,7 @@ pub fn capacity_need_secs(target_gn: f64, session_cap_rate: f64) -> Option<f64> 
 }
 pub fn capacity_fit_ok(target_gn: f64, session_cap_rate: f64, duration_secs: i64) -> bool {
     match capacity_need_secs(target_gn, session_cap_rate) {
-        Some(need) => need <= 0.6 * duration_secs as f64,
+        Some(need) => need <= 0.75 * duration_secs as f64,
         None => true,
     }
 }
@@ -986,6 +990,12 @@ pub fn capacity_blocked(c: &Capacity, calibration_present: bool) -> Option<&'sta
 pub fn gn_per_turn_est(model_slug: &str, context_tokens: usize) -> f64 {
     let params = model_params_b(model_slug).unwrap_or(14.0);
     let factor = if params >= 30.0 { 2.42 } else { params / 14.0 };
+    // #103: full-context 14B measured 1.245M Gn/turn @37.8k
+    // prompt (19 Dec proof), ~1.31M @39.8k; the linear formula
+    // gave 750k and over-admitted turns vs the cap ceiling.
+    if params < 30.0 && context_tokens >= 36_000 {
+        return 1_300_000.0 * (params / 14.0);
+    }
     300_000.0 * factor * (context_tokens as f64 / 16_000.0).max(0.5)
 }
 /// Settle-rate-aware turn cap (Kriptolia pallet cap, #93):
