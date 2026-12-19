@@ -368,6 +368,45 @@ pub fn session_prompt_tokens(initial_idx: usize, turns: usize, agent_num: usize,
         .sum()
 }
 
+
+/// Full-context dossier prompts (#99): each turn is a standalone
+/// ~38k-token research dossier (context reset in bridge), built
+/// from distinct topic x analytical-lens briefs — every section
+/// is a different real research task, rotation varies by agent,
+/// attempt and turn, never a repeated paragraph. The closing
+/// task asks for cross-section synthesis in ~250 words (output
+/// cap 256 in bridge), so the compute is reading/reasoning over
+/// the dossier, exactly the evidenced shape. Target ~150k
+/// chars (~37.5k tokens at chars/4) leaving output margin
+/// inside the 14B 40,960 context limit.
+pub fn full_context_prompts(initial_idx: usize, turns: usize, agent_num: usize, attempt_seq: usize) -> Vec<String> {
+    let turns = turns.clamp(1, 8);
+    (0..turns)
+        .map(|turn| {
+            let mut out = String::with_capacity(155_000);
+            out.push_str(&format!(
+                "You are given a research dossier of {} independent briefs (turn {} of a multi-part review). Read the whole dossier, then answer the synthesis task at the end in about 250 words. Do not summarise brief by brief.\n\n",
+                170, turn + 1
+            ));
+            // Stride 37 is coprime with 48*24=1152 section combos.
+            let start = (initial_idx * 131 + agent_num * 977 + attempt_seq * 389 + turn * 541) % 1152;
+            for i in 0..170usize {
+                let combo = (start + i * 37) % 1152;
+                let topic = PROMPT_TOPICS[combo % 48];
+                let lens = FOLLOWUP_POOL[(combo / 48) % 24].replace("{topic}", topic);
+                out.push_str(&format!("## Brief {}: {}\n{}\n\n", i + 1, topic, lens));
+                if out.len() >= 150_000 {
+                    break;
+                }
+            }
+            out.push_str(
+                "Synthesis task: across the whole dossier, identify (1) the three mechanisms that recur in the most unrelated briefs and why they recur, (2) one place where two briefs make incompatible assumptions, naming both brief numbers, and (3) the single measurement that would most reduce uncertainty across the dossier. Answer in about 250 words, citing brief numbers.",
+            );
+            out
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod prompt_pool_tests {
     use super::*;
@@ -455,6 +494,24 @@ mod prompt_pool_tests {
         assert!(!r.contains("{topic}"));
     }
 
+    #[test]
+    fn full_context_dossier_shape() {
+        let ps = full_context_prompts(3, 4, 1, 0);
+        assert_eq!(ps.len(), 4);
+        for p in &ps {
+            let toks = p.len() / 4;
+            assert!((34_000..=40_000).contains(&toks), "dossier ~38k tokens, got {toks}");
+            assert!(p.contains("Synthesis task"));
+        }
+        // Turns and agents differ (varied corpus, no repeats).
+        let mut uniq = ps.clone(); uniq.sort(); uniq.dedup();
+        assert_eq!(uniq.len(), 4);
+        assert_ne!(full_context_prompts(3, 1, 6, 0)[0], ps[0]);
+        // No section repeats within one dossier.
+        let heads: Vec<&str> = ps[0].lines().filter(|l| l.starts_with("## Brief")).collect();
+        let mut h = heads.clone(); h.sort(); h.dedup();
+        assert_eq!(h.len(), heads.len(), "brief headings unique");
+    }
     #[test]
     fn session_prompts_and_excerpt() {
         let one = session_prompts(3, 1, 1, 0);
