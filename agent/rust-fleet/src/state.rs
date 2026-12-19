@@ -232,10 +232,92 @@ impl AgentState {
             self.del("faucet_blocked_until");
         }
     }
+    /// Fleet-shared miner outcomes (#98): one file at the fleet
+    /// root so a miner that just failed agent-06 is not picked
+    /// by agent-01 30 minutes later (live 19 Dec: same miner
+    /// Unknown for 06 at 00:14Z, picked by 01 at 00:44Z,
+    /// Unknown again; same domain failed 4x across agents).
+    /// Per-agent file is still written for rollback compat;
+    /// reads prefer the fleet file once it exists (it is the
+    /// superset — seeded from all sibling agent dirs on first
+    /// write). Corrupt/absent fleet file falls back per-agent,
+    /// never blocks selection.
+    fn fleet_outcomes_path(&self) -> Option<PathBuf> {
+        self.cfg
+            .base_dir
+            .parent()
+            .map(|r| r.join("flop-fleet-miner-outcomes.json"))
+    }
     pub fn miner_outcomes(&self) -> BTreeMap<String, MinerOutcome> {
+        if let Some(fp) = self.fleet_outcomes_path() {
+            if let Ok(text) = std::fs::read_to_string(&fp) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if v.is_object() {
+                        return crate::guards::parse_miner_outcomes(&v);
+                    }
+                }
+            }
+        }
         self.get_json("miner_outcomes.json")
             .map(|v| crate::guards::parse_miner_outcomes(&v))
             .unwrap_or_default()
+    }
+    fn seed_fleet_outcomes(&self) -> Value {
+        // Merge every sibling agent's per-agent outcomes once,
+        // so legacy own-history is not lost at cutover.
+        let mut merged = json!({});
+        if let Some(root) = self.cfg.base_dir.parent() {
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    if !name.starts_with("flop-agent") {
+                        continue;
+                    }
+                    let f = ent.path().join("state/miner_outcomes.json");
+                    if let Ok(text) = std::fs::read_to_string(&f) {
+                        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
+                            for (miner, e) in obj {
+                                let cur = merged
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .entry(miner)
+                                    .or_insert_with(|| json!({}));
+                                for k in [
+                                    "settled",
+                                    "failed",
+                                    "open_failed",
+                                    "turn_failed",
+                                    "settle_failed",
+                                ] {
+                                    let v = cur.get(k).and_then(|x| x.as_u64()).unwrap_or(0)
+                                        + e.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                                    cur[k] = json!(v);
+                                }
+                                // Latest outcome wins for last/last_utc/stage.
+                                let cur_t = cur
+                                    .get("last_utc")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let new_t = e
+                                    .get("last_utc")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if new_t >= cur_t {
+                                    for k in ["last", "last_utc", "last_stage", "last_fail_epoch"] {
+                                        if let Some(v) = e.get(k) {
+                                            cur[k] = v.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        merged
     }
     pub fn record_miner_outcome(&self, miner: &str, settled: bool, now: i64) {
         self.record_miner_outcome_stage(miner, settled, "", now);
@@ -243,31 +325,53 @@ impl AgentState {
     /// Stage-separated outcome (ugoz, #93): stage in
     /// {"open","turn","settle"} increments its own counter.
     pub fn record_miner_outcome_stage(&self, miner: &str, settled: bool, stage: &str, now: i64) {
+        let apply = |d: &mut Value| {
+            if !d.is_object() {
+                *d = json!({});
+            }
+            let e = d
+                .as_object_mut()
+                .unwrap()
+                .entry(miner.to_string())
+                .or_insert_with(|| json!({"settled":0,"failed":0}));
+            let key = if settled { "settled" } else { "failed" };
+            e[key] = json!(e.get(key).and_then(|v| v.as_u64()).unwrap_or(0) + 1);
+            if !settled && matches!(stage, "open" | "turn" | "settle") {
+                let sk = format!("{}_failed", stage);
+                let v = e.get(&sk).and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+                e[&sk] = json!(v);
+                e["last_stage"] = json!(stage);
+                e["last_fail_epoch"] = json!(now);
+            }
+            e["last"] = json!(key);
+            e["last_utc"] = json!(iso_utc(now));
+        };
         let _lock = FileLock::acquire(
             &self.p("miner_outcomes.lock"),
             Duration::from_secs(10),
             120,
         );
         let mut d = self.get_json("miner_outcomes.json").unwrap_or(json!({}));
-        if !d.is_object() {
-            d = json!({});
-        }
-        let e = d
-            .as_object_mut()
-            .unwrap()
-            .entry(miner.to_string())
-            .or_insert_with(|| json!({"settled":0,"failed":0}));
-        let key = if settled { "settled" } else { "failed" };
-        e[key] = json!(e.get(key).and_then(|v| v.as_u64()).unwrap_or(0) + 1);
-        if !settled && matches!(stage, "open" | "turn" | "settle") {
-            let sk = format!("{}_failed", stage);
-            let v = e.get(&sk).and_then(|v| v.as_u64()).unwrap_or(0) + 1;
-            e[&sk] = json!(v);
-            e["last_stage"] = json!(stage);
-        }
-        e["last"] = json!(key);
-        e["last_utc"] = json!(iso_utc(now));
+        apply(&mut d);
         self.put_json("miner_outcomes.json", &d);
+        // Fleet-shared copy (#98), own lock at fleet root.
+        if let Some(fp) = self.fleet_outcomes_path() {
+            let lock_path = PathBuf::from(format!("{}.lock", fp.display()));
+            let _flock = FileLock::acquire(&lock_path, Duration::from_secs(10), 120);
+            let pre_existed = fp.exists();
+            let mut fd = std::fs::read_to_string(&fp)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| self.seed_fleet_outcomes());
+            // Seeding already includes this agent's just-written
+            // per-agent record; only apply again when the fleet
+            // file pre-existed (seed path would double-count).
+            if pre_existed {
+                apply(&mut fd);
+            }
+            let _ = crate::util::atomic_write_str(&fp, &fd.to_string());
+        }
     }
     pub fn cooled_miners(&self) -> BTreeMap<String, f64> {
         self.get_json("cooled_miners.json")
