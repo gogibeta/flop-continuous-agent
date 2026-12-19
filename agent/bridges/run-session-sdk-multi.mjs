@@ -115,12 +115,16 @@ const expectedHistory = /32b/i.test(model)
   ? (turns >= 30 ? 24000 : turns >= 17 ? 16000 : 12000)
   : (turns >= 30 ? 36000 : turns >= 24 ? 32000 : turns >= 17 ? 24000 : 16000);
 const historyTokens = Number(env.HISTORY_TOKENS || expectedHistory);
-if (![12000,16000,24000,32000,36000].includes(historyTokens)) fail(`HISTORY_TOKENS must be a context band 12000/16000/24000/32000/36000, got ${env.HISTORY_TOKENS}`);
+if (![12000,16000,24000,32000,36000,40000].includes(historyTokens)) fail(`HISTORY_TOKENS must be a context band 12000/16000/24000/32000/36000/40000, got ${env.HISTORY_TOKENS}`);
 if (!Array.isArray(prompts) || prompts.length !== turns || prompts.some((p) => typeof p !== 'string' || !p.trim())) {
   fail(`PROMPTS_JSON must hold exactly ${turns} non-empty prompt strings`);
 }
-if (env.PROMPT && env.PROMPT !== prompts[0]) fail('PROMPT must equal PROMPTS_JSON[0]');
-if (!(maxTokens >= 1024 && maxTokens <= 1536)) fail(`MAX_TOKENS must be 1024-1536 per turn (hard guard), got ${maxTokens}`);
+if (env.CONTEXT_RESET !== '1' && env.PROMPT && env.PROMPT !== prompts[0]) fail('PROMPT must equal PROMPTS_JSON[0]'); // full-context prompt travels via PROMPTS_FILE only (env size limit)
+const contextReset = env.CONTEXT_RESET === '1';
+if (contextReset) {
+  if (![256,512].includes(maxTokens)) fail(`full-context MAX_TOKENS must be 256/512, got ${maxTokens}`);
+  if (historyTokens !== 40000) fail('full-context HISTORY_TOKENS must be 40000');
+} else if (!(maxTokens >= 1024 && maxTokens <= 1536)) fail(`MAX_TOKENS must be 1024-1536 per turn (hard guard), got ${maxTokens}`);
 // Long channel (turns>=17 or duration>1200) is 2400-3600s;
 // short multi stays 600-1200s.
 if (isLong) {
@@ -193,7 +197,7 @@ const indexerUrl = env.FLOP_INDEXER_URL || 'https://mailbox.testnet.flop.network
 // Placeholder/absent key = pool prompts, exactly as before.
 const promptGenRequested = env.PROMPT_GEN === '1';
 const promptGenKeyPresent = (!!env.HMS_API_KEY && !/^PLACE_YOUR/i.test(env.HMS_API_KEY.trim())) || (!!env.BITLLM_BASE_URL && !/PLACE_YOUR/i.test(env.BITLLM_BASE_URL));
-const promptGenEnabled = promptGenRequested && promptGenKeyPresent;
+const promptGenEnabled = env.CONTEXT_RESET !== '1' && promptGenRequested && promptGenKeyPresent;
 const promptTopic = env.PROMPT_TOPIC || '';
 const promptSources = prompts.map(() => 'fallback');
 const promptGenReasons = prompts.map(() => null);
@@ -686,6 +690,7 @@ try {
       // 24k/32k/36k. Trim oldest pairs, keep initial + recent:
       // retained context is re-read every turn, Gn/turn is the
       // regime-B lever (1.0-1.8M Gn/turn on 14B at 32-36k).
+      if (contextReset) messages.length = 0; // #99 dossier each turn, no retained history
       while (messages.length > 4 && messages.reduce((a, m) => a + m.content.length / 4, 0) > historyTokens) {
         messages.splice(1, 2);
       }
