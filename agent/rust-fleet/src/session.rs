@@ -31,6 +31,9 @@ pub struct SessionRequest {
     pub cap_gflops: Option<f64>, // miner capGflopsPerSec when known (long gate >=1000)
     pub target_gn: f64, // auto-ladder Gn target (bridge TARGET_GN early-close); 0 = none
     pub rung: Option<usize>, // auto-ladder rung this session tests; None = explicit/off/legacy
+    pub reliability_score: Option<f64>, // #98 composite mailbox reliability at pick time (record only)
+    pub full_context: bool, // #99 dossier shape: context reset, 256 output tokens, tariff escrow
+    pub max_tokens: u32, // per-shape output cap (256 full-context, else guard 1536)
 }
 
 /// Session-open mode per agent (15 Dec 2026): state/session_open_mode
