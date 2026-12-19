@@ -173,5 +173,5 @@ fn self_test_reports_auto_escalation_rung() {
     assert!(text.contains("escalation18dec: auto ladder"), "{}", text);
     assert!(text.contains("multi_turn_mode=Auto escalation rung=1"), "{}", text);
     assert!(text.contains("multi_turn_mode=Auto escalation rung=0"), "{}", text);
-    assert!(text.contains("target_gn=4000000"), "rung1 target: {}", text);
+    assert!(text.contains("target_gn=9375000"), "rung1 target: {}", text);
 }
