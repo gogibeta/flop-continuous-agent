@@ -113,7 +113,8 @@ WRAPPER_TIMEOUT_SECS="$TIMEOUT_SECS"; export WRAPPER_TIMEOUT_SECS
 # ~0.9 — long enough to earn on compute, short enough to settle.
 # 96 truncated replies to "length".
 # Hard guard: exactly 1536 tokens.
-MAX_TOKENS="1536"
+# #99 full-context shape: 256 output tokens, context reset.
+if [ "${CONTEXT_RESET:-0}" = "1" ]; then MAX_TOKENS="${MAX_TOKENS:-256}"; case "$MAX_TOKENS" in 256|512) ;; *) MAX_TOKENS=256;; esac; else MAX_TOKENS="1536"; fi
 DRY_RUN="${DRY_RUN:-0}"
 # Chain RPC for the CLI's channel open/settle reads. The network's own
 # wss://testnet.flop.network can 429 ("Too many connections") from a
@@ -246,7 +247,7 @@ if [ "$SESSION_OPEN_MODE" = "sdk" ]; then
         "FEE_ESTIMATE=$FEE_ESTIMATE" "FEE_MAX_FLOP=$FEE_MAX"
         "ESCROW_CAP_FLOP=$ESCROW_CAP_FLOP" "SDK_MAX_MULT=${SDK_MAX_MULT:-48}" "FUNDED_SDK=${FUNDED_SDK:-0}"
         "TURNS=$TURNS" "HISTORY_TOKENS=${HISTORY_TOKENS:-16000}"
-        "TARGET_GN=${TARGET_GN:-0}" "WRAPPER_TIMEOUT_SECS=$WRAPPER_TIMEOUT_SECS"
+        "TARGET_GN=${TARGET_GN:-0}" "WRAPPER_TIMEOUT_SECS=$WRAPPER_TIMEOUT_SECS" "CONTEXT_RESET=${CONTEXT_RESET:-0}"
     node "$SDK_BRIDGE"
   )
 else
