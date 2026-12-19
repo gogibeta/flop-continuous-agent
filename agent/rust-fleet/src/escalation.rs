@@ -31,6 +31,12 @@ pub struct Rung {
     pub ctx_32b: usize,
     pub duration_secs: i64,
     pub target_gn: f64,
+    /// Full-context few-turn shape (#99, community-evidenced:
+    /// ~40k-token prompt every turn, context reset, 256 output
+    /// tokens, 4 turns = 7.50M Gn / +0.150 voucher at escrow
+    /// 0.5, vs our old rung0 8 turns 2.10M / +0.042 at ~2.34).
+    /// Genuine varied dossier corpus, never repeated text.
+    pub full_context: bool,
 }
 
 /// Rungs 0..=6. Context is the Gn lever (retained history is
@@ -42,13 +48,13 @@ pub struct Rung {
 /// turns. Targets track the proven network frontier (30 turns /
 /// ~40M Gn) without ever asking for the unproven 128-turn shape.
 pub const RUNGS: [Rung; 7] = [
-    Rung { turns: 8,  ctx_14b: 16_000, ctx_32b: 12_000, duration_secs: 2400, target_gn: 2_500_000.0 },
-    Rung { turns: 12, ctx_14b: 24_000, ctx_32b: 12_000, duration_secs: 3600, target_gn: 4_000_000.0 },
-    Rung { turns: 17, ctx_14b: 24_000, ctx_32b: 16_000, duration_secs: 3600, target_gn: 6_000_000.0 },
-    Rung { turns: 24, ctx_14b: 32_000, ctx_32b: 16_000, duration_secs: 3600, target_gn: 10_000_000.0 },
-    Rung { turns: 30, ctx_14b: 36_000, ctx_32b: 24_000, duration_secs: 3600, target_gn: 15_000_000.0 },
-    Rung { turns: 40, ctx_14b: 36_000, ctx_32b: 24_000, duration_secs: 3600, target_gn: 25_000_000.0 },
-    Rung { turns: 48, ctx_14b: 36_000, ctx_32b: 24_000, duration_secs: 3600, target_gn: 40_000_000.0 },
+    Rung { turns: 4,  ctx_14b: 40_000, ctx_32b: 12_000, duration_secs: 2400, target_gn: 7_500_000.0, full_context: true },
+    Rung { turns: 5,  ctx_14b: 40_000, ctx_32b: 12_000, duration_secs: 2400, target_gn: 9_375_000.0, full_context: true },
+    Rung { turns: 17, ctx_14b: 24_000, ctx_32b: 16_000, duration_secs: 3600, target_gn: 10_000_000.0, full_context: false },
+    Rung { turns: 24, ctx_14b: 32_000, ctx_32b: 16_000, duration_secs: 3600, target_gn: 15_000_000.0, full_context: false },
+    Rung { turns: 30, ctx_14b: 36_000, ctx_32b: 24_000, duration_secs: 3600, target_gn: 25_000_000.0, full_context: false },
+    Rung { turns: 40, ctx_14b: 36_000, ctx_32b: 24_000, duration_secs: 3600, target_gn: 32_000_000.0, full_context: false },
+    Rung { turns: 48, ctx_14b: 36_000, ctx_32b: 24_000, duration_secs: 3600, target_gn: 40_000_000.0, full_context: false },
 ];
 pub const MAX_RUNG: usize = 6;
 /// Default turn-latency EMA before any sample (live median 103s;
@@ -147,6 +153,20 @@ pub fn turns_eff(
 /// rejected by both). Target term: Gn * 2.05e-8 (voucher rate
 /// +2.5% tariff guard) * 1.1 headroom.
 pub fn escrow_for(target_gn: f64, fee: f64, live_min: f64, agent_cap: f64) -> f64 {
+    escrow_for_shape(target_gn, fee, live_min, agent_cap, false)
+}
+/// Tariff-sized escrow for the full-context shape (#99, user
+/// approved 19 Dec): fee<=50%-of-escrow ratio is exempt ONLY
+/// here; escrow still >= max(0.5, tariff*1.1, live_min) where
+/// tariff = target Gn x 2.05e-8. All other shapes keep the
+/// ratio term (2*fee) unchanged.
+pub fn tariff_escrow_floor(target_gn: f64, live_min: f64) -> f64 {
+    0.5f64.max(target_gn.max(0.0) * 2.05e-8 * 1.1).max(live_min)
+}
+pub fn escrow_for_shape(target_gn: f64, fee: f64, live_min: f64, agent_cap: f64, full_context: bool) -> f64 {
+    if full_context {
+        return tariff_escrow_floor(target_gn, live_min).min(AUTO_ESCROW_CAP.min(agent_cap));
+    }
     let target_term = target_gn.max(0.0) * 2.05e-8 * 1.1;
     let want = 1.0f64.max(2.0 * fee).max(live_min).max(target_term);
     want.min(AUTO_ESCROW_CAP.min(agent_cap))
@@ -165,7 +185,7 @@ pub fn affordable_rung(
     agent_cap: f64,
 ) -> Option<usize> {
     (0..=start.min(MAX_RUNG)).rev().find(|&n| {
-        let esc = escrow_for(rung(n).target_gn, fee, 0.0, agent_cap);
+        let esc = escrow_for_shape(rung(n).target_gn, fee, 0.0, agent_cap, rung(n).full_context);
         balance - esc - fee >= reserve
     })
 }
@@ -492,8 +512,8 @@ mod tests {
     #[test]
     fn ladder_shape() {
         assert_eq!(RUNGS.len(), 7);
-        assert_eq!(rung(0).turns, 8);
-        assert_eq!(rung(1).duration_secs, 3600, "rung1 fixes 1200s truncation");
+        assert_eq!(rung(0).turns, 4); assert!(rung(0).full_context);
+        assert_eq!(rung(1).turns, 5); assert!(rung(1).full_context);
         assert_eq!(rung(6).turns, 48);
         assert_eq!(rung(99).turns, 48, "clamped");
         for w in RUNGS.windows(2) {
@@ -502,7 +522,7 @@ mod tests {
             assert!(w[1].duration_secs >= w[0].duration_secs);
         }
         // voucher math: target Gn * 2e-8
-        assert!((rung(4).target_gn * 2e-8 - 0.30).abs() < 1e-9);
+        assert!((rung(0).target_gn * 2e-8 - 0.15).abs() < 1e-9);
         assert!((rung(6).target_gn * 2e-8 - 0.80).abs() < 1e-9);
     }
 
@@ -562,7 +582,7 @@ mod tests {
         assert_eq!(affordable_rung(1, 1.315, 0.1, 0.05, 2.5), Some(1));
         // Tiny wallet: even rung0 escrow 1.0 unaffordable -> None
         // (caller degrades to legacy low sizing, not refuse-all).
-        assert_eq!(affordable_rung(6, 0.85, 0.1, 0.05, 2.5), None);
+        assert_eq!(affordable_rung(6, 0.85, 0.1, 0.05, 2.5), Some(1), "#99 tariff escrow 0.5 fits tiny wallet");
         // Funded: full ladder affordable.
         assert_eq!(affordable_rung(6, 66.0, 1.19, 1.2, 27.0), Some(6));
     }
@@ -649,10 +669,10 @@ mod tests {
         assert!(!is_long(8, 1200), "old canary shape short");
         assert_eq!(close_reserve_secs(12, 3600), 900);
         assert_eq!(close_reserve_secs(8, 1200), 700);
-        assert_eq!(context_tokens(1, "qwen/qwen3-14b"), 24_000);
+        assert_eq!(context_tokens(1, "qwen/qwen3-14b"), 40_000);
         assert_eq!(context_tokens(1, "qwen/qwen3-32b-fp8"), 12_000);
         assert_eq!(context_tokens(4, "qwen/qwen3-32b-fp8"), 24_000);
-        assert_eq!(context_tokens(0, "qwen/qwen3-14b"), 16_000);
+        assert_eq!(context_tokens(0, "qwen/qwen3-14b"), 40_000);
     }
     #[test]
     fn apply_parallel_failure_not_erased_by_clean_sibling() {
