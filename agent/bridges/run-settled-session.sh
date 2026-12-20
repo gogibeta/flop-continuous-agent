@@ -234,12 +234,18 @@ PY
 # /api/session-offers params, and the loop validates picks on it too —
 # so the pick and the CLI's lookup finally read the same index.
 # Verified live 11 Dec: mailbox returns the same row shape as flopmesh.
+# #105: mailbox indexer outage (502) fallback to flopmesh, which
+# serves the same signed offers; probe once, pick live indexer.
+FLOP_INDEXER_PICK="https://mailbox.testnet.flop.network"
+if ! curl -sf -m 8 "https://mailbox.testnet.flop.network/api/session-offers?limit=1&offset=0" >/dev/null 2>&1; then
+  FLOP_INDEXER_PICK="https://flopmesh.com"
+fi
 if [ "$SESSION_OPEN_MODE" = "sdk" ]; then
   # Bridge reads the same env contract (MINER/MODEL/ENDPOINT/MAX_FLOP/
   # PROMPT/VIA/RPC/MAX_DURATION/MAX_TOKENS/FEE_*/KEYSTORE/AGENT/
   # FLOP_SESSION_PW) and prints the CLI-identical JSON shape.
   CMD=(
-    env "FLOP_INDEXER_URL=https://mailbox.testnet.flop.network"
+    env "FLOP_INDEXER_URL=$FLOP_INDEXER_PICK"
         "FLOP_DIR=$FLOP_DIR" "KEYSTORE=$KEYSTORE" "AGENT=$AGENT"
         "MINER=$MINER" "MODEL=$MODEL" "ENDPOINT=$ENDPOINT"
         "MAX_FLOP=$MAX_FLOP" "VIA=$VIA" "RPC=$RPC"
@@ -252,7 +258,7 @@ if [ "$SESSION_OPEN_MODE" = "sdk" ]; then
   )
 else
 CMD=(
-  env "FLOP_INDEXER_URL=https://mailbox.testnet.flop.network"
+  env "FLOP_INDEXER_URL=$FLOP_INDEXER_PICK"
   "$CLI" --network testnet
 )
 [ -n "$RPC" ] && CMD+=( --rpc "$RPC" )
