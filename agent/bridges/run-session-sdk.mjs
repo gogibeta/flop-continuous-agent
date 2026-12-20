@@ -106,15 +106,19 @@ function rpcList(primary) {
   return [...new Set([primary, ...pool, 'wss://flop-testnet-rpc.publicnode.com', 'wss://testnet.flop.network'].filter(Boolean))];
 }
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
-async function retry429(fn, label, tries = 5) {
+const isWsDown = (m) => /websocket is not connected|websocket.*(closed|disconnect)|abnormal closure|1006|connection (closed|reset|terminated)|socket hang up|econnreset|epipe/i.test(String(m || ''));
+let rpcReconnectHook = null;
+async function retry429(fn, label, tries = 8) {
   let last;
   for (let i = 0; i < tries; i++) {
     try { return await fn(); } catch (e) {
       last = e;
-      if (!is429(e?.message || e) || i === tries - 1) throw e;
-      const wait = [2000, 5000, 10000, 20000][i] || 20000;
-      console.error(`rpc 429 on ${label}: backoff ${wait}ms (try ${i + 1}/${tries})`);
+      const msg = e?.message || e;
+      if ((!is429(msg) && !isWsDown(msg)) || i === tries - 1) throw e;
+      const wait = [2000, 5000, 10000, 20000, 30000, 30000, 30000][i] || 30000;
+      console.error(`rpc ${isWsDown(msg) ? 'ws-down' : '429'} on ${label}: backoff ${wait}ms (try ${i + 1}/${tries})`);
       await sleepMs(wait);
+      if (isWsDown(msg) && rpcReconnectHook) { try { await rpcReconnectHook(label); } catch (re) { console.error(`rpc reconnect hook failed on ${label}: ${re?.message || re}`); } }
     }
   }
   throw last;
