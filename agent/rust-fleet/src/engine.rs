@@ -1474,7 +1474,11 @@ impl Engine {
             FlagMode::Off => (1, false, None, 0.0, 0),
             FlagMode::Explicit { turns, canary } => (turns, canary, None, 0.0, 0),
             FlagMode::Auto => {
-                match escalation::affordable_rung(esc_state.rung, balance, fee, reserve, g.escrow_cap) {
+                // #108 max voucher/day: rung floor funded2 (8t/0.21)
+                // friends1 (5t/0.1875); demotion still recorded but
+                // shape never collapses to rung0 while affordable.
+                let rung_floor = if st.cfg.funded_sdk_approved { 2 } else { 1 };
+                match escalation::affordable_rung(esc_state.rung.max(rung_floor), balance, fee, reserve, g.escrow_cap) {
                     Some(r) => {
                         let spec = escalation::rung(r);
                         if r < esc_state.rung {
@@ -1516,12 +1520,15 @@ impl Engine {
         // a parallel batch (#96).
         let probe_single = st.fail_tracker().probe_pending
             || st.get_json("health.json").and_then(|h| h.get("auto_pause").and_then(|v| v.as_bool())).unwrap_or(false);
+        // #108 user-ordered parallel unlock (20 Dec max sessions):
+        // funded-sdk approved <=6, friends CLI <=3, distinct
+        // miners/domains + wallet lock + per-slot reserve intact.
+        // Breaker/health probe still single. Low/starter single.
         let parallel = if probe_single || mt_canary || mt_turns <= 1 || low || starter {
             1
-        } else if auto_rung.is_some() && !esc_state.parallel_unlocked {
-            1
-        } else if sdk_path && st.cfg.funded_sdk_approved
-            && mult.map(|m| m <= 85.0).unwrap_or(false) {
+        } else if sdk_path && st.cfg.funded_sdk_approved {
+            st.cfg.max_parallel.clamp(1, 6)
+        } else if auto_rung.is_some() {
             st.cfg.max_parallel.clamp(1, 3)
         } else { 1 };
         st.put("fee_estimate", &esc6(fee));
@@ -1549,6 +1556,14 @@ impl Engine {
                     "fee multiplier >= CLI ceiling".to_string()
                 },
             );
+        }
+        // #108 balance floor hard stop: funded keep 10 FLOP,
+        // friends keep 3 FLOP for reclaim/refill runway.
+        let balance_floor = if st.cfg.funded_sdk_approved { 10.0 } else { 3.0 };
+        if !low && !starter && balance < balance_floor {
+            return refuse(st, &format!(
+                "balance floor {:.1} FLOP (balance={:.6}); reclaim/refill first, no burn",
+                balance_floor, balance));
         }
         // Network 2h paid-share preflight (Kriptolia, #93):
         // share of mailbox miners with a paid settlement in the
@@ -1689,9 +1704,9 @@ impl Engine {
                     st.nonsettled_fee_today(now),
                     fee_loss_budget_now.unwrap_or(0.0),
                     if fee_loss_raised_active(mult, parallel_proven) {
-                        "min(6.0, 25% balance) raised #97"
+                        "min(40.0, 80% balance) #108"
                     } else {
-                        "min(2.0, 25% balance)"
+                        "min(40.0, 80% balance) #108"
                     },
                     mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()),
                     parallel_proven
@@ -1858,9 +1873,9 @@ impl Engine {
         if self.probe(endpoint, model) {
             true
         } else {
-            st.log("WARN", &format!("spend: {} miner {} not ready — cooling 45m + domain {} 360m", label, miner, endpoint_domain(endpoint)), now);
+            st.log("WARN", &format!("spend: {} miner {} not ready — cooling 15m + domain {} 30m (#108 rotation)", label, miner, endpoint_domain(endpoint)), now);
             st.cool_miner(miner, self.cfg.guards.probe_cool_mins, now);
-            st.cool_domain(&endpoint_domain(endpoint), 360.0, now);
+            st.cool_domain(&endpoint_domain(endpoint), 30.0, now);
             false
         }
     }
@@ -1940,7 +1955,7 @@ impl Engine {
         let g = &g_owned;
         let mut gated = 0;
         for choice in &inputs.catalog {
-            if gated >= 3 {
+            if gated >= 6 { // #108
                 break;
             }
             let miner = &choice.account;
@@ -2229,7 +2244,7 @@ impl Engine {
         let mut gated = 0;
         let mut skips = 0;
         for cand in &sorted {
-            if gated >= if ctx.auto_rung.is_some() { 16 } else { 8 } {
+            if gated >= if ctx.auto_rung.is_some() { 32 } else { 8 } { // #108 drought search
                 break;
             }
             // #107: mailbox stale = only fresh flopmesh-source
