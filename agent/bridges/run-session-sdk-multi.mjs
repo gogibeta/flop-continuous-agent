@@ -182,15 +182,28 @@ function rpcList(primary) {
   return sorted;
 }
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
-async function retry429(fn, label, tries = 5) {
+// WS drop mid-session (live 20 Dec rung4: official RPC 1006
+// abnormal closure during 16 turns, settle snapshot/close then
+// failed instantly "WebSocket is not connected" chain_
+// getFinalizedHead, +0.425 voucher lost): retry429 only retried
+// 429, single pre-open client, recovery reused dead socket.
+// Now WS-down errors retry with backoff + reconnect hook that
+// rotates RPC pool and rebuilds client/runtime (#104).
+const isWsDown = (m) => /websocket is not connected|websocket.*(closed|disconnect)|abnormal closure|1006|connection (closed|reset|terminated)|socket hang up|econnreset|epipe/i.test(String(m || ''));
+let rpcReconnectHook = null;
+async function retry429(fn, label, tries = 8) {
   let last;
   for (let i = 0; i < tries; i++) {
     try { return await fn(); } catch (e) {
       last = e;
-      if (!is429(e?.message || e) || i === tries - 1) throw e;
-      const wait = ([2000, 5000, 10000, 20000][i] || 20000) + Math.floor(Math.random() * 1500); // jitter: parallel retries must not re-collide (#96)
-      console.error(`rpc 429 on ${label}: backoff ${wait}ms (try ${i + 1}/${tries})`);
+      const msg = e?.message || e;
+      if ((!is429(msg) && !isWsDown(msg)) || i === tries - 1) throw e;
+      const wait = ([2000, 5000, 10000, 20000, 30000, 30000, 30000][i] || 30000) + Math.floor(Math.random() * 1500);
+      console.error(`rpc ${isWsDown(msg) ? 'ws-down' : '429'} on ${label}: backoff ${wait}ms (try ${i + 1}/${tries})`);
       await sleepMs(wait);
+      if (isWsDown(msg) && rpcReconnectHook) {
+        try { await rpcReconnectHook(label); } catch (re) { console.error(`rpc reconnect hook failed on ${label}: ${re?.message || re}`); }
+      }
     }
   }
   throw last;
@@ -366,7 +379,31 @@ try {
     indexerUrl, maxFeeMultiplierRaw: sdkMaxMult * SCALE,
   };
   await ready();
-  const rt = await createDirectSessionRuntime(options);
+  let rt = await createDirectSessionRuntime(options);
+  // Reconnect/rotate on WS drop (#104): rebuild client+runtime
+  // from the RPC pool; session/checkpoint state is local, miner
+  // transport is HTTP, so settle can resume on a fresh socket.
+  let rpcRotateIdx = 0;
+  rpcReconnectHook = async (label) => {
+    const list = rpcList(rpc);
+    for (let k = 0; k < list.length; k++) {
+      const rpcTry = list[(rpcRotateIdx + k) % list.length];
+      try {
+        const fresh = await sdk.FlopClient.createWithKeypair(rpcTry, pair, { expectedGenesisHash: profile.expectedGenesisHash });
+        await fresh.api.query.system.number();
+        const old = client;
+        client = fresh;
+        rt = await createDirectSessionRuntime({ ...options, api: client.api, signer: client.signer });
+        rpcRotateIdx = (rpcRotateIdx + k + 1) % list.length;
+        console.error(`rpc reconnected via ${rpcHost(rpcTry)} after ws-down on ${label}`);
+        try { await old?.disconnect(); } catch { /* dead socket */ }
+        return;
+      } catch (e) {
+        console.error(`rpc reconnect failed host=${rpcHost(rpcTry)}: ${String(e?.message || e).slice(0, 120)}`);
+      }
+    }
+    throw new Error('rpc reconnect failed on all pool endpoints');
+  };
   const identity = await rt.resolveIdentity();
   const structured = await rt.structuredChatOnly(identity);
   const version = structured ? STRUCTURED : 'flop.chat-turn.v1';
@@ -732,6 +769,24 @@ try {
       // Never overwrite with null/older checkpoint (#96).
       if (cpNow && (!ackedCheckpoint || cpNow.throughTurn >= ackedCheckpoint.throughTurn)) ackedCheckpoint = cpNow;
       outerAcked = ackedCheckpoint;
+      // Persist acked checkpoint (#104): process death / WS loss
+      // at settle must not erase the only copy of finalRoot +
+      // agentReceiptSig needed for cooperative/force recovery.
+      try {
+        if (env.FLOP_DIR && env.SESSION_ATTEMPT_ID && ackedCheckpoint) {
+          fs.mkdirSync(path.join(env.FLOP_DIR, 'state'), { recursive: true });
+          const cpFile = path.join(env.FLOP_DIR, 'state', `checkpoint-${env.SESSION_ATTEMPT_ID}.json`);
+          fs.writeFileSync(cpFile, JSON.stringify({
+            channel: channelHex, miner, endpoint, escrow: escrowFlop,
+            acked_turns: ackedCheckpoint.throughTurn + 1,
+            aggregate_gn: String(ackedCheckpoint.aggregateGn),
+            final_root: u8aToHex(ackedCheckpoint.finalRoot),
+            payable: String(ackedCheckpoint.payable),
+            agent_receipt_sig: u8aToHex(ackedCheckpoint.agentReceiptSig),
+            saved_at: new Date().toISOString(),
+          }), { mode: 0o600 });
+        }
+      } catch { /* persistence best effort, settle still runs */ }
       turnLatenciesMs.push(Date.now() - turnStartedMs);
       outerTurnLatenciesMs = turnLatenciesMs;
       lastReply = structured
