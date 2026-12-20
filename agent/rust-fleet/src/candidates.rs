@@ -586,12 +586,29 @@ pub fn merge_candidates_ex(
 /// after minutes of validation (0/7 settle post-#109).
 /// Unknown cap+reliability fails for hard tier (catalog carries
 /// both, so supply remains); friends rung0-1 keep low-cap pool.
-pub fn hard_tier_ok(c: &Candidate, rung: Option<u8>, funded: bool) -> bool {
+pub fn hard_tier_ok_111(c: &Candidate, rung: Option<u8>, funded: bool) -> bool {
     if !(funded || rung.map(|r| r >= 2).unwrap_or(false)) {
         return true;
     }
     c.cap_gflops.map(|v| v >= 100_000.0).unwrap_or(false)
         || c.reliability_score().map(|r| r >= 0.45).unwrap_or(false)
+}
+/// #114 settle-evidence gate, big rung only (rung>=2, >=10M Gn):
+/// 19-20 Dec funded verified>=8: settled scores 0.592-0.652,
+/// unsettled 0.518-0.529; cap did not separate (losses
+/// 189k/204k). #111 cap-OR-rel>=0.45 passed all three losses.
+/// Require composite reliability>=0.55 AND settled>=500 AND
+/// cap>=100k. Friends rung0-1 and funded rung<2 keep #111 tier
+/// (flopmesh settles 6/7 at score 0.34-0.54 there). Engine
+/// falls back to #111 tier when <3 candidates pass, so a thin
+/// pool cannot stall earning entirely.
+pub fn hard_tier_ok(c: &Candidate, rung: Option<u8>, funded: bool) -> bool {
+    if !rung.map(|r| r >= 2).unwrap_or(false) {
+        return hard_tier_ok_111(c, rung, funded);
+    }
+    c.reliability_score().map(|r| r >= 0.55).unwrap_or(false)
+        && c.settled_count >= 500.0
+        && c.cap_gflops.map(|v| v >= 100_000.0).unwrap_or(false)
 }
 /// #111 reserved-share: low-cap friend rung0-1 sessions need
 /// reserved<=50% of cap; proven high-cap (cap>=300k and
@@ -851,6 +868,10 @@ pub fn sort_long_offer_fc(cands: &mut [Candidate], _now: i64, full_context: bool
         b.mailbox_present.cmp(&a.mailbox_present)
             .then(model_tier(a).cmp(&model_tier(b)))
             .then((b.max_duration >= 3600).cmp(&(a.max_duration >= 3600)))
+            // #114 reliability bucket before cap tier: cap did
+            // not separate settles from settle-evidence losses
+            // (losses cap 189k/204k ranked ahead of proven).
+            .then(rel_bucket(a).cmp(&rel_bucket(b)))
             .then(cap_tier(a).cmp(&cap_tier(b)))
             .then(recent_fresh(b, _now).cmp(&recent_fresh(a, _now)))
             .then((b.min_escrow <= 1.6).cmp(&(a.min_escrow <= 1.6)))
@@ -858,7 +879,6 @@ pub fn sort_long_offer_fc(cands: &mut [Candidate], _now: i64, full_context: bool
             // a proven reliability bucket, cheapest min-escrow
             // wins — raw reliability ordering paid 1.15-1.25
             // escrow for work a 0.5-escrow proven miner settles.
-            .then(rel_bucket(a).cmp(&rel_bucket(b)))
             .then(a.min_escrow.partial_cmp(&b.min_escrow).unwrap_or(std::cmp::Ordering::Equal))
             .then(b.reliability_score().unwrap_or(0.0).partial_cmp(&a.reliability_score().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal))
             .then(b.max_duration.cmp(&a.max_duration))
@@ -1177,7 +1197,15 @@ mod tests {
         assert!(!hard_tier_ok(c, Some(2), false), "low cap+low rel blocked rung2");
         assert!(hard_tier_ok(c, Some(1), false), "friend rung1 pool kept");
         c.cap_gflops = Some(150_000.0);
-        assert!(hard_tier_ok(c, Some(2), false));
+        assert!(!hard_tier_ok(c, Some(2), false), "#114 cap alone no longer passes big rung");
+        assert!(hard_tier_ok_111(c, Some(2), false), "#111 fallback tier unchanged");
+        // Loss profile 20 Dec: score ~0.52, cap 204k -> blocked.
+        c.settled_count = 600.0; c.timeout_count = 550.0; c.cap_gflops = Some(204_000.0);
+        assert!(!hard_tier_ok(c, Some(2), true), "#114 loss-profile miner blocked");
+        // Settled profile: score ~0.60, settled>=500, cap>=100k.
+        c.timeout_count = 400.0; c.cap_gflops = Some(150_000.0);
+        assert!(hard_tier_ok(c, Some(2), true), "#114 proven miner passes");
+        assert!(hard_tier_ok(c, Some(1), false), "friend rung1 pool kept");
         assert!(!reserved_share_ok(100_000.0, 60_000.0, Some(50_000.0), Some(0.3), Some(1), false));
         assert!(reserved_share_ok(400_000.0, 300_000.0, Some(400_000.0), Some(0.8), Some(1), false), "proven high-cap exempt");
     }

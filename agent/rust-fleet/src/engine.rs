@@ -2411,6 +2411,15 @@ impl Engine {
                 }
             });
         }
+        // #114 soft fallback: big-rung evidence gate only binds
+        // when >=3 candidates pass it; thin pool -> #111 tier.
+        let hard_n = sorted.iter()
+            .filter(|c| crate::candidates::hard_tier_ok(c, ctx.auto_rung.map(|r| r as u8), ctx.sdk_path))
+            .count();
+        let use_hard = hard_n >= 3;
+        if ctx.auto_rung.map(|r| r >= 2).unwrap_or(false) && !use_hard {
+            st.log("INFO", &format!("spend: #114 evidence gate fallback — only {} candidates pass rel>=0.55/settled>=500/cap>=100k, using #111 tier this scan", hard_n), ctx.now);
+        }
         let mut gated = 0;
         let mut skips = 0;
         for cand in &sorted {
@@ -2481,8 +2490,13 @@ impl Engine {
             if ctx.auto_rung.is_some() && cand.max_duration > 0 && cand.max_duration < 1200 { // #109 duration-adaptive turns
                 continue;
             }
-            // #111 hard tier before validation budget is spent.
-            if !crate::candidates::hard_tier_ok(cand, ctx.auto_rung.map(|r| r as u8), ctx.sdk_path) {
+            // #111/#114 hard tier before validation budget.
+            let tier_ok = if use_hard {
+                crate::candidates::hard_tier_ok(cand, ctx.auto_rung.map(|r| r as u8), ctx.sdk_path)
+            } else {
+                crate::candidates::hard_tier_ok_111(cand, ctx.auto_rung.map(|r| r as u8), ctx.sdk_path)
+            };
+            if !tier_ok {
                 continue;
             }
             // #113 pre-validation capacity: cached fits=false =
@@ -3267,17 +3281,30 @@ impl Engine {
             }
             Outcome::Failed => {
                 let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
-                let stage = failure_stage(ec,
-                    last.get("verified_turns").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                // #114 exit-124 hangs leave verified_turns null;
+                // acked_turns from checkpoint is the proof of work.
+                let verified_eff = last.get("verified_turns").and_then(|v| v.as_f64())
+                    .or_else(|| last.get("acked_turns").and_then(|v| v.as_f64())).unwrap_or(0.0);
+                let stage = failure_stage(ec, verified_eff,
                     last.get("channel").and_then(|v| v.as_str()).unwrap_or(""));
                 // >60s engaged reply (255s text turn) is not a
                 // blacklist failure for slowness; never-ack counts.
-                if counts_toward_blacklist(now2 - now, ec) {
+                // #114 verified>=4 unsettled always records: the
+                // 16/16 and 8/8 losses recorded nothing, so the
+                // same miner/cluster was re-picked same day.
+                if counts_toward_blacklist(now2 - now, ec) || verified_eff >= 4.0 {
                     st.record_miner_outcome_latency(&req.miner, false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                     st.record_miner_outcome_latency(&format!("{}|{}", req.model, req.miner), false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                 }
                 st.note_outcome(g, outcome, now2, false);
-                if ec == "gpu_busy" {
+                if verified_eff >= 4.0 {
+                    // #114 settle-evidence loss: miner + provider
+                    // cluster cooled 24h (v7k2m9x4 cluster lost
+                    // 3/3 verified big sessions 20 Dec).
+                    st.log("WARN", &format!("spend: miner {} verified {:.0} turns unsettled ({}) — cooling miner+provider {} 24h", req.miner, verified_eff, ec, provider_domain(&req.endpoint)), now2);
+                    st.cool_miner(&req.miner, 1440.0, now2);
+                    st.cool_domain(&provider_domain(&req.endpoint), 1440.0, now2);
+                } else if ec == "gpu_busy" {
                     // #112 provider capacity: cool miner 60m +
                     // provider fleet 45m fleet-wide; siblings on
                     // other hosts of same fleet are busy too.
@@ -3335,15 +3362,23 @@ impl Engine {
                 // when it counts toward blacklist (slow >60s engaged
                 // replies exempt, never-ack always counts + 6h cool).
                 let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
-                let stage = failure_stage(ec,
-                    last.get("verified_turns").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                let verified_eff = last.get("verified_turns").and_then(|v| v.as_f64())
+                    .or_else(|| last.get("acked_turns").and_then(|v| v.as_f64())).unwrap_or(0.0);
+                let stage = failure_stage(ec, verified_eff,
                     last.get("channel").and_then(|v| v.as_str()).unwrap_or(""));
-                if counts_toward_blacklist(now2 - now, ec) {
+                if counts_toward_blacklist(now2 - now, ec) || verified_eff >= 4.0 {
                     st.record_miner_outcome_latency(&req.miner, false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                     st.record_miner_outcome_latency(&format!("{}|{}", req.model, req.miner), false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                 }
                 st.note_outcome(g, outcome, now2, false);
-                if ec == "gpu_busy" {
+                if verified_eff >= 4.0 {
+                    // #114 settle-evidence loss: miner + provider
+                    // cluster cooled 24h (v7k2m9x4 cluster lost
+                    // 3/3 verified big sessions 20 Dec).
+                    st.log("WARN", &format!("spend: miner {} verified {:.0} turns unsettled ({}) — cooling miner+provider {} 24h", req.miner, verified_eff, ec, provider_domain(&req.endpoint)), now2);
+                    st.cool_miner(&req.miner, 1440.0, now2);
+                    st.cool_domain(&provider_domain(&req.endpoint), 1440.0, now2);
+                } else if ec == "gpu_busy" {
                     // #112 provider capacity: cool miner 60m +
                     // provider fleet 45m fleet-wide; siblings on
                     // other hosts of same fleet are busy too.
@@ -3482,6 +3517,10 @@ impl Engine {
             "acked_turns": last.get("acked_turns").cloned().unwrap_or(json!(null)),
             "acked_gn": last.get("acked_gn").cloned().unwrap_or(json!(null)),
             "force_posted": last.get("force_posted").cloned().unwrap_or(json!(false)),
+            // #114 bridge emits these; record dropped them, so
+            // evidence loss was invisible in session records.
+            "evidence_status": last.get("evidence_status").cloned().unwrap_or(json!(null)),
+            "channel_state": last.get("channel_state").cloned().unwrap_or(json!(null)),
             "batch_id": batch_id,
             "batch_size": batch_size,
             // Parallel attribution: shared snapshot delta is the
@@ -4263,14 +4302,24 @@ impl Engine {
         };
         let mut post = faucet::post_shot(&outcome, proxy_line.is_some());
         if post.grant {
-            // verify balance delta before parking (phantom-grant hole)
-            std::thread::sleep(Duration::from_secs(5));
-            let mf = self.mintfleet_fresh(&agent.address);
-            let free = mf
-                .as_ref()
-                .and_then(|m| m.get("freeFlop"))
-                .and_then(crate::util::json_f64);
-            if !faucet::grant_verified(pre_balance, free, outcome.amount_flop) {
+            // Verify balance delta before parking (phantom-grant
+            // hole). #114: single 5s read lagged a real +10 grant
+            // (agent-07 20 Dec) -> no park, could steal next IP
+            // slot / double-claim. Retry reads ~65s total.
+            let mut verified = false;
+            for wait in [5u64, 15, 20, 25] {
+                std::thread::sleep(Duration::from_secs(wait));
+                let mf = self.mintfleet_fresh(&agent.address);
+                let free = mf
+                    .as_ref()
+                    .and_then(|m| m.get("freeFlop"))
+                    .and_then(crate::util::json_f64);
+                if faucet::grant_verified(pre_balance, free, outcome.amount_flop) {
+                    verified = true;
+                    break;
+                }
+            }
+            if !verified {
                 st.del("faucet_egress_key");
                 let _ = std::fs::remove_file(agent.state_dir().join("faucet_claim.json"));
                 return (format!("faucet: GRANT UNVERIFIED via [{}] — not parking", via), 30);

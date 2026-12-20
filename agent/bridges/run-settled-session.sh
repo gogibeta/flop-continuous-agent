@@ -667,6 +667,8 @@ elif "cooperative close not settled" in err_l or "close is in progress" in err_l
     error_class = "coop_close_stalled"
 elif verified_n and ("401" in err_l and "ack" in err_l):
     error_class = "ack_401"
+elif "gpu_busy" in err_l or "gpu busy" in err_l:
+    error_class = "gpu_busy"  # #114 wrapper never emitted it; #112 provider cooling was dead code
 elif verified_n:
     error_class = "opened"  # verified progress: never never-ack/preopen class
 elif "ack_timeout" in err_l or "ack timeout" in err_l or ("pendingack" in err_l and "timeout" in err_l):

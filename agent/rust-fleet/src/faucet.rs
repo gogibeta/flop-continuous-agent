@@ -805,14 +805,11 @@ pub fn grant_verified(pre_balance: Option<f64>, free_now: Option<f64>, amount: O
         Some(f) => f,
         None => return true, // master: unreadable mintfleet -> verified=1
     };
-    if let Some(a) = amount {
-        if a > 0.0 && free >= a * 0.5 {
-            return true;
-        }
-    }
+    // #114 delta-based only: free>=amount*0.5 was true for any
+    // balance >5 with a +10 grant, verified or not.
     match pre_balance {
-        Some(pre) => free - pre >= 0.1,
-        None => free > 0.0,
+        Some(pre) => free - pre >= amount.map(|a| (a * 0.5).max(0.1)).unwrap_or(0.1),
+        None => amount.map(|a| free >= a * 0.5).unwrap_or(free > 0.0),
     }
 }
 
