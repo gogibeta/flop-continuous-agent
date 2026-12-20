@@ -62,15 +62,15 @@ impl Default for Guards {
             funded_floor: 0.6,
             low_balance_floor: 0.5,
             low_balance_prefer: 0.6,
-            consec_fail_pause_secs: 3600,
-            consec_fail_limit: 3,
+            consec_fail_pause_secs: 600, // #108 max throughput: 10m breaker pause
+            consec_fail_limit: 6, // #108
             blacklist_min_fails: 3,
             blacklist_window_secs: 86_400,
             miner_cool_mins: 120.0,
-            probe_cool_mins: 45.0,
+            probe_cool_mins: 15.0, // #108
             preopen_cool_mins: 10.0,
             capacity_free_min_gn: 6000.0,
-            fleet_max_concurrent: 8,
+            fleet_max_concurrent: 16, // #108 parallel 6+6+3+3+3 fleet-capped
             fleet_claim_ttl_secs: 1900,
             mailbox_limit: 300,
             max_tokens: 1536,
@@ -207,7 +207,7 @@ pub struct AgentConfig {
     /// a human sets this per agent (live: agent-01/06 only).
     /// Process env can never set it (anti-leak, like the caps).
     pub funded_sdk_approved: bool,
-    /// MAX_PARALLEL_SESSIONS in own run-loop.sh only (1..=3,
+    /// MAX_PARALLEL_SESSIONS in own run-loop.sh only (1..=6, #108
     /// default 1). Effective >1 ONLY on funded-sdk path with
     /// funded_sdk_approved; friends/bootstrap/CLI always 1.
     pub max_parallel: usize,
@@ -398,7 +398,7 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
     let max_parallel = run_loop_env
         .get("MAX_PARALLEL_SESSIONS")
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|v| (1..=3).contains(v))
+        .filter(|v| (1..=6).contains(v))
         .unwrap_or(1);
     // Process env wins over run-loop exports, as in shell — EXCEPT
     // the per-agent privilege keys, which are run-loop-only. Before
