@@ -1746,7 +1746,7 @@ impl Engine {
             slot_ctx.prompt_tokens = prompt_pool::session_prompt_tokens(slot_ctx.prompt_idx, slot_ctx.turns, st.cfg.num as usize, seq)
                 + ((slot_ctx.turns.saturating_sub(1)) as f64) * 1536.0;
             slot_ctx.excluded_miners = reqs.iter().map(|r| r.miner.clone()).collect();
-            slot_ctx.excluded_domains = reqs.iter().map(|r| endpoint_domain(&r.endpoint)).collect();
+            slot_ctx.excluded_domains = reqs.iter().map(|r| provider_domain(&r.endpoint)).collect(); // #112 distinct provider fleet per slot
             // Fee-loss worst case: stop adding slots once the
             // already-collected siblings could exhaust the budget
             // by failing; at most one slot may cross it, exactly
@@ -1798,16 +1798,95 @@ impl Engine {
             }
             let batch_size = reqs.len();
             let batch_id = format!("{}-{}", now, crate::util::rand_u64() % 1_000_000);
+            // #112 rolling slots: early failures (gpu_busy ~2m)
+            // must not idle until the longest settle wait (~35m)
+            // joins the batch. On each completion, prepare+launch
+            // a replacement (distinct miner/provider vs active),
+            // capped at parallel*3 launched/cycle, 45m refill
+            // window, attempts/fee-loss/balance guards rechecked.
             let results: Vec<String> = std::thread::scope(|scope| {
-                let handles: Vec<_> = reqs.into_iter().map(|req| {
+                let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+                let mut active: BTreeMap<String, (String, usize, String)> = BTreeMap::new();
+                let mut launched = 0usize;
+                let max_launched = batch_size.saturating_mul(3).max(batch_size);
+                let refill_deadline = now + 2700;
+                let mut reserved_total = reserved;
+                let mut catalog_launched = reqs.iter().filter(|r| r.label == "catalog-14b").count() as u32;
+                for req in reqs {
+                    active.insert(req.miner.clone(), (provider_domain(&req.endpoint), req.prompt_idx, req.label.clone()));
+                    launched += 1;
+                    let tx = tx.clone();
                     let batch_id = batch_id.clone();
                     scope.spawn(move || {
                         let outcome = self.execute_session_batch(st, &req, now, mult, batch_size, &batch_id);
                         self.registry.release(&req.miner, &st.cfg.address, now_epoch());
-                        format!("attempt outcome={:?} label={} miner={} escrow={:.6}", outcome, req.label, req.miner, req.escrow)
-                    })
-                }).collect();
-                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| "attempt outcome=Unknown (worker panic)".into())).collect()
+                        let _ = tx.send((req.miner.clone(), format!("attempt outcome={:?} label={} miner={} escrow={:.6}", outcome, req.label, req.miner, req.escrow)));
+                    });
+                }
+                let refill_sender = tx.clone();
+                drop(tx);
+                let mut results: Vec<String> = Vec::new();
+                let mut refill_open = batch_size > 1;
+                while !active.is_empty() {
+                    let (miner_done, line) = match rx.recv() {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    };
+                    active.remove(&miner_done);
+                    results.push(line);
+                    if !refill_open || launched >= max_launched || now_epoch() > refill_deadline {
+                        continue;
+                    }
+                    if attempts.count as usize + launched >= g.max_attempts_per_day as usize { refill_open = false; continue; }
+                    if sdk_path && high_mult_budget_exhausted(mult, attempts.count + launched as u32) { refill_open = false; continue; }
+                    if fee_loss_batch_full(st.nonsettled_fee_today(now_epoch()), active.len(), fee, fee_loss_budget_now) { refill_open = false; continue; }
+                    let mut slot_ctx = ctx.clone();
+                    slot_ctx.balance = balance - reserved_total;
+                    slot_ctx.attempts = attempts.count + launched as u32;
+                    slot_ctx.now = now_epoch();
+                    let seq = slot_ctx.attempts as usize;
+                    let start_idx = prompt_pool::initial_prompt_idx((now.div_euclid(86_400)) as u64, seq, st.cfg.num as usize);
+                    let in_use: Vec<usize> = active.values().map(|v| v.1).collect();
+                    slot_ctx.prompt_idx = prompt_pool::next_free_prompt_idx(start_idx, &in_use);
+                    slot_ctx.prompt_tokens = prompt_pool::session_prompt_tokens(slot_ctx.prompt_idx, slot_ctx.turns, st.cfg.num as usize, seq)
+                        + ((slot_ctx.turns.saturating_sub(1)) as f64) * 1536.0;
+                    slot_ctx.excluded_miners = active.keys().cloned().collect();
+                    slot_ctx.excluded_domains = active.values().map(|v| v.0.clone()).collect();
+                    let req = if low {
+                        self.catalog_path(st, inputs, &slot_ctx)
+                            .or_else(|| self.live_pick_path(st, inputs, &slot_ctx))
+                            .or_else(|| self.offer_path(st, inputs, &slot_ctx))
+                    } else {
+                        let signed = self.offer_path(st, inputs, &slot_ctx);
+                        if signed.is_some() { signed } else {
+                            let cat_today = st.catalog_attempts_today(now) + catalog_launched;
+                            let catalog = if catalog_allowed(mult, cat_today) {
+                                self.catalog_path(st, inputs, &slot_ctx)
+                            } else { None };
+                            if catalog.is_some() { catalog }
+                            else if force_allowed(mult) { self.live_pick_path(st, inputs, &slot_ctx) }
+                            else { None }
+                        }
+                    };
+                    match req {
+                        Some(req) => {
+                            reserved_total += req.escrow + g.fee_max.max(fee);
+                            if req.label == "catalog-14b" { catalog_launched += 1; }
+                            st.log("INFO", &format!("spend: rolling refill launch {}/{} miner={} provider={} active={}", launched + 1, max_launched, req.miner, provider_domain(&req.endpoint), active.len() + 1), now_epoch());
+                            active.insert(req.miner.clone(), (provider_domain(&req.endpoint), req.prompt_idx, req.label.clone()));
+                            launched += 1;
+                            let batch_id = batch_id.clone();
+                            let tx2 = refill_sender.clone();
+                            scope.spawn(move || {
+                                let outcome = self.execute_session_batch(st, &req, now, mult, batch_size, &batch_id);
+                                self.registry.release(&req.miner, &st.cfg.address, now_epoch());
+                                let _ = tx2.send((req.miner.clone(), format!("attempt outcome={:?} label={} miner={} escrow={:.6}", outcome, req.label, req.miner, req.escrow)));
+                            });
+                        }
+                        None => { refill_open = false; }
+                    }
+                }
+                results
             });
             return results.join(" | ");
         }
@@ -1979,7 +2058,7 @@ impl Engine {
                 break;
             }
             let miner = &choice.account;
-            if ctx.excluded_miners.contains(miner) || ctx.excluded_domains.contains(&endpoint_domain(&choice.origin)) || self.miner_blocked(st, miner, ctx.now) {
+            if ctx.excluded_miners.contains(miner) || ctx.excluded_domains.contains(&provider_domain(&choice.origin)) || self.miner_blocked(st, miner, ctx.now) {
                 st.log("INFO", &format!("spend: catalog miner {} cooled/blacklisted — next choice", miner), ctx.now);
                 continue;
             }
@@ -2173,7 +2252,7 @@ impl Engine {
             );
             return None;
         }
-        if ctx.excluded_miners.contains(&pick.miner) || ctx.excluded_domains.contains(&endpoint_domain(&pick.endpoint)) || self.miner_blocked_model(st, &pick.miner, &pick.model, ctx.now) {
+        if ctx.excluded_miners.contains(&pick.miner) || ctx.excluded_domains.contains(&provider_domain(&pick.endpoint)) || self.miner_blocked_model(st, &pick.miner, &pick.model, ctx.now) {
             st.log("INFO", &format!("spend: live-pick miner {} cooled/blacklisted — offer path", pick.miner), ctx.now);
             return None;
         }
@@ -2315,7 +2394,7 @@ impl Engine {
                 }
                 continue;
             }
-            if ctx.excluded_miners.contains(&cand.miner) || ctx.excluded_domains.contains(&endpoint_domain(&cand.endpoint)) || self.miner_blocked_model(st, &cand.miner, &cand.model_slug, ctx.now) {
+            if ctx.excluded_miners.contains(&cand.miner) || ctx.excluded_domains.contains(&provider_domain(&cand.endpoint)) || self.miner_blocked_model(st, &cand.miner, &cand.model_slug, ctx.now) {
                 continue;
             }
             // #99 audit: candidate_gate was dead code — fraud/
@@ -3146,7 +3225,14 @@ impl Engine {
                     st.record_miner_outcome_latency(&format!("{}|{}", req.model, req.miner), false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                 }
                 st.note_outcome(g, outcome, now2, false);
-                if is_never_ack_error(ec) {
+                if ec == "gpu_busy" {
+                    // #112 provider capacity: cool miner 60m +
+                    // provider fleet 45m fleet-wide; siblings on
+                    // other hosts of same fleet are busy too.
+                    st.log("WARN", &format!("spend: miner {} gpu_busy — cooling miner 60m + provider {} 45m fleet-wide", req.miner, provider_domain(&req.endpoint)), now2);
+                    st.cool_miner(&req.miner, 60.0, now2);
+                    st.cool_domain(&provider_domain(&req.endpoint), 45.0, now2);
+                } else if is_never_ack_error(ec) {
                     st.log("WARN", &format!("spend: miner {} never-ack ({}) — cooling 360m + domain 360m", req.miner, ec), now2);
                     st.cool_miner(&req.miner, NEVER_ACK_COOLDOWN_MINS, now2);
                     st.cool_domain(&endpoint_domain(&req.endpoint), 360.0, now2);
@@ -3166,8 +3252,11 @@ impl Engine {
                 // cools the miner 30m immediately, no same-round
                 // retry (backtest: 4x 503, 1 same-miner retry).
                 if ec == "discovery_503" {
-                    st.log("WARN", &format!("spend: miner {} discovery_503 — instant cooldown 30m", req.miner), now2);
-                    st.cool_miner(&req.miner, 30.0, now2);
+                    // #112: discovery infra 503, not miner fault;
+                    // cooling shrank supply during indexer outage.
+                    // Bridge POST /session/offer fallback (#111)
+                    // is the remedy; attempt already refunded.
+                    st.log("WARN", &format!("spend: miner {} discovery_503 — no miner cooldown (infra)", req.miner), now2);
                     // No outcome record: 503 may be discovery
                     // infra, not the miner (one 503 record settled).
                 }
@@ -3202,7 +3291,14 @@ impl Engine {
                     st.record_miner_outcome_latency(&format!("{}|{}", req.model, req.miner), false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                 }
                 st.note_outcome(g, outcome, now2, false);
-                if is_never_ack_error(ec) {
+                if ec == "gpu_busy" {
+                    // #112 provider capacity: cool miner 60m +
+                    // provider fleet 45m fleet-wide; siblings on
+                    // other hosts of same fleet are busy too.
+                    st.log("WARN", &format!("spend: miner {} gpu_busy — cooling miner 60m + provider {} 45m fleet-wide", req.miner, provider_domain(&req.endpoint)), now2);
+                    st.cool_miner(&req.miner, 60.0, now2);
+                    st.cool_domain(&provider_domain(&req.endpoint), 45.0, now2);
+                } else if is_never_ack_error(ec) {
                     st.log("WARN", &format!("spend: miner {} never-ack ({}) — cooling 360m + domain 360m", req.miner, ec), now2);
                     st.cool_miner(&req.miner, NEVER_ACK_COOLDOWN_MINS, now2);
                     st.cool_domain(&endpoint_domain(&req.endpoint), 360.0, now2);
