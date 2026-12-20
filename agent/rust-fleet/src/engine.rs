@@ -55,6 +55,10 @@ pub struct Engine {
     /// #111 live-offer validation cache (miner|hash|turns ->
     /// (epoch, terms)); HTTP validation replaces CLI node.
     live_offer_cache: Mutex<BTreeMap<String, (i64, Option<(f64, i64, i64)>)>>,
+    /// #113 onchain capacity cache (miner -> (epoch, capacity));
+    /// pre-validation prefetch so fits=false slot saturation is
+    /// discovered before live-offer validation, not after.
+    capacity_cache: Mutex<BTreeMap<String, (i64, Option<reclaim_native::MinerCapacity>)>>,
 }
 
 /// Spend-plan context computed once per cycle (master spend_plan locals).
@@ -217,6 +221,7 @@ impl Engine {
             reclaim_shadow_disabled: Mutex::new(BTreeSet::new()),
             faucet_funded_state: Mutex::new(None),
             live_offer_cache: Mutex::new(BTreeMap::new()),
+            capacity_cache: Mutex::new(BTreeMap::new()),
         }
     }
     pub fn sweep_registry(&self, now: i64) -> usize { self.registry.sweep_stale(now) }
@@ -1930,6 +1935,36 @@ impl Engine {
     }
     /// Flopscan miner gate with master cooldowns: hard skip cools
     /// 120m, soft skip (refunds/saturation/capacity) cools 10m.
+    /// #113 cached onchain capacity (60s). fits=false is exact
+    /// slot saturation (reserved+rate>cap, free headroom ~0);
+    /// turn/duration shrinking cannot salvage it because the
+    /// reservation rate is fixed per miner. Prefetching top
+    /// candidates in parallel and skipping saturated ones
+    /// pre-validation saves the serial validation dwell.
+    fn capacity_cached(&self, miner: &str) -> Option<reclaim_native::MinerCapacity> {
+        let now = now_epoch();
+        if let Ok(c) = self.capacity_cache.lock() {
+            if let Some((ts, v)) = c.get(miner) {
+                if now - ts <= 60 { return *v; }
+            }
+        }
+        let rpc = reclaim_native::HttpRpc {
+            url: reclaim_native::https_rpc_url(&crate::rpc_pool::current(&self.cfg.rpc_url)),
+            transport: self.transport.as_ref(),
+        };
+        let v = reclaim_native::read_miner_capacity(&rpc, miner);
+        if let Ok(mut c) = self.capacity_cache.lock() {
+            c.retain(|_, (ts, _)| now - *ts <= 300);
+            c.insert(miner.to_string(), (now, v));
+        }
+        v
+    }
+    fn capacity_peek(&self, miner: &str) -> Option<Option<reclaim_native::MinerCapacity>> {
+        let now = now_epoch();
+        self.capacity_cache.lock().ok().and_then(|c| {
+            c.get(miner).and_then(|(ts, v)| if now - ts <= 60 { Some(*v) } else { None })
+        })
+    }
     fn gate_ok_cool(&self, st: &AgentState, miner: &str, now: i64, label: &str, endpoint: &str) -> bool {
         // 30s shared cache: same miner is gated by several agents/
         // paths in one cycle; freshness matches the mailbox snapshot.
@@ -2358,6 +2393,7 @@ impl Engine {
                 .map(|c| (c.miner.clone(), c.model_hash.clone())).collect();
             let low = ctx.low; let cap2 = ctx.escrow_cap; let turns2 = ctx.turns;
             let prefer = inputs.mailbox_age_secs > 900;
+            let cap_jobs: Vec<String> = sorted.iter().take(24).map(|c| c.miner.clone()).collect();
             std::thread::scope(|s| {
                 for chunk in jobs.chunks(4) {
                     let chunk: Vec<_> = chunk.to_vec();
@@ -2365,6 +2401,12 @@ impl Engine {
                         for (m, h) in &chunk {
                             self.live_offer_cached(m, h, low, cap2, turns2, prefer);
                         }
+                    });
+                }
+                for chunk in cap_jobs.chunks(6) {
+                    let chunk: Vec<_> = chunk.to_vec();
+                    s.spawn(move || {
+                        for m in &chunk { self.capacity_cached(m); }
                     });
                 }
             });
@@ -2442,6 +2484,15 @@ impl Engine {
             // #111 hard tier before validation budget is spent.
             if !crate::candidates::hard_tier_ok(cand, ctx.auto_rung.map(|r| r as u8), ctx.sdk_path) {
                 continue;
+            }
+            // #113 pre-validation capacity: cached fits=false =
+            // all reservation slots leased; skip without burning
+            // gated budget or validation dwell. Unknown/fits
+            // proceeds; prepare_session re-read stays final guard.
+            if let Some(Some(mc)) = self.capacity_peek(&cand.miner) {
+                if !mc.fits {
+                    continue;
+                }
             }
             gated += 1;
             // #111 fleet miner/offer lock BEFORE validation:
@@ -2617,14 +2668,15 @@ impl Engine {
                             self.registry.release(&req.miner, &st.cfg.address, now);
                             return None;
                         }
-                        let proven_high = req.cap_gflops.map(|v| v >= 300_000.0).unwrap_or(false)
-                            && req.reliability_score.map(|r| r >= 0.65).unwrap_or(false);
-                        if !mc.fits && !proven_high { // #111 proven high-cap: settleable scaling salvages
+                        if !mc.fits { // #113 no proven-high bypass: fits=false is exact slot saturation (free~0), opening into it burned fee 20 Dec
+                            let cool_min = mc.next_lapse_blocks
+                                .map(|b| ((b as f64 * 2.0) / 60.0).clamp(2.0, 10.0))
+                                .unwrap_or(10.0);
                             st.log("INFO", &format!(
-                                "spend: capacity onchain abort miner {} fits={} rate={} need_secs={:?} duration={} — no attempt counted",
+                                "spend: capacity onchain abort miner {} fits={} rate={} need_secs={:?} duration={} next_lapse_blocks={:?} cool_min={:.1} — no attempt counted",
                                 req.miner, mc.fits, mc.rate,
-                                capacity_need_secs(req.target_gn, mc.rate as f64), req.duration), now);
-                            st.cool_miner(&req.miner, 10.0, now);
+                                capacity_need_secs(req.target_gn, mc.rate as f64), req.duration, mc.next_lapse_blocks, cool_min), now);
+                            st.cool_miner(&req.miner, cool_min, now);
                             self.registry.release(&req.miner, &st.cfg.address, now);
                             return None;
                         }
