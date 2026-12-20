@@ -591,6 +591,7 @@ try {
   const pollEvidenceSettle = async (scanFrom) => {
     const wrapperBudgetMs = Number(env.WRAPPER_TIMEOUT_SECS || (maxDurationSeconds + 600)) * 1000;
     const deadline = bridgeStartedMs + wrapperBudgetMs - 120_000; // poll the full wrapper budget, not 600s (#96)
+    const pollStartedMs = Date.now();
     for (;;) {
       const { block, channel } = await retry429(() => rt.snapshot(channelId), 'snapshot');
       if (!channel) throw new Error('channel disappeared during close poll');
@@ -603,7 +604,11 @@ try {
       const ev = await evidencePresent();
       const expired = block > channel.openedAt + channel.maxDuration;
       const remainingBlocks = channel.openedAt + channel.maxDuration - block;
-      if (ev === true && channel.state === 'Open' && !expired && remainingBlocks <= 900n) return 'force'; // force inside close reserve, before expiry (#96)
+      // #112: evidence present + cooperative close already
+      // failed once => force after 120s grace, not only at
+      // expiry-900. Live 20 Dec: 8/8 sessions sat ~25m in
+      // silent poll while voucher mint waited on this gate.
+      if (ev === true && channel.state === 'Open' && !expired && (remainingBlocks <= 900n || Date.now() - pollStartedMs > 120_000)) return 'force';
       if (Date.now() > deadline || (expired && ev !== true)) {
         throw Object.assign(new Error(`cooperative close not settled; evidence=${ev} state=${channel.state} expired=${expired} (reclaim tracks channel)`), { code: 'RECONCILIATION_UNKNOWN' });
       }
