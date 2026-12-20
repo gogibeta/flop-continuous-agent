@@ -93,6 +93,10 @@ pub fn classify_error(stderr: &str, channel: &str) -> &'static str {
         || err.contains("genesis hash") && err.contains("mismatch")
     {
         "genesis_mismatch"
+    } else if err.contains("gpu_busy") || err.contains("gpu busy") {
+        // #112: miner accepted open then 429 gpu_busy on turn —
+        // provider capacity, not RPC rate limit / generic opened.
+        "gpu_busy"
     } else if err.contains("rpc_429") || err.contains("429") && (err.contains("rps limit") || err.contains("too many connections") || err.contains("rate limit") || err.contains("getblock")) {
         "rpc_429"
     } else if err.contains("rpc connect failed") || err.contains("rpc_failed") || err.contains("fee multiplier unreadable") {
@@ -551,6 +555,7 @@ mod tests {
         assert_eq!(classify_error("sdk bridge: chain fee multiplier 100.00x within 100x ceiling", "0xabc"), "opened");
         assert_eq!(classify_error("offer discovery HTTP 503", ""), "discovery_503");
         assert_eq!(classify_error("OfferNonceUsed", ""), "nonce_used");
+        assert_eq!(classify_error("429 {\"error\":\"gpu_busy\"}", "0xabc"), "gpu_busy");
         assert_eq!(classify_error("", "0xabc"), "opened");
         // Never-ack wins over channel presence (6h cooldown, 17 Dec).
         assert_eq!(classify_error("ACK_TIMEOUT channel 0xabc", "0xabc"), "ack_timeout");
