@@ -111,7 +111,11 @@ let rpcReconnectHook = null;
 async function retry429(fn, label, tries = 8) {
   let last;
   for (let i = 0; i < tries; i++) {
-    try { return await fn(); } catch (e) {
+    try {
+      // #113 hang guard (see multi bridge): dead-but-open socket
+      // never throws; race 90s, timeout = ws-down reconnect.
+      return await Promise.race([fn(), sleepMs(90_000).then(() => { throw new Error(`websocket timeout on ${label} after 90000ms`); })]);
+    } catch (e) {
       last = e;
       const msg = e?.message || e;
       if ((!is429(msg) && !isWsDown(msg)) || i === tries - 1) throw e;
