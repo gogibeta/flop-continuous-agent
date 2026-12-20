@@ -836,6 +836,24 @@ pub fn endpoint_domain(endpoint: &str) -> String {
     // block supply). Miner registry still stops same-miner.
     host
 }
+/// #112 provider fleet key: drop a leading instance label
+/// (m36/s5/m61) so gpu_busy capacity signals and parallel-slot
+/// exclusion act per provider fleet, not per host. Live 20 Dec:
+/// 4 gpu_busy after open, all *.flop.outcrop.vc siblings in one
+/// parallel-6 batch — per-host keys let the batch herd one busy
+/// provider. Non-instance hosts unchanged.
+pub fn provider_domain(endpoint: &str) -> String {
+    let host = endpoint_domain(endpoint);
+    let mut parts = host.splitn(2, '.');
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("");
+    let instance = !rest.is_empty()
+        && first.len() <= 4
+        && first.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+        && first.chars().skip(1).all(|c| c.is_ascii_digit())
+        && first.chars().any(|c| c.is_ascii_digit());
+    if instance { rest.to_string() } else { host }
+}
 /// Own-history demotion (16 Dec opt): settle rate <50% after 2+
 /// own tries cools the miner 2h from its last own outcome. The
 /// 24h blacklist (>=3 fails, 0 settled) still applies on top.
@@ -1585,6 +1603,11 @@ mod tests {
         assert_eq!(endpoint_domain("https://m21.flopmesh.com:443/x"), "m21.flopmesh.com"); // #107 shared indexer fleet: per-host, one bad miner must not cool all flopmesh
         assert_eq!(endpoint_domain("https://62-169-158-229.sslip.io"), "62-169-158-229.sslip.io");
         assert_eq!(endpoint_domain(""), "");
+        // #112 provider fleet key
+        assert_eq!(provider_domain("https://m36.flop.outcrop.vc"), "flop.outcrop.vc");
+        assert_eq!(provider_domain("https://s5.v7k2m9x4.flop.surf.computer"), "v7k2m9x4.flop.surf.computer");
+        assert_eq!(provider_domain("https://miner4.flopturnriver.dev"), "miner4.flopturnriver.dev");
+        assert_eq!(provider_domain("https://edge-07.f.tensormesh.app"), "edge-07.f.tensormesh.app");
     }
     #[test]
     fn capacity_gates_and_settleable_sizing() {
