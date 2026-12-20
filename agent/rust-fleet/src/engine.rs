@@ -4283,6 +4283,20 @@ impl Engine {
                 if let Some(rem) = faucet::grant_cooldown_remaining(last_grant, now) {
                     return (format!("faucet: per-agent grant cooldown — {}s left, no shot", rem), rem.min(300));
                 }
+                // Spend-missing park (#120): cannot grant until a
+                // session settles (settle clears the flag); do not
+                // hammer faucet_busy or hold a priority slot.
+                let needs_spend_at: i64 =
+                    st.get("faucet_needs_spend").parse().unwrap_or(0);
+                if let Some(rem) = faucet::needs_spend_park_remaining(needs_spend_at, now) {
+                    return (
+                        format!(
+                            "faucet: spend-missing park — {}s left or until a settle clears it, no shot",
+                            rem
+                        ),
+                        rem.min(300),
+                    );
+                }
                 // /limits unreadable backoff (300s after 3
                 // consecutive failures): failures are not cached,
                 // so without this every shot refetched a down
@@ -4351,8 +4365,11 @@ impl Engine {
                         let last_grant: i64 = s.get("last_grant").parse().unwrap_or(0);
                         let blocked_until: i64 =
                             s.get("faucet_blocked_until").parse().unwrap_or(0);
+                        let needs_spend_at: i64 =
+                            s.get("faucet_needs_spend").parse().unwrap_or(0);
                         faucet::grant_cooldown_remaining(last_grant, now).is_none()
                             && blocked_until <= now
+                            && faucet::needs_spend_park_remaining(needs_spend_at, now).is_none()
                     })
                     .map(|a| a.num)
                     .collect();
