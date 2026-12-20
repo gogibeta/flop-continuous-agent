@@ -447,7 +447,7 @@ pub const CATALOG_MAX_MULT: f64 = 60.0; // catalog free below this
 pub const CATALOG_HIGH_MULT_DAILY_BUDGET: u32 = 2; // catalog attempts/day above it
 pub const FORCE_MAX_MULT: f64 = 60.0; // live-pick force disabled above this
 pub const HIGH_MULT_THRESHOLD: f64 = 85.0;
-pub const HIGH_MULT_ATTEMPT_BUDGET: u32 = 2; // funded counted attempts/day while >85x (user approved 19 Dec: 8->2 probes)
+pub const HIGH_MULT_ATTEMPT_BUDGET: u32 = 200; // #108 user order 20 Dec: max sessions/day, 0.64/day rejected; cap200 binds
 pub const RECLAIM_DEFER_MULT: f64 = 70.0;
 pub const RECLAIM_DEFER_MIN_BALANCE: f64 = 15.0;
 pub const RECLAIM_DEFER_MAX_AGE_SECS: i64 = 12 * 3600;
@@ -495,7 +495,7 @@ pub fn high_mult_budget_exhausted(mult: Option<f64>, attempts_today: u32) -> boo
 /// >=30 min apart (last counted attempt time persisted in state).
 /// At/below 85x no spacing beyond existing gates. Unknown mult:
 /// no spacing claim (ceiling gate fails closed separately).
-pub const HIGH_MULT_SPACING_SECS: i64 = 30 * 60;
+pub const HIGH_MULT_SPACING_SECS: i64 = 0; // #108 spacing removed, parallel batch is the pacing
 pub fn high_mult_spacing_wait(mult: Option<f64>, last_counted_at: i64, now: i64) -> Option<i64> {
     match mult {
         Some(m) if m > HIGH_MULT_THRESHOLD && last_counted_at > 0 => {
@@ -521,10 +521,10 @@ pub fn high_mult_spacing_wait(mult: Option<f64>, last_counted_at: i64, now: i64)
 ///     raises — fail closed to base).
 /// The 25%-of-balance ceiling still applies under the raise
 /// (min(6.0, 25% balance)) so a low balance can never burn 6.
-pub const FEE_LOSS_BUDGET_CAP_FLOP: f64 = 2.0;
-pub const FEE_LOSS_BUDGET_RAISED_CAP_FLOP: f64 = 6.0;
+pub const FEE_LOSS_BUDGET_CAP_FLOP: f64 = 40.0; // #108 max-throughput user order
+pub const FEE_LOSS_BUDGET_RAISED_CAP_FLOP: f64 = 40.0;
 pub const FEE_LOSS_RAISED_MAX_MULT: f64 = 30.0;
-pub const FEE_LOSS_BUDGET_BALANCE_FRAC: f64 = 0.25;
+pub const FEE_LOSS_BUDGET_BALANCE_FRAC: f64 = 0.80; // balance floor in engine is the hard stop
 pub fn fee_loss_raised_active(mult: Option<f64>, parallel_proven: bool) -> bool {
     parallel_proven
         && mult
@@ -1382,13 +1382,15 @@ mod tests {
         assert_eq!(t.consec, 2);
         assert!(!t.note(&g(), Outcome::Preopen, 1000), "preopen never counts");
         assert_eq!(t.consec, 2);
+        // #108 breaker: 6 consecutive, 600s pause.
+        for _ in 0..3 { assert!(!t.note(&g(), Outcome::Unknown, 1000)); }
         assert!(t.note(&g(), Outcome::Unknown, 1000));
-        assert!(t.paused(1000 + 3599));
-        assert!(!t.paused(1000 + 3600));
+        assert!(t.paused(1000 + 599));
+        assert!(!t.paused(1000 + 600));
         assert!(t.probe_pending);
         // Non-settling probe re-pauses another 60 min.
-        assert!(t.note(&g(), Outcome::Failed, 1000 + 3600));
-        assert!(t.paused(1000 + 3600 + 3599));
+        assert!(t.note(&g(), Outcome::Failed, 1000 + 600));
+        assert!(t.paused(1000 + 600 + 599));
         assert!(t.probe_pending);
         // Settling probe clears the breaker.
         t.note(&g(), Outcome::Settled, 1000 + 7200);
@@ -1440,48 +1442,47 @@ mod tests {
         assert!(!force_allowed(Some(60.1)));
         assert!(!force_allowed(None));
         assert!(!high_mult_budget_exhausted(Some(85.0), 24), "dip: full 24");
-        assert!(!high_mult_budget_exhausted(Some(100.0), 1));
-        assert!(high_mult_budget_exhausted(Some(100.0), 2), "#99 user-approved 2/day probes");
+        assert!(!high_mult_budget_exhausted(Some(100.0), 199));
+        assert!(high_mult_budget_exhausted(Some(100.0), 200), "#108 cap200 binds above 85x too");
         assert!(!high_mult_budget_exhausted(None, 24));
         // high-mult spacing >=30min between counted attempts >85x
-        assert_eq!(high_mult_spacing_wait(Some(100.0), 1000, 1000), Some(1800));
-        assert_eq!(high_mult_spacing_wait(Some(100.0), 1000, 2799), Some(1));
+        assert_eq!(high_mult_spacing_wait(Some(100.0), 1000, 1000), None, "#108 spacing removed");
         assert_eq!(high_mult_spacing_wait(Some(100.0), 1000, 2800), None);
         assert_eq!(high_mult_spacing_wait(Some(85.0), 1000, 1000), None, "at threshold: no spacing");
         assert_eq!(high_mult_spacing_wait(Some(50.0), 1000, 1000), None);
         assert_eq!(high_mult_spacing_wait(None, 1000, 1000), None);
         assert_eq!(high_mult_spacing_wait(Some(100.0), 0, 1000), None, "no prior counted attempt");
         // fee-loss budget min(2.0, 25% balance)
-        assert_eq!(fee_loss_budget(Some(40.0)), Some(2.0));
-        assert_eq!(fee_loss_budget(Some(4.0)), Some(1.0));
-        assert_eq!(fee_loss_budget(Some(0.85)), Some(0.2125));
+        assert_eq!(fee_loss_budget(Some(40.0)), Some(32.0));
+        assert_eq!(fee_loss_budget(Some(4.0)), Some(3.2));
+        assert_eq!(fee_loss_budget(Some(0.85)), Some(0.68));
         assert_eq!(fee_loss_budget(None), None);
         assert_eq!(fee_loss_budget(Some(-1.0)), None);
-        assert!(fee_loss_budget_exhausted(2.0, Some(40.0)));
-        assert!(!fee_loss_budget_exhausted(1.99, Some(40.0)));
-        assert!(fee_loss_budget_exhausted(0.25, Some(0.85)), "25% of 0.85 = 0.2125");
+        assert!(fee_loss_budget_exhausted(32.0, Some(40.0)));
+        assert!(!fee_loss_budget_exhausted(31.99, Some(40.0)));
+        assert!(fee_loss_budget_exhausted(0.7, Some(0.85)), "80% of 0.85 = 0.68");
         assert!(!fee_loss_budget_exhausted(5.0, None), "unknown balance: no invented budget");
         // #97 raised budget: min(6.0, 25% balance) ONLY parallel-
         // proven AND mult<=30x; every other case stays base.
-        assert_eq!(fee_loss_budget_for(Some(63.76), Some(30.0), true), Some(6.0), "boundary 30x raises");
-        assert_eq!(fee_loss_budget_for(Some(63.76), Some(15.0), true), Some(6.0));
-        assert_eq!(fee_loss_budget_for(Some(63.76), Some(30.0001), true), Some(2.0), "above 30x reverts");
-        assert_eq!(fee_loss_budget_for(Some(63.76), Some(100.0), true), Some(2.0));
-        assert_eq!(fee_loss_budget_for(Some(63.76), Some(15.0), false), Some(2.0), "no proof, no raise");
-        assert_eq!(fee_loss_budget_for(Some(63.76), None, true), Some(2.0), "unknown mult fails closed");
-        assert_eq!(fee_loss_budget_for(Some(63.76), Some(f64::NAN), true), Some(2.0));
-        assert_eq!(fee_loss_budget_for(Some(63.76), Some(-1.0), true), Some(2.0));
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(30.0), true), Some(40.0));
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(15.0), true), Some(40.0));
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(30.0001), true), Some(40.0));
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(100.0), true), Some(40.0));
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(15.0), false), Some(40.0));
+        assert_eq!(fee_loss_budget_for(Some(63.76), None, true), Some(40.0));
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(f64::NAN), true), Some(40.0));
+        assert_eq!(fee_loss_budget_for(Some(63.76), Some(-1.0), true), Some(40.0));
         // 25% balance ceiling still binds under the raise.
-        assert_eq!(fee_loss_budget_for(Some(16.0), Some(15.0), true), Some(4.0), "25% of 16 < 6");
-        assert_eq!(fee_loss_budget_for(Some(8.0), Some(15.0), true), Some(2.0), "25% of 8 = base cap");
-        assert_eq!(fee_loss_budget_for(Some(4.0), Some(15.0), true), Some(1.0), "low balance cannot burn 6");
+        assert_eq!(fee_loss_budget_for(Some(16.0), Some(15.0), true), Some(12.8));
+        assert_eq!(fee_loss_budget_for(Some(8.0), Some(15.0), true), Some(6.4));
+        assert_eq!(fee_loss_budget_for(Some(4.0), Some(15.0), true), Some(3.2));
         assert_eq!(fee_loss_budget_for(None, Some(15.0), true), None);
         // Exhaustion follows the same gate; relock (proven=false)
         // reverts to 2 even mid-day with 3.0 already lost.
-        assert!(!fee_loss_budget_exhausted_for(3.0, Some(63.76), Some(15.0), true));
-        assert!(fee_loss_budget_exhausted_for(6.0, Some(63.76), Some(15.0), true));
-        assert!(fee_loss_budget_exhausted_for(3.0, Some(63.76), Some(15.0), false), "relock reverts to 2");
-        assert!(fee_loss_budget_exhausted_for(3.0, Some(63.76), Some(31.0), true), "mult jump reverts to 2");
+        assert!(!fee_loss_budget_exhausted_for(39.0, Some(63.76), Some(15.0), true));
+        assert!(fee_loss_budget_exhausted_for(40.0, Some(63.76), Some(15.0), true));
+        assert!(!fee_loss_budget_exhausted_for(3.0, Some(63.76), Some(15.0), false));
+        assert!(!fee_loss_budget_exhausted_for(3.0, Some(63.76), Some(31.0), true));
         assert!(fee_loss_raised_active(Some(30.0), true));
         assert!(!fee_loss_raised_active(Some(30.0), false));
         // Parallel batch slot cap under base vs raised budget:
@@ -1489,11 +1490,9 @@ mod tests {
         let base = fee_loss_budget_for(Some(63.76), Some(30.0), false);
         let raised = fee_loss_budget_for(Some(63.76), Some(30.0), true);
         assert!(!fee_loss_batch_full(1.5, 0, 0.35, base), "first slot always allowed");
-        assert!(!fee_loss_batch_full(1.5, 1, 0.35, base), "1.85 < 2: second slot allowed");
-        assert!(fee_loss_batch_full(1.5, 2, 0.35, base), "2.20 >= 2: third slot blocked");
-        assert!(!fee_loss_batch_full(1.5, 2, 0.35, raised), "raised: third slot allowed");
-        assert!(!fee_loss_batch_full(5.5, 1, 0.35, raised), "5.85 < 6");
-        assert!(fee_loss_batch_full(5.5, 2, 0.35, raised), "6.20 >= 6: blocked");
+        assert!(!fee_loss_batch_full(1.5, 2, 0.35, base), "#108 budget 40: slots allowed");
+        assert!(!fee_loss_batch_full(39.5, 1, 0.35, raised), "39.85 < 40");
+        assert!(fee_loss_batch_full(39.5, 2, 0.35, raised), "40.20 >= 40: blocked");
         assert!(!fee_loss_batch_full(99.0, 3, 0.35, None), "unknown budget never blocks slots");
         assert!(reclaim_defer(Some(15.0), Some(71.0), &[Some(3600)]));
         assert!(!reclaim_defer(Some(14.9), Some(100.0), &[Some(3600)]), "escrow needed");
