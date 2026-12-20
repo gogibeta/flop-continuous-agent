@@ -102,14 +102,41 @@ if (env.SDK_MAX_MULT) {
 }
 if (!miner || !model || !endpoint) fail('MINER, MODEL and ENDPOINT are required');
 if (!endpoint.startsWith('https://')) fail(`ENDPOINT must be an https origin, got: ${endpoint}`);
-if (via !== 'offer') fail(`multi-turn is signed-offer only, VIA must be offer, got: ${via}`);
+const isBare = via === 'bare';
+if (via !== 'offer' && !isBare) fail(`multi-turn VIA must be offer or bare, got: ${via}`);
+// Bare-open (#115, user-authorized canary 20 Dec): caller-set
+// maxTurns/maxDuration via pallet openChannel, no signed-offer
+// terms (minEscrow/maxDuration/expiry do not bind). Escrow floor
+// is on-chain: reservationRate x duration x
+// unconsentedReservationTariff (41335978835 raw live 20 Dec,
+// maxUnconsentedSessionBlocks 14400) — escrow 0.5 therefore caps
+// settleable allowance at ~12.1M Gn (~0.24 voucher); sizing must
+// fund floor x1.02+, verified live pre-open below, hard cap
+// BARE_ESCROW_CAP (default 1.5) and balance floor. Enclave key is
+// pinned from a fresh POST /session/offer or a live listed offer;
+// identity/info/ack/checkpoint/coop-close path is identical.
 if (!(Number.isInteger(turns) && turns >= 2 && turns <= 128)) fail(`TURNS must be 2..128 for the multi bridge (auto ladder 8..48, no 9-16 gap), got ${env.TURNS}`);
 // Long shape = turns>=17 OR duration>1200: auto rung0/1 run
 // 8/12 turns on 2400/3600s channels (the canary-truncation
 // fix) and need the 900s evidence close reserve, not 700s.
 const isLong = turns >= 17 || maxDurationSeconds > 1200;
 TURN_BUDGET_MS = isLong ? 900_000 : 700_000; // close buffer only; turn projection added separately
+// Bare short-duration (#115 canary01): fixed 900s reserve is half
+// an 1800s channel and truncates settleable ceiling below target;
+// scale reserve to duration/4 clamped 300-900s (evidence took
+// ~7m after close on canary2, allowance maturity is the binding
+// wait, not evidence, at high reservation rates).
+if (via === 'bare') TURN_BUDGET_MS = Math.min(900, Math.max(300, Math.floor(maxDurationSeconds / 4))) * 1000;
 const targetGn = Number(env.TARGET_GN || '0');
+// #116 close-early A/B: initiate cooperative close at turn-end
+// so miner DA/TOPLOC retirement overlaps the cap-allowance
+// wait instead of starting after it (~7m evidence, proven
+// canary). Same claim, same evidence gate; if the miner
+// rejects/queues, allowance wait + evidence poll + force
+// fallback below are unchanged. Daemon alternates by attempt.
+const closeEarly = env.CLOSE_EARLY === '1';
+let closeEarlyOutcome = null; // settled|rejected|pending|off
+let settleWaitMs = null;
 if (!(Number.isFinite(targetGn) && targetGn >= 0)) fail(`TARGET_GN must be a non-negative Gn target, got ${env.TARGET_GN}`);
 const expectedHistory = /32b/i.test(model)
   ? (turns >= 30 ? 24000 : turns >= 17 ? 16000 : 12000)
@@ -127,7 +154,9 @@ if (contextReset) {
 } else if (!(maxTokens >= 1024 && maxTokens <= 1536)) fail(`MAX_TOKENS must be 1024-1536 per turn (hard guard), got ${maxTokens}`);
 // Long channel (turns>=17 or duration>1200) is 2400-3600s;
 // short multi stays 600-1200s.
-if (isLong) {
+if (isBare) {
+  if (!(maxDurationSeconds >= 1200 && maxDurationSeconds <= 10800)) fail(`bare MAX_DURATION must be 1200-10800 (chain maxUnconsented 14400), got ${maxDurationSeconds}`);
+} else if (isLong) {
   if (!(maxDurationSeconds >= 2400 && maxDurationSeconds <= 3600)) fail(`long multi-turn MAX_DURATION must be 2400-3600, got ${maxDurationSeconds}`);
 } else if (!(maxDurationSeconds >= 600 && maxDurationSeconds <= 1200)) fail(`MAX_DURATION must be 600-1200, got ${maxDurationSeconds}`);
 if (!(feeEstimate > 0 && feeEstimate <= feeMax && feeMax <= 1.25)) fail(`fee estimate ${feeEstimate} outside (0, ${feeMax}] with fee_max <= 1.25 hard guard`);
@@ -145,7 +174,7 @@ if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
 // Tariff-escrow exemption (#99, user-approved 19 Dec): full-context
 // shape escrow is tariff-sized, fee ratio does not apply when
 // escrow >= max(0.5, targetGn*2e-8*1.1). Rust enforces live_min.
-const tariffExempt = (contextReset && escrowFlop >= Math.max(0.5, targetGn * 2e-8 * 1.1)) || (!contextReset && turns >= 2 && escrowFlop >= 0.5 && escrowFlop <= 1.0); // #101 retained tariff-sized
+const tariffExempt = isBare || (contextReset && escrowFlop >= Math.max(0.5, targetGn * 2e-8 * 1.1)) || (!contextReset && turns >= 2 && escrowFlop >= 0.5 && escrowFlop <= 1.0); // #101 retained tariff-sized
 if (!tariffExempt && feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
 if (turns >= 17 && !(escrowFlop >= 1.0 && escrowFlop <= 2.5)) {
   fail(`long multi-turn (turns>=17) escrow must be 1.0-2.5, got ${env.MAX_FLOP}`);
@@ -290,6 +319,7 @@ const nm = env.FLOP_CLI_NODE_MODULES || path.join(BASE, 'cli', 'node_modules');
 const cc = (...p) => path.join(nm, '@flop-labs', 'sdk', 'dist', 'compute-channel', ...p);
 let sdk, Keyring, cryptoWaitReady, decodeAddress, randomAsU8a, u8aToHex;
 let createDirectSessionRuntime, ChannelSession, signOfferAcceptance, offerFromRow, cappedOfferText;
+let fetchSessionInfoProof, verifySessionInfoProof, modelIdentityHash;
 let STRUCTURED, encodeChatTurnEnvelope, u8aEq, decodeTextTurnOutput;
 let channelIdV1, forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob;
 try {
@@ -310,6 +340,7 @@ try {
   ({ SessionKey, ready } = await import(cc('crypto.js')));
   ({ buildVerifiedTurns } = await import(cc('dispute.js')));
   ({ TranscriptBlob } = await import(cc('da.js')));
+  ({ fetchSessionInfoProof, verifySessionInfoProof, modelIdentityHash } = await import(path.join(nm, '@flop-labs', 'sdk', 'dist', 'miner-admission.js')));
 } catch (e) {
   if (String(e.message).includes('RUNTIME_INCOMPATIBLE')) throw e;
   fail(`RUNTIME_INCOMPATIBLE: multi-turn SDK deep import failed from ${nm}: ${e.message}`, 75);
@@ -317,7 +348,7 @@ try {
 // Fail closed pre-open if the pinned SDK surface moved.
 for (const [name, fn] of Object.entries({
   createDirectSessionRuntime, ChannelSession, signOfferAcceptance, offerFromRow, cappedOfferText,
-  encodeChatTurnEnvelope, u8aEq, decodeTextTurnOutput, channelIdV1,
+  encodeChatTurnEnvelope, u8aEq, decodeTextTurnOutput, channelIdV1, fetchSessionInfoProof, verifySessionInfoProof, modelIdentityHash,
   forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob,
 })) {
   if (typeof fn !== 'function') fail(`RUNTIME_INCOMPATIBLE: SDK deep export ${name} missing (need 0.17.2)`, 75);
@@ -446,7 +477,7 @@ try {
       return Number(BigInt(b.offer.expiry ?? 0) - BigInt(a.offer.expiry ?? 0));
     });
   let signedList = pickSigned(mine);
-  if (!signedList.length && endpoint) {
+  if (!isBare && !signedList.length && endpoint) {
     // #111 free POST /session/offer: ask miner to freshly sign
     // one spot offer (no body/auth/escrow; SDK LongSession
     // requestOffer, live-verified 20 Dec). One POST per open —
@@ -472,16 +503,114 @@ try {
       console.error(`sdk multi bridge: POST /session/offer failed ${String(e?.message || e).slice(0, 120)}`);
     }
   }
-  const signed = signedList[0];
-  if (!signed) {
+  let bareChosenOffer = null;
+  if (isBare) {
+    // Pin enclave: fresh POST first (same #111 route), else any
+    // live listed offer from this miner/model (terms ignored).
+    let enclaveKey = null;
+    try {
+      const resp = await fetch(`${endpoint.replace(/\/+$/, '')}/session/offer`,
+        { method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(10_000) });
+      if (resp.status === 200) {
+        const text = await cappedOfferText(resp, 16 * 1024);
+        if (text !== undefined) {
+          const fresh = offerFromRow(JSON.parse(text));
+          if (sameAccount(fresh.offer.miner, miner) && u8aEq(fresh.offer.modelHash, identity.modelHash)) enclaveKey = fresh.offer.enclaveKey;
+          console.error(`sdk multi bridge: bare POST /session/offer enclave pinned=${!!enclaveKey}`);
+        }
+      } else console.error(`sdk multi bridge: bare POST /session/offer status=${resp.status}`);
+    } catch (e) { console.error(`sdk multi bridge: bare POST /session/offer failed ${String(e?.message || e).slice(0, 120)}`); }
+    if (!enclaveKey) {
+      const listed = mine.find(({ offer }) => !offer.forward && u8aEq(offer.modelHash, identity.modelHash)
+        && offer.precision === identity.precision && BigInt(offer.expiry ?? 0) > headBlock);
+      if (listed) enclaveKey = listed.offer.enclaveKey;
+    }
+    if (!enclaveKey) {
+      // Info-proof fallback (#115 live: quantnode POST /session/offer
+      // hangs >35s, mailbox empty, but /session/info-proof answers
+      // ready in ~5s): enclave signs fresh challenge over genesis +
+      // miner account + model identity + ready. Extract enclave_key,
+      // then verify signature/account/genesis/model against chain
+      // identity. Self-claimed account is the residual risk; bounded
+      // by escrow cap + reclaim, and session/info must match after open.
+      try {
+        const challenge = randomAsU8a(32);
+        const proof = await fetchSessionInfoProof(endpoint.replace(/\/+$/, ''), challenge);
+        const ekHex = proof?.enclave_key;
+        if (typeof ekHex === 'string' && /^[0-9a-f]{64}$/.test(ekHex)) {
+          const ek = Uint8Array.from(Buffer.from(ekHex, 'hex'));
+          const expectedIdentity = { ...identity, backendModelName: proof.model_identity?.backend_model_name || identity.registryModel };
+          const verified = verifySessionInfoProof(proof, {
+            genesisHash: rt.genesisHash, account: decodeAddress(miner), enclaveKey: ek,
+            challenge, modelIdentityHash: modelIdentityHash(expectedIdentity),
+          });
+          if (verified) { enclaveKey = ek; console.error('sdk multi bridge: bare enclave pinned via info-proof (ready, signature verified)'); }
+          else console.error('sdk multi bridge: bare info-proof verification failed');
+        }
+      } catch (e) { console.error(`sdk multi bridge: bare info-proof failed ${String(e?.message || e).slice(0, 120)}`); }
+    }
+    if (!enclaveKey) throw new Error('bare open refused pre-open: no fresh/live offer or info-proof to pin enclave key; no channel submitted');
+    // Miner rejects /session/open when escrow < its minimum
+    // (live 20 Dec: min 5.5 vs escrow 1.45, fee sunk, escrow
+    // reclaim). Known listed-offer minimum above escrow =
+    // refuse pre-open; no listed offer (info-proof supply)
+    // proceeds, minimum unknown.
+    const knownMins = mine.map(({ offer }) => offer.minEscrow).filter((v) => v !== undefined && v !== null);
+    if (knownMins.length && knownMins.every((v) => BigInt(v) > maxFlopRaw)) {
+      throw new Error(`bare open refused pre-open: miner minimum escrow ${knownMins[0]} > escrow ${escrowFlop}; no channel submitted`);
+    }
+    // Live floor + balance-floor guards, fail-closed pre-open.
+    const q = client.api.query;
+    const [rateRaw, capRaw, acct] = await Promise.all([
+      retry429(() => q.computeChannel.minerCapacityReservationRate(miner), 'bareRate'),
+      retry429(() => q.hwCalibration.benchmarkBurstCaps(miner), 'bareCap'),
+      retry429(() => q.system.account(rt.agentAddress), 'bareBalance'),
+    ]);
+    const cap = capRaw?.isSome ? BigInt(capRaw.unwrap().capGflopsPerSec.toString()) : 0n;
+    const rate = rateRaw?.isSome ? BigInt(rateRaw.unwrap().toString()) : cap;
+    const tariff = BigInt(client.api.consts.computeChannel.unconsentedReservationTariff.toString());
+    const maxBlocks = BigInt(client.api.consts.computeChannel.maxUnconsentedSessionBlocks.toString());
+    if (rt.maxDuration > maxBlocks) throw new Error(`bare duration ${rt.maxDuration} > maxUnconsentedSessionBlocks ${maxBlocks}; no channel submitted`);
+    if (rate <= 0n || cap <= 0n) throw new Error('bare open refused pre-open: miner has no live calibrated rate/cap; no channel submitted');
+    const floorRaw = rate * rt.maxDuration * tariff;
+    const bareCap = Number(env.BARE_ESCROW_CAP || '1.5');
+    if (!(bareCap > 0 && bareCap <= 2.5)) throw new Error(`BARE_ESCROW_CAP must be (0,2.5], got ${env.BARE_ESCROW_CAP}`);
+    if (escrowFlop > bareCap) throw new Error(`bare escrow ${escrowFlop} > canary cap ${bareCap}; no channel submitted`);
+    if (maxFlopRaw * 100n < floorRaw * 102n) throw new Error(`bare escrow ${escrowFlop} below live floor ${(Number(floorRaw)/1e18).toFixed(4)} x1.02 (rate=${rate} duration=${rt.maxDuration} tariff=${tariff}); no channel submitted`);
+    const freeRaw = BigInt(acct.data.free.toString());
+    const balFloor = Number(env.BALANCE_FLOOR_FLOP || '10');
+    const feeRaw = BigInt(Math.ceil(feeEstimate * 1e18));
+    if (freeRaw - maxFlopRaw - feeRaw < BigInt(Math.floor(balFloor * 1e18))) throw new Error(`bare open refused: balance ${(Number(freeRaw)/1e18).toFixed(3)} - escrow ${escrowFlop} - fee ${feeEstimate} below floor ${balFloor}; no channel submitted`);
+    console.error(`sdk multi bridge: bare open rate=${rate} cap=${cap} duration=${rt.maxDuration} floor=${(Number(floorRaw)/1e18).toFixed(4)} escrow=${escrowFlop} allowance_gn=${rate * rt.maxDuration} maxTurns=${turns}`);
+    const nonce = BigInt(u8aToHex(randomAsU8a(8)));
+    const expectedId = channelIdV1(rt.genesisHash, decodeAddress(rt.agentAddress), decodeAddress(miner), nonce);
+    let openedTx;
+    try {
+      openedTx = await rt.chain.openChannel({
+        miner, modelHash: identity.modelHash, measuredRoot: identity.measuredRoot,
+        decodePolicyHash: identity.decodePolicyHash, precision: identity.precision,
+        enclaveKey, agentKey: key.publicKey, maxTurns: turns,
+        maxDuration: rt.maxDuration, reattestEvery: 1, escrow: maxFlopRaw, nonce,
+      });
+    } catch (cause) {
+      if (cause && cause.name === 'FinalizedTransactionError') throw cause;
+      channelId = expectedId;
+      throw new Error(`bare open outcome unknown; reconcile this channel at finality before retrying (channel ${u8aToHex(expectedId)}) cause=${String(cause?.message || cause).slice(0,240)}`, { cause });
+    }
+    channelId = openedTx.channelId;
+    bareChosenOffer = { enclaveKey, maxTurns: turns };
+  }
+  const signed = isBare ? null : signedList[0];
+  if (!isBare && !signed) {
     const diag = mine.map(({ offer }) => `fwd=${!!offer.forward} model=${u8aEq(offer.modelHash, identity.modelHash)} prec=${offer.precision}/${identity.precision} minEsc=${offer.minEscrow} maxTurns=${offer.maxTurns} maxDur=${offer.maxDuration}/${rt.maxDuration} expiry=${offer.expiry} head=${headBlock}`).join(' | ');
     console.error(`sdk multi bridge: offer reject diag miner_offers=${mine.length} ${diag.slice(0, 900)}`);
     throw new Error(`no live signed offer matches the miner, model, escrow, duration and maxTurns>=${turns >= 17 ? 64 : turns}; verify the offer source or wait for fresh terms. No channel was submitted`);
   }
   // Try up to 3 offers: ancient-birth/invalid-tx is proven
   // never-included, safe to retry next offer (live 17 Dec).
-  let openedTx = null; let lastCause = null; let chosenOffer = signed.offer;
-  for (const cand of signedList.slice(0, 3)) {
+  let openedTx = isBare ? { channelId } : null; let lastCause = null;
+  let chosenOffer = isBare ? bareChosenOffer : signed.offer;
+  for (const cand of (isBare ? [] : signedList.slice(0, 3))) {
     const accepted = {
       agent: rt.agentAddress, offer: cand.offer, measuredRoot: identity.measuredRoot,
       decodePolicyHash: identity.decodePolicyHash, agentKey: key.publicKey, escrow: maxFlopRaw,
@@ -513,7 +642,7 @@ try {
       fs.writeFileSync(path.join(env.FLOP_DIR, 'state', `session_opened-${env.SESSION_ATTEMPT_ID}`), channelHex);
     }
   } catch { /* daemon falls back to its 900s cap */ }
-  console.error(`sdk multi bridge: channel ${channelHex} opened, offer maxTurns=${chosenOffer.maxTurns}`);
+  console.error(`sdk multi bridge: channel ${channelHex} opened via=${via} maxTurns=${chosenOffer.maxTurns}`);
 
   // --- session phase (mirrors runDirectSession) ---
   let session = null;
@@ -573,7 +702,7 @@ try {
       // Cap-allowance wait must not eat the 900s close reserve
       // (#96): stop waiting at expiry-900 and let reclaim track.
       const remaining = channel.openedAt + channel.maxDuration - block;
-      if (remaining <= 900n) {
+      if (remaining <= BigInt(Math.floor(TURN_BUDGET_MS / 1000))) {
         throw Object.assign(new Error(`cooperative close not settled; cap allowance wait hit close reserve remaining_blocks=${remaining} (reclaim tracks channel)`), { code: 'RECONCILIATION_UNKNOWN' });
       }
       await sleepMs(6000);
@@ -622,7 +751,7 @@ try {
       // failed once => force after 120s grace, not only at
       // expiry-900. Live 20 Dec: 8/8 sessions sat ~25m in
       // silent poll while voucher mint waited on this gate.
-      if (ev === true && channel.state === 'Open' && !expired && (remainingBlocks <= 900n || Date.now() - pollStartedMs > 120_000)) return 'force';
+      if (ev === true && channel.state === 'Open' && !expired && (remainingBlocks <= BigInt(Math.floor(TURN_BUDGET_MS / 1000)) || Date.now() - pollStartedMs > 120_000)) return 'force';
       if (Date.now() > deadline || (expired && ev !== true)) {
         throw Object.assign(new Error(`cooperative close not settled; evidence=${ev} state=${channel.state} expired=${expired} (reclaim tracks channel)`), { code: 'RECONCILIATION_UNKNOWN' });
       }
@@ -634,7 +763,50 @@ try {
     // Refresh session-auth challenge before cooperative close
     // too (ack-401 at settle stage, live 18 Dec) (#96).
     try { await Promise.race([rt.info(channelId, key), sleepMs(30_000).then(() => { throw new Error('pre-close info timeout 30s'); })]); } catch (e) { console.error(`sdk multi bridge: pre-close challenge refresh failed: ${e?.message || e}`); }
+    // #116 close-early: fire the coop close NOW (turn-end),
+    // then wait for allowance maturity concurrently. rt.close
+    // scans finalized events until channel expiry, so a miner
+    // that rejects early leaves the promise pending — never
+    // await it unbounded after allowance (race + grace below).
+    let early = null;
+    const settleStartedMs = Date.now();
+    if (closeEarly) {
+      console.error(`sdk multi bridge: close_early=1 initiating coop close at turn-end acked_gn=${ackedGn()}`);
+      early = rt.close(coopClaim(), key, undefined)
+        .then((result) => ({ result }), (error) => ({ error }));
+    } else closeEarlyOutcome = 'off';
     const scanFrom = await waitForSettlement();
+    settleWaitMs = Date.now() - settleStartedMs;
+    if (early) {
+      const raced = await Promise.race([
+        early, sleepMs(120_000).then(() => ({ pending: true })),
+      ]);
+      if (raced.result) {
+        closeEarlyOutcome = 'settled';
+        console.error(`sdk multi bridge: close_early settled during/just after allowance wait settle_wait_ms=${settleWaitMs}`);
+        return raced.result;
+      }
+      if (raced.error) {
+        if (raced.error?.code === 'TERMINAL_OUTCOME') throw raced.error;
+        closeEarlyOutcome = 'rejected';
+        console.error(`sdk multi bridge: close_early rejected (${String(raced.error?.message || raced.error).slice(0, 200)}) — normal close after allowance`);
+      } else {
+        // Miner accepted/queued but settle not finalized in
+        // grace: evidence may already be published. Poll it
+        // (force after grace when present, #112) instead of
+        // double-posting the same claim.
+        closeEarlyOutcome = 'pending';
+        console.error('sdk multi bridge: close_early pending after allowance+grace — evidence poll');
+        const polled = await pollEvidenceSettle(scanFrom);
+        if (polled !== 'force') return polled;
+        if (forceAttempted) throw new Error('force settle already attempted once');
+        forceAttempted = true;
+        const recheck = await retry429(() => rt.snapshot(channelId), 'snapshot');
+        if (recheck.channel?.state !== 'Open' || await evidencePresent() !== true || recheck.block > recheck.channel.openedAt + recheck.channel.maxDuration) throw Object.assign(new Error('force settle aborted: state/evidence changed on recheck (reclaim tracks channel)'), { code: 'RECONCILIATION_UNKNOWN' });
+        const forced = await rt.chain.forceSettle(forceClaim());
+        return { ...forced, cooperative: false, force_posted: true };
+      }
+    }
     try {
       const result = await retry429(() => rt.close(coopClaim(), key, scanFrom), 'close');
       if (!result) throw new Error('miner has no cooperative chain submitter');
@@ -706,8 +878,9 @@ try {
     // Settleable ceiling: Gn <= cap x elapsed at settle landing;
     // reserve the full 900s close reserve before expiry (#96,
     // was 300 while close reserve elsewhere was 900).
-    const settleableCeilingGn = capRate > 0n && opened.maxDuration > 900n
-      ? capRate * (opened.maxDuration - 900n) : 0n;
+    const reserveBlocks = BigInt(Math.floor(TURN_BUDGET_MS / 1000));
+    const settleableCeilingGn = capRate > 0n && opened.maxDuration > reserveBlocks
+      ? capRate * (opened.maxDuration - reserveBlocks) : 0n;
     console.error(`sdk multi bridge: cap_rate=${capRate} settleable_ceiling_gn=${settleableCeilingGn} history_tokens=${historyTokens}`);
     let lastInfoRefreshMs = Date.now();
     for (let t = 0; t < turns; t++) {
@@ -869,6 +1042,7 @@ try {
       per_turn_gn: receipts.map((r) => r.gN.toString()),
       per_turn_completion_tokens: receipts.map((r) => r.completionTokens?.toString() ?? null),
       stopped_reason: stoppedReason, evidence_status: outerEvidenceStatus,
+      close_early: closeEarly, close_early_outcome: closeEarlyOutcome, settle_wait_ms: settleWaitMs,
       context_tokens: historyTokens, target_gn: targetGn || null,
       per_turn_latency_ms: turnLatenciesMs,
       avg_turn_latency_ms: turnLatenciesMs.length ? Math.round(turnLatenciesMs.reduce((a, b) => a + b, 0) / turnLatenciesMs.length) : null,
@@ -876,7 +1050,7 @@ try {
       prompt_gen_reasons: promptGenReasons.slice(0, receipts.length),
       finish_reason: receipts[receipts.length - 1]?.finishReason,
       completion_tokens: receipts[receipts.length - 1]?.completionTokens?.toString(),
-      open_mode: 'sdk-multi',
+      open_mode: isBare ? 'sdk-multi-bare' : 'sdk-multi',
       max_fee_multiplier: `${sdkMaxMult}x`,
     }));
   } catch (cause) {

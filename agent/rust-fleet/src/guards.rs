@@ -852,7 +852,21 @@ pub fn provider_domain(endpoint: &str) -> String {
         && first.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
         && first.chars().skip(1).all(|c| c.is_ascii_digit())
         && first.chars().any(|c| c.is_ascii_digit());
-    if instance { rest.to_string() } else { host }
+    if instance { return rest.to_string(); }
+    // #116: flop-mining-9.thefmdev.com style fleets — first
+    // label ends -<digits>; strip the instance suffix so
+    // parallel slots + provider cooling act per fleet. Live
+    // 20 Dec bare batch herded 4 thefmdev miners, all died
+    // turn 3-5 fetch-failed.
+    if !rest.is_empty() {
+        if let Some((stem, num)) = first.rsplit_once('-') {
+            if !stem.is_empty() && !num.is_empty()
+                && num.chars().all(|c| c.is_ascii_digit()) {
+                return format!("{}.{}", stem, rest);
+            }
+        }
+    }
+    host
 }
 /// Own-history demotion (16 Dec opt): settle rate <50% after 2+
 /// own tries cools the miner 2h from its last own outcome. The
@@ -1607,7 +1621,9 @@ mod tests {
         assert_eq!(provider_domain("https://m36.flop.outcrop.vc"), "flop.outcrop.vc");
         assert_eq!(provider_domain("https://s5.v7k2m9x4.flop.surf.computer"), "v7k2m9x4.flop.surf.computer");
         assert_eq!(provider_domain("https://miner4.flopturnriver.dev"), "miner4.flopturnriver.dev");
-        assert_eq!(provider_domain("https://edge-07.f.tensormesh.app"), "edge-07.f.tensormesh.app");
+        assert_eq!(provider_domain("https://edge-07.f.tensormesh.app"), "edge.f.tensormesh.app");
+        assert_eq!(provider_domain("https://flop-mining-9.thefmdev.com"), "flop-mining.thefmdev.com");
+        assert_eq!(provider_domain("https://flop-mining-2.thefmdev.com"), provider_domain("https://flop-mining-9.thefmdev.com"));
     }
     #[test]
     fn capacity_gates_and_settleable_sizing() {

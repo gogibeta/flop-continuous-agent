@@ -171,7 +171,7 @@ case "$TURNS" in ''|*[!0-9]*) fail "TURNS must be an integer 1..128, got: $TURNS
 if [ "$TURNS" -lt 1 ] || [ "$TURNS" -gt 128 ]; then fail "TURNS must be 1..128 (auto ladder 8..48, explicit to 128; no 9-16 gap), got: $TURNS"; fi
 if [ "$TURNS" != "1" ]; then
   [ "$SESSION_OPEN_MODE" = "sdk" ] || fail "multi-turn (TURNS=$TURNS) requires sdk bridge mode"
-  [ "$VIA" = "offer" ] || fail "multi-turn (TURNS=$TURNS) is signed-offer only (force is maxTurns=1)"
+  [ "$VIA" = "offer" ] || [ "$VIA" = "bare" ] || fail "multi-turn (TURNS=$TURNS) VIA must be offer or bare (force is maxTurns=1)"
   [ -n "${PROMPTS_JSON:-}" ] || [ -n "${PROMPTS_FILE:-}" ] || fail "multi-turn requires PROMPTS_FILE or PROMPTS_JSON"
   SDK_BRIDGE="$SDK_MULTI_BRIDGE"
 fi
@@ -187,9 +187,12 @@ case "$ENDPOINT" in
   *) fail "ENDPOINT must be an https origin, got: $ENDPOINT" ;;
 esac
 case "$VIA" in
-  offer|force) ;;
-  *) fail "VIA must be offer or force, got: $VIA" ;;
+  offer|force|bare) ;;
+  *) fail "VIA must be offer, force or bare, got: $VIA" ;;
 esac
+# Bare-open canary (#115): funded only, escrow hard cap 1.5 in
+# bridge (BARE_ESCROW_CAP), balance floor 10 in bridge.
+if [ "$VIA" = "bare" ] && [ "${FUNDED_SDK:-0}" != "1" ]; then fail "bare-open is funded-only (FUNDED_SDK=1)"; fi
 # Escrow/fee caps: per-agent (daemon passes ESCROW_CAP_FLOP /
 # FEE_MAX_FLOP / SDK_MAX_MULT / FUNDED_SDK). Above fleet
 # defaults (escrow 2.5, fee 1.0, ceiling 48x bridge) honoured
@@ -200,7 +203,7 @@ esac
 # long (TURNS 17-30) at escrow exactly 1.0 may use duration
 # 3600 — duration only, no funded caps by copy-paste/bridge.
 FUNDED_SDK="${FUNDED_SDK:-0}"
-python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-48}" "$FUNDED_SDK" "$TURNS" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-48}, funded_sdk $FUNDED_SDK, turns $TURNS)"
+python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-48}" "$FUNDED_SDK" "$TURNS" "$VIA" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-48}, funded_sdk $FUNDED_SDK, turns $TURNS)"
 import sys
 esc, fee, fee_max, cap, duration = map(float, sys.argv[1:6])
 sdk = sys.argv[6] == "sdk"
@@ -218,10 +221,11 @@ except ValueError:
 # Escrow floor 1.0 binds turns>=17 here and every auto session
 # by daemon formula max(1.0,2fee,live_min,target tariff) cap2.5.
 long_mode = turns >= 17 or duration > 1200
-long_ok = (not long_mode) or (2400 <= duration <= 3600 and esc <= 2.5 and (turns < 17 or esc >= 1.0))
+bare = len(sys.argv) > 10 and sys.argv[10] == "bare"
+long_ok = (1200 <= duration <= 10800 and esc <= 1.5) if bare else ((not long_mode) or (2400 <= duration <= 3600 and esc <= 2.5 and (turns < 17 or esc >= 1.0)))
 # Multi-turn (auto/explicit) may use a 3600s channel under CLI
 # guards — duration only, escrow/fee/mult hard caps unchanged.
-max_duration = 3600 if (funded or turns > 1) else 1200
+max_duration = 10800 if bare else (3600 if (funded or turns > 1) else 1200)
 ok = (0.5 <= esc <= cap <= hard_cap and 0 < fee <= fee_max <= hard_fee
       and 600 <= duration <= max_duration and long_ok
       and (not sdk or 0 < sdk_mult <= hard_mult))
@@ -254,6 +258,7 @@ if [ "$SESSION_OPEN_MODE" = "sdk" ]; then
         "ESCROW_CAP_FLOP=$ESCROW_CAP_FLOP" "SDK_MAX_MULT=${SDK_MAX_MULT:-48}" "FUNDED_SDK=${FUNDED_SDK:-0}"
         "TURNS=$TURNS" "HISTORY_TOKENS=${HISTORY_TOKENS:-16000}"
         "TARGET_GN=${TARGET_GN:-0}" "WRAPPER_TIMEOUT_SECS=$WRAPPER_TIMEOUT_SECS" "CONTEXT_RESET=${CONTEXT_RESET:-0}"
+        "BARE_ESCROW_CAP=${BARE_ESCROW_CAP:-1.5}" "BALANCE_FLOOR_FLOP=${BALANCE_FLOOR_FLOP:-10}" "CLOSE_EARLY=${CLOSE_EARLY:-0}"
     node "$SDK_BRIDGE"
   )
 else
@@ -731,6 +736,9 @@ row = {
     "avg_turn_latency_ms": obj.get("avg_turn_latency_ms"),
     "context_tokens": obj.get("context_tokens"),
     "target_gn": obj.get("target_gn"),
+    "close_early": obj.get("close_early"),
+    "close_early_outcome": obj.get("close_early_outcome"),
+    "settle_wait_ms": obj.get("settle_wait_ms"),
 }
 tmp = dst + ".tmp." + str(os.getpid())
 json.dump(row, open(tmp, "w"), indent=2); os.replace(tmp, dst)

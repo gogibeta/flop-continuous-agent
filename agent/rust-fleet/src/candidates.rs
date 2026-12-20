@@ -53,6 +53,22 @@ pub struct Candidate {
     pub voided_count: f64,
     pub force_expired: f64,
     pub fraud_upheld: f64,
+    /// Catalog uptime.ready24h (0..1) when known (#116 EV input).
+    pub ready24h: Option<f64>,
+    /// Catalog endpoint latencyMs when known (#116 EV input;
+    /// own-history latency EMA in engine overrides when present).
+    pub endpoint_latency_ms: Option<f64>,
+    /// Live signed-offer count when known (catalog offers);
+    /// 0 = bare-only supply via info-proof (#116), offer path
+    /// must not burn validation budget on it. Default 1.
+    pub offer_count: f64,
+    /// True when min_escrow is a real miner term (mailbox/
+    /// flopmesh row or catalog minEscrow present), false for
+    /// the catalog placeholder. Bare gate: miner rejects
+    /// /session/open when escrow < its minimum (live 20 Dec,
+    /// min 5.5 vs escrow 1.45, fee sunk) — known minimum
+    /// above the bare cap is NOT bare supply.
+    pub min_escrow_known: bool,
 }
 impl Candidate {
     /// Composite reliability: settled over all finished/failed
@@ -149,6 +165,9 @@ pub fn merge_candidates_ex(
     let mut hash_slug: BTreeMap<String, String> = BTreeMap::new();
     let mut miner_paid_per_gn: BTreeMap<String, f64> = BTreeMap::new();
     let mut miner_cap_gflops: BTreeMap<String, f64> = BTreeMap::new();
+    let mut miner_ready24h: BTreeMap<String, f64> = BTreeMap::new();
+    let mut miner_latency_ms: BTreeMap<String, f64> = BTreeMap::new();
+    let mut miner_offer_count: BTreeMap<String, f64> = BTreeMap::new();
     let cap_of = |o: &Value| -> Option<f64> {
         o.get("capGflopsPerSec").and_then(json_f64)
             .or_else(|| o.get("calibration").and_then(|c| c.get("capGflopsPerSec")).and_then(json_f64))
@@ -174,6 +193,12 @@ pub fn merge_candidates_ex(
             if let Some(cap) = cap_of(&c) {
                 miner_cap_gflops.insert(miner.clone(), cap);
             }
+            if let Some(r) = c.get("uptime").and_then(|u| u.get("ready24h")).and_then(json_f64) {
+                miner_ready24h.insert(miner.clone(), r);
+            }
+            if let Some(n) = c.get("offers").and_then(json_f64) {
+                miner_offer_count.insert(miner.clone(), n);
+            }
             let model = s(c.get("model"));
             let hash = s(c.get("modelHash"));
             if !hash.is_empty() && !model.is_empty() {
@@ -183,6 +208,9 @@ pub fn merge_candidates_ex(
                 for e in eps {
                     let origin = s(e.get("origin"));
                     if !origin.is_empty() && s(e.get("status")) == "ok" {
+                        if let Some(l) = e.get("latencyMs").and_then(json_f64).filter(|v| *v > 0.0) {
+                            miner_latency_ms.insert(miner.clone(), l);
+                        }
                         miner_endpoint.insert(miner.clone(), origin);
                         let slug = {
                             let m = s(e.get("model"));
@@ -330,8 +358,16 @@ pub fn merge_candidates_ex(
             voided_count: 0.0,
             force_expired: 0.0,
             fraud_upheld: 0.0,
+            ready24h: miner_ready24h.get(&miner).copied(),
+            endpoint_latency_ms: miner_latency_ms.get(&miner).copied(),
+            offer_count: miner_offer_count.get(&miner).copied().unwrap_or(1.0),
+            min_escrow_known: true,
         };
-        if cand.min_escrow <= 0.0 || cand.min_escrow > cap || cand.max_duration < 600 {
+        // #116: signed-offer terms do not bind bare-open, so a
+        // miner whose minEscrow exceeds the scan cap is still
+        // bare supply (info-proof enclave pin). Keep rows up to
+        // the funded ceiling; offer path gates on escrow_cap.
+        if cand.min_escrow <= 0.0 || cand.min_escrow > cap.max(27.0) || cand.max_duration < 600 {
             // Master drops on snapshot terms before enrich; mailbox terms
             // can only replace them for candidates that pass here. (A
             // flopmesh row above cap with a cheaper mailbox offer is
@@ -491,7 +527,7 @@ pub fn merge_candidates_ex(
                 }
             }
         }
-        if cand.min_escrow > cap || cand.blacklisted || cand.active == Some(false) {
+        if cand.min_escrow > cap.max(27.0) || cand.blacklisted || cand.active == Some(false) {
             return;
         }
         out.push(cand);
@@ -516,14 +552,16 @@ pub fn merge_candidates_ex(
             let model = s(c.get("model")).to_lowercase();
             if miner.is_empty() || !model.contains("qwen3-14b") { continue; }
             if s(c.get("status")) != "ok" { continue; }
-            if c.get("offers").and_then(json_f64).unwrap_or(0.0) <= 0.0 { continue; }
+            // #116: offers=0 miners are bare-only supply (no
+            // signed offer exists; enclave pinned via info-proof).
+            // Offer path skips offer_count==0 catalog rows.
             let endpoint = miner_endpoint.get(&miner).cloned().unwrap_or_default();
             if endpoint.is_empty() { continue; }
             let rel = c.get("reliability").cloned().unwrap_or(Value::Null);
             let settled = rel.get("settled").and_then(json_f64).unwrap_or(0.0);
             let timeouts = rel.get("timeouts").and_then(json_f64).unwrap_or(0.0);
             let esc = c.get("minEscrow").and_then(flop_amount).filter(|v| *v > 0.0).unwrap_or(0.5);
-            if esc > cap { continue; }
+            if esc > cap.max(27.0) { continue; } // #116 bare supply, see add()
             out.push(Candidate {
                 miner: miner.clone(),
                 model_slug: s(c.get("model")),
@@ -551,6 +589,12 @@ pub fn merge_candidates_ex(
                 active: Some(true),
                 in_progress: None,
                 waiting: None,
+                ready24h: miner_ready24h.get(&miner).copied()
+                    .or_else(|| c.get("uptime").and_then(|u| u.get("ready24h")).and_then(json_f64)),
+                endpoint_latency_ms: miner_latency_ms.get(&miner).copied(),
+                offer_count: c.get("offers").and_then(json_f64).unwrap_or(0.0),
+                min_escrow_known: c.get("minEscrow").and_then(flop_amount)
+                    .map(|v| v > 0.0).unwrap_or(false),
             });
         }
     }
@@ -631,6 +675,137 @@ pub fn reserved_share_ok(cap: f64, reserved: f64, cand_cap: Option<f64>, reliabi
     }
     reserved / cap <= 0.50
 }
+/// #115/#116 bare-open (unconsented channel, caller-set terms).
+/// Proven agent-06 20 Dec: 12/12 turns, Gn 15.943M, +0.3189
+/// voucher, escrow 1.15, fee ~1.18, cycle 59m (38m allowance
+/// wait). Signed-offer terms (minEscrow/maxDuration/expiry) do
+/// not bind; the on-chain escrow floor does:
+///   floor = reservationRate * duration * tariff
+/// tariff = unconsentedReservationTariff raw 41335978835 / 1e18
+/// (live 20 Dec). Settle allowance = rate * elapsed, so the
+/// voucher ceiling per hour is rate * 3600 * 2e-8 = rate*7.2e-5
+/// and settle cannot land before target_gn / rate seconds from
+/// open regardless of how fast turns finish.
+pub const BARE_TARIFF: f64 = 41_335_978_835.0 / 1e18;
+pub const BARE_ESCROW_CAP: f64 = 1.5;
+pub const BARE_TURNS: usize = 12;
+pub const BARE_TARGET_GN: f64 = 15_900_000.0;
+pub const BARE_MIN_RATE: f64 = 7_000.0;
+pub const BARE_FAST_RATE: f64 = 12_000.0;
+pub const VOUCHER_PER_GN: f64 = 2e-8;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BarePlan {
+    pub duration: u32,
+    pub escrow: f64,
+    pub floor: f64,
+    pub allowance_gn: f64,
+    /// Seconds from open until allowance covers target Gn.
+    pub settle_wait_secs: f64,
+    /// Estimated open->settled cycle: max(turn time, allowance
+    /// wait) + evidence/close allowance (420s proven ~7m;
+    /// close-early overlaps it with the wait, see bridge).
+    pub cycle_secs: f64,
+    pub expected_voucher: f64,
+    pub cost_flop: f64,
+    /// Expected voucher per hour (ranking score, #116 EV).
+    pub ev_per_hour: f64,
+    /// Expected voucher per FLOP spent (fee + tariff payable).
+    pub ev_per_flop: f64,
+}
+
+/// Hard bare gate (#114 evidence tier, no soft fallback: bare
+/// has no signed-offer race to fall back to, and escrow locks
+/// until settle/reclaim). min_escrow / max_duration / mailbox
+/// presence deliberately NOT gated — that is the supply bare
+/// unlocks. 14B only (full-context dossier shape proven).
+pub fn bare_gate_ok(c: &Candidate) -> bool {
+    c.is_14b()
+        && c.endpoint.starts_with("https://")
+        && c.reliability_score().map(|r| r >= 0.55).unwrap_or(false)
+        && c.settled_count >= 500.0
+        && c.cap_gflops.map(|v| v >= 100_000.0).unwrap_or(false)
+        && !c.blacklisted
+        && c.fraud_upheld <= 0.0
+        && c.active != Some(false)
+        && c.capacity_fits != Some(false)
+        && (!c.min_escrow_known || c.min_escrow <= BARE_ESCROW_CAP)
+}
+
+/// Size a bare session for a miner with live reservation
+/// `rate` (on-chain MinerCapacityReservationRate). Default
+/// proven shape duration 3600; fast shape rate>=12000 uses
+/// 2400 (A/B: same settle wait, less escrow lockup, tighter
+/// expiry). Escrow = floor x1.05 rounded up to cents (proven
+/// 1.15 on floors 1.089/1.103), hard cap 1.5; when 3600 busts
+/// the cap but 2400 fits with cycle headroom, use 2400.
+/// `latency_secs` = expected seconds per turn (own EMA or
+/// default), `fee` = live open fee estimate.
+/// p_settle shrinks composite reliability toward the gate
+/// floor and blends ready24h: backtest 20 Dec on 158 own
+/// channel records showed raw rel/ready/cap do NOT predict
+/// our settles (AUC 0.41-0.49; latency 0.62), so EV ranking
+/// is mechanical (rate/cycle/cost) inside the hard gate,
+/// never a claim that reliability predicts settlement.
+pub fn bare_plan(c: &Candidate, rate: f64, fee: f64, latency_secs: f64) -> Option<BarePlan> {
+    if !bare_gate_ok(c) || rate < BARE_MIN_RATE || fee <= 0.0 {
+        return None;
+    }
+    let lat = if latency_secs > 0.0 { latency_secs } else { 60.0 };
+    let turn_secs = BARE_TURNS as f64 * lat;
+    let settle_wait = BARE_TARGET_GN / rate;
+    let preferred: u32 = if rate >= BARE_FAST_RATE { 2400 } else { 3600 };
+    let mut chosen = None;
+    for duration in [preferred, 3600, 2400] {
+        if chosen.is_some() { break; }
+        // Expiry headroom: turns + allowance wait overlap, then
+        // evidence/close needs >=600s inside the channel.
+        if turn_secs.max(settle_wait) + 600.0 > duration as f64 { continue; }
+        let floor = rate * duration as f64 * BARE_TARIFF;
+        let need = if c.min_escrow_known { (floor * 1.05).max(c.min_escrow) } else { floor * 1.05 };
+        let escrow = (need * 100.0).ceil() / 100.0;
+        if escrow < 0.5 || escrow > BARE_ESCROW_CAP { continue; }
+        chosen = Some((duration, floor, escrow));
+    }
+    let (duration, floor, escrow) = chosen?;
+    let rel = c.reliability_score().unwrap_or(0.55).clamp(0.0, 1.0);
+    let ready = c.ready24h.unwrap_or(0.8).clamp(0.0, 1.0);
+    let p_settle = (0.55 + 0.45 * rel) * (0.7 + 0.3 * ready);
+    let expected_voucher = p_settle * BARE_TARGET_GN * VOUCHER_PER_GN;
+    let cycle_secs = turn_secs.max(settle_wait) + 420.0;
+    // Cost: open fee (sunk) + tariff payable on settled Gn.
+    // Escrow above payable is refunded on cooperative settle;
+    // it is lockup/reclaim exposure, not spend.
+    let cost_flop = fee + p_settle * BARE_TARGET_GN * VOUCHER_PER_GN;
+    Some(BarePlan {
+        duration,
+        escrow,
+        floor,
+        allowance_gn: rate * duration as f64,
+        settle_wait_secs: settle_wait,
+        cycle_secs,
+        expected_voucher,
+        cost_flop,
+        ev_per_hour: expected_voucher / (cycle_secs / 3600.0),
+        ev_per_flop: expected_voucher / cost_flop,
+    })
+}
+
+/// Signed-offer EV estimate for the bare-vs-offer mix (#116):
+/// same p_settle shrink, rung target, cycle = max(turn time,
+/// allowance wait at `rate` when known) + evidence. Unknown
+/// rate uses the proven 59m cycle. Bare wins only on higher
+/// expected voucher/hour; ties keep the signed path.
+pub fn offer_ev_per_hour(c: &Candidate, target_gn: f64, rate: Option<f64>, latency_secs: f64, turns: usize) -> f64 {
+    let rel = c.reliability_score().unwrap_or(0.4).clamp(0.0, 1.0);
+    let ready = c.ready24h.unwrap_or(0.8).clamp(0.0, 1.0);
+    let p_settle = (0.55 + 0.45 * rel) * (0.7 + 0.3 * ready);
+    let lat = if latency_secs > 0.0 { latency_secs } else { 60.0 };
+    let wait = rate.filter(|r| *r > 0.0).map(|r| target_gn / r).unwrap_or(2280.0);
+    let cycle = (turns as f64 * lat).max(wait) + 420.0;
+    p_settle * target_gn * VOUCHER_PER_GN / (cycle / 3600.0)
+}
+
 pub fn candidate_gate(c: &Candidate, cap: f64) -> Result<(), &'static str> {
     if !c.routable {
         return Err("not routable");
@@ -1243,7 +1418,9 @@ mod tests {
              "endpoints":[{"origin":"https://cat3.example","status":"ok","model":"qwen/qwen3-14b"}]}
         ]});
         let cands = merge_candidates(&[], &[], None, Some(&catalog), 2.5, false);
-        assert_eq!(cands.len(), 1);
+        // cat2 not-ready dropped; cat3 offers=0 kept as bare-only (#116)
+        assert_eq!(cands.len(), 2);
+        assert!(cands.iter().any(|c| c.miner == "cat3" && c.offer_count == 0.0));
         assert_eq!(cands[0].source, "catalog");
         assert_eq!(cands[0].max_duration, 0);
         assert!(candidate_gate(&cands[0], 2.5).is_ok());
@@ -1420,4 +1597,63 @@ mod tests {
         assert_eq!(nodata.reliability_score(), None);
         assert!(candidate_gate(&nodata, 2.5).is_ok(), "no data never gates");
     }
+    #[test]
+    fn bare_plan_proven_shape_and_gates_116() {
+        let (mb, fm) = fixture();
+        let base = merge_candidates(&mb, &fm, None, None, 2.5, false);
+        let mut c = base.iter().find(|c| c.miner == "m14").unwrap().clone();
+        c.settled_count = 2000.0; c.timeout_count = 1200.0;
+        c.offer_open_failed = 0.0; c.voided_count = 0.0; c.force_expired = 0.0;
+        c.cap_gflops = Some(237_107.0); c.ready24h = Some(0.95);
+        c.min_escrow = 9.0; c.min_escrow_known = true;
+        assert!(!bare_gate_ok(&c), "known minEscrow>cap rejected at miner open, not supply");
+        c.min_escrow_known = false; // catalog placeholder: unknown minimum
+        assert!(bare_gate_ok(&c), "unknown minimum is bare supply (info-proof)");
+        c.min_escrow = 0.5; c.min_escrow_known = true;
+        // Proven scale2 miner rate 7409: floor 1.1025, escrow 1.16
+        // by formula (manual canary used 1.15), duration 3600.
+        let plan = bare_plan(&c, 7409.0, 1.18, 60.0).expect("bare plan");
+        assert_eq!(plan.duration, 3600);
+        assert!((plan.floor - 1.1025).abs() < 0.001, "floor {}", plan.floor);
+        assert!((plan.escrow - 1.16).abs() < 1e-9);
+        assert!(plan.escrow <= BARE_ESCROW_CAP);
+        assert!((plan.settle_wait_secs - 2146.0).abs() < 2.0);
+        assert!(plan.ev_per_hour > 0.15 && plan.ev_per_hour < 0.45, "ev/h {}", plan.ev_per_hour);
+        // Fast shape rate>=12000 -> 2400s, cheaper lockup.
+        let fast = bare_plan(&c, 12_500.0, 1.18, 45.0).expect("fast plan");
+        assert_eq!(fast.duration, 2400);
+        assert!(fast.cycle_secs < plan.cycle_secs);
+        // Rate below floor / escrow busting cap at both durations.
+        assert!(bare_plan(&c, 6_999.0, 1.18, 60.0).is_none());
+        assert!(bare_plan(&c, 20_000.0, 1.18, 30.0).is_none(), "floor busts 1.5 cap");
+        // Hard gate: low reliability / settled / cap never bare.
+        let mut weak = c.clone(); weak.timeout_count = 4000.0;
+        assert!(!bare_gate_ok(&weak));
+        let mut few = c.clone(); few.settled_count = 499.0;
+        assert!(!bare_gate_ok(&few));
+        let mut lowcap = c.clone(); lowcap.cap_gflops = Some(99_999.0);
+        assert!(!bare_gate_ok(&lowcap));
+        // EV order: higher rate (shorter allowance wait) wins
+        // inside the gate; voucher/h ceiling = rate*7.2e-5.
+        let slow = bare_plan(&c, 7_100.0, 1.18, 60.0).unwrap();
+        assert!(plan.ev_per_hour > slow.ev_per_hour);
+        assert!(plan.ev_per_hour < 7409.0 * 7.2e-5);
+    }
+    #[test]
+    fn bare_supply_offers_zero_and_high_minescrow_116() {
+        let catalog = json!({"miners":[
+            {"account":"bareonly","model":"qwen/qwen3-14b","modelHash":"h14","status":"ok","offers":0,
+             "capGflopsPerSec":300000,"minEscrow":9.0,
+             "uptime":{"ready24h":0.9},
+             "reliability":{"settled":2000,"timeouts":1000,"offerOpenFailed":0,"voided":0,"forceOpenExpired":0,"fraudUpheld":0},
+             "endpoints":[{"origin":"https://bareonly.example","status":"ok","model":"qwen/qwen3-14b","latencyMs":500}]}
+        ]});
+        let cands = merge_candidates(&[], &[], None, Some(&catalog), 2.5, false);
+        let c = cands.iter().find(|c| c.miner == "bareonly").expect("offers=0 kept");
+        assert_eq!(c.offer_count, 0.0);
+        assert_eq!(c.ready24h, Some(0.9));
+        assert!(!bare_gate_ok(c), "known catalog minEscrow 9.0 > bare cap: miner would reject open");
+        assert!(candidate_gate(c, 2.5).is_err(), "offer path still gates minEscrow");
+    }
+
 }

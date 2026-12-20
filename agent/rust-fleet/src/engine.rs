@@ -940,6 +940,19 @@ impl Engine {
                 candidates.push(c);
             }
         }
+        // #116 bare supply union: hard-gated 14B miners (incl.
+        // offers=0 / minEscrow>cap rows the offer sorts bury)
+        // must survive truncation for the bare path.
+        let mut bare_sorted: Vec<_> = all.iter()
+            .filter(|c| crate::candidates::bare_gate_ok(c)).cloned().collect();
+        bare_sorted.sort_by(|a, b| b.reliability_score().unwrap_or(0.0)
+            .partial_cmp(&a.reliability_score().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal));
+        for c in bare_sorted.into_iter().take(80) {
+            if !candidates.iter().any(|x| x.miner == c.miner && x.model_hash == c.model_hash) {
+                candidates.push(c);
+            }
+        }
         let mut force: Vec<Candidate> = all
             .iter()
             .filter(|c| c.min_escrow <= 0.8)
@@ -1762,31 +1775,9 @@ impl Engine {
                 fee,
                 fee_loss_budget_now,
             ) { break; }
-            let req = if low {
-                self.catalog_path(st, inputs, &slot_ctx)
-                    .or_else(|| self.live_pick_path(st, inputs, &slot_ctx))
-                    .or_else(|| self.offer_path(st, inputs, &slot_ctx))
-            } else {
-                let signed = self.offer_path(st, inputs, &slot_ctx);
-                if signed.is_some() { signed } else {
-                    let cat_collected = reqs.iter().filter(|r| r.label == "catalog-14b").count() as u32;
-                    let cat_today = st.catalog_attempts_today(now) + cat_collected;
-                    let catalog = if catalog_allowed(mult, cat_today) {
-                        self.catalog_path(st, inputs, &slot_ctx)
-                    } else {
-                        st.log("INFO", &format!("spend: catalog path refused mult={} catalog_attempts_today={}/{} (signed-offer preferred)",
-                            mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()), cat_today, CATALOG_HIGH_MULT_DAILY_BUDGET), now);
-                        None
-                    };
-                    if catalog.is_some() { catalog }
-                    else if force_allowed(mult) { self.live_pick_path(st, inputs, &slot_ctx) }
-                    else {
-                        st.log("INFO", &format!("spend: live-pick force refused mult={} (>60x force disabled)",
-                            mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into())), now);
-                        None
-                    }
-                }
-            };
+            let cat_collected = reqs.iter().filter(|r| r.label == "catalog-14b").count() as u32;
+            let req = self.pick_slot_req(st, inputs, &slot_ctx,
+                st.catalog_attempts_today(now) + cat_collected);
             match req {
                 // Reserve worst-case fee (fee_max), not plan fee:
                 // a mult jump before open must not eat the reclaim
@@ -1857,22 +1848,8 @@ impl Engine {
                         + ((slot_ctx.turns.saturating_sub(1)) as f64) * 1536.0;
                     slot_ctx.excluded_miners = active.keys().cloned().collect();
                     slot_ctx.excluded_domains = active.values().map(|v| v.0.clone()).collect();
-                    let req = if low {
-                        self.catalog_path(st, inputs, &slot_ctx)
-                            .or_else(|| self.live_pick_path(st, inputs, &slot_ctx))
-                            .or_else(|| self.offer_path(st, inputs, &slot_ctx))
-                    } else {
-                        let signed = self.offer_path(st, inputs, &slot_ctx);
-                        if signed.is_some() { signed } else {
-                            let cat_today = st.catalog_attempts_today(now) + catalog_launched;
-                            let catalog = if catalog_allowed(mult, cat_today) {
-                                self.catalog_path(st, inputs, &slot_ctx)
-                            } else { None };
-                            if catalog.is_some() { catalog }
-                            else if force_allowed(mult) { self.live_pick_path(st, inputs, &slot_ctx) }
-                            else { None }
-                        }
-                    };
+                    let req = self.pick_slot_req(st, inputs, &slot_ctx,
+                        st.catalog_attempts_today(now) + catalog_launched);
                     match req {
                         Some(req) => {
                             reserved_total += req.escrow + g.fee_max.max(fee);
@@ -2077,6 +2054,196 @@ impl Engine {
     }
 
     /// 1) Catalog 14B choices, up to 3 gated candidates (master).
+
+    /// #116 bare-open eligibility: funded SDK only (wrapper +
+    /// bridge re-enforce), full-context auto rung>=2 shape.
+    /// Friends/low/starter never bare (escrow lockup + floor).
+    fn bare_eligible(&self, st: &AgentState, ctx: &SpendCtx) -> bool {
+        ctx.sdk_path && st.cfg.funded_sdk_approved && !ctx.low && !ctx.starter
+            && ctx.full_context && ctx.auto_rung.map(|r| r >= 2).unwrap_or(false)
+    }
+    /// Ranked bare candidates with live rate + EV plan (#116).
+    /// Capacity (rate/fits) is read on-chain, cached 60s;
+    /// unknown rate or fits=false never opens bare.
+    fn bare_ranked(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx)
+        -> Vec<(Candidate, crate::candidates::BarePlan, f64)>
+    {
+        if !self.bare_eligible(st, ctx) { return Vec::new(); }
+        let outcomes = st.miner_outcomes();
+        let mut pool: Vec<Candidate> = inputs.candidates.iter()
+            .filter(|c| crate::candidates::bare_gate_ok(c))
+            .filter(|c| !ctx.excluded_miners.contains(&c.miner)
+                && !ctx.excluded_domains.contains(&provider_domain(&c.endpoint))
+                && !self.miner_blocked_model(st, &c.miner, &c.model_slug, ctx.now)
+                && !self.registry.in_use_by_other(&c.miner, &st.cfg.address, ctx.now)
+                && !st.domain_cooled(&c.endpoint, ctx.now)
+                && !miner_busy(c.in_progress, c.waiting, &self.cfg.guards))
+            .cloned().collect();
+        // Dedup by miner (same miner, several model rows).
+        pool.sort_by(|a, b| a.miner.cmp(&b.miner));
+        pool.dedup_by(|a, b| a.miner == b.miner);
+        pool.sort_by(|a, b| b.reliability_score().unwrap_or(0.0)
+            .partial_cmp(&a.reliability_score().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal));
+        pool.truncate(32);
+        if !self.cfg.staging {
+            let jobs: Vec<String> = pool.iter().map(|c| c.miner.clone()).collect();
+            std::thread::scope(|sc| {
+                for chunk in jobs.chunks(8) {
+                    let chunk: Vec<_> = chunk.to_vec();
+                    sc.spawn(move || { for m in &chunk { self.capacity_cached(m); } });
+                }
+            });
+        }
+        let mut ranked = Vec::new();
+        for cand in pool {
+            let mc = match self.capacity_peek(&cand.miner) {
+                Some(Some(mc)) if mc.fits && mc.rate > 0 => mc,
+                _ => continue,
+            };
+            let lat = outcomes.get(&cand.miner)
+                .filter(|o| o.latency_samples > 0 && o.latency_ema_ms > 0.0)
+                .map(|o| o.latency_ema_ms / 1000.0)
+                .unwrap_or(ctx.ema_latency_secs);
+            if let Some(plan) = crate::candidates::bare_plan(&cand, mc.rate as f64, ctx.fee, lat) {
+                // Balance floor 10 on the slot-adjusted balance:
+                // parallel siblings already reserved theirs.
+                if ctx.balance - plan.escrow - ctx.fee < 10.0 { continue; }
+                ranked.push((cand, plan, mc.rate as f64));
+            }
+        }
+        ranked.sort_by(|a, b| b.1.ev_per_hour.partial_cmp(&a.1.ev_per_hour)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.1.ev_per_flop.partial_cmp(&a.1.ev_per_flop)
+                .unwrap_or(std::cmp::Ordering::Equal)));
+        ranked
+    }
+    /// #116 bare candidate path: EV-ranked, distinct
+    /// miner/provider vs siblings (excluded sets), fleet
+    /// registry claim before probe, wallet lock in execute
+    /// serializes opens (manual parallel nonce race 20 Dec).
+    fn bare_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<SessionRequest> {
+        let ranked = self.bare_ranked(st, inputs, ctx);
+        if ranked.is_empty() {
+            st.log("INFO", "spend: bare no candidate passed gate/rate/floor (rel>=0.55 settled>=500 cap>=100k rate>=7000 escrow<=1.5 balance-floor10)", ctx.now);
+            return None;
+        }
+        st.log("INFO", &format!("spend: bare ranked {} candidate(s); top miner={} rate={:.0} escrow={:.2} duration={} ev/h={:.4} cycle={:.0}m",
+            ranked.len(), ranked[0].0.miner, ranked[0].2, ranked[0].1.escrow,
+            ranked[0].1.duration, ranked[0].1.ev_per_hour, ranked[0].1.cycle_secs / 60.0), ctx.now);
+        for (cand, plan, rate) in ranked.into_iter().take(8) {
+            if !self.registry.claim_with_limit_ttl(&cand.miner, &st.cfg.address, ctx.now, ctx.parallel, 900) {
+                st.log("INFO", &format!("spend: bare miner {} fleet-busy/full — next candidate", cand.miner), ctx.now);
+                continue;
+            }
+            if !self.probe_ok_cool(st, &cand.endpoint, &cand.model_slug, &cand.miner, ctx.now, "bare") {
+                self.registry.release(&cand.miner, &st.cfg.address, ctx.now);
+                continue;
+            }
+            // Close-early A/B by attempt parity: even attempts
+            // close at turn-end, odd keep allowance-first.
+            let close_early = ctx.attempts % 2 == 0;
+            let prompts = prompt_pool::full_context_prompts(
+                ctx.prompt_idx, crate::candidates::BARE_TURNS, st.cfg.num as usize, ctx.attempts as usize);
+            let req = SessionRequest {
+                label: "bare-open".into(),
+                miner: cand.miner.clone(),
+                model: cand.model_slug.clone(),
+                endpoint: cand.endpoint.clone(),
+                escrow: plan.escrow,
+                fee_estimate: ctx.fee,
+                duration: plan.duration,
+                via: "bare".into(),
+                rpc: crate::rpc_pool::current(&self.cfg.rpc_url),
+                prompt: prompts[0].clone(),
+                prompts,
+                turns: crate::candidates::BARE_TURNS,
+                wanted_turns: crate::candidates::BARE_TURNS,
+                single_fallback_reason: String::new(),
+                prompt_idx: ctx.prompt_idx,
+                sdk_path: true,
+                sizing_reason: format!(
+                    "bare116[rate={:.0} floor={:.4} escrow={:.2} duration={} allowance_gn={:.0} settle_wait={:.0}s cycle_est={:.0}s ev_h={:.4} ev_flop={:.4} rel={:.3} ready24h={} min_escrow_offer={:.2} offers={:.0} close_early={}]",
+                    rate, plan.floor, plan.escrow, plan.duration, plan.allowance_gn,
+                    plan.settle_wait_secs, plan.cycle_secs, plan.ev_per_hour, plan.ev_per_flop,
+                    cand.reliability_score().unwrap_or(0.0),
+                    cand.ready24h.map(|r| format!("{:.3}", r)).unwrap_or_else(|| "-".into()),
+                    cand.min_escrow, cand.offer_count, close_early as u8),
+                context_tokens: 40_000,
+                cap_gflops: cand.cap_gflops,
+                target_gn: crate::candidates::BARE_TARGET_GN,
+                rung: ctx.auto_rung,
+                reliability_score: cand.reliability_score(),
+                full_context: true,
+                max_tokens: 256,
+                model_hash: cand.model_hash.clone(),
+                live_duration: plan.duration as i64,
+                close_early,
+            };
+            if let Some(d) = self.prepare_session(st, ctx, req) {
+                return Some(d);
+            }
+            st.log("INFO", "spend: bare recheck abort (no attempt counted) — next candidate", ctx.now);
+        }
+        None
+    }
+    /// One slot's pick, shared by initial batch + rolling
+    /// refill (#112/#116). Funded mix: bare vs signed-offer by
+    /// expected voucher/hour, loser path is the fallback; no
+    /// double-open (registry claim + excluded miners/domains).
+    fn pick_slot_req(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx, catalog_today: u32)
+        -> Option<SessionRequest>
+    {
+        if ctx.low {
+            return self.catalog_path(st, inputs, ctx)
+                .or_else(|| self.live_pick_path(st, inputs, ctx))
+                .or_else(|| self.offer_path(st, inputs, ctx));
+        }
+        let bare_ev = if self.bare_eligible(st, ctx) {
+            self.bare_ranked(st, inputs, ctx).first().map(|(_, p, _)| p.ev_per_hour)
+        } else { None };
+        let signed_ev = inputs.candidates.iter()
+            .filter(|c| c.is_14b() && c.offer_count > 0.0 && c.min_escrow <= 1.6
+                && !ctx.excluded_miners.contains(&c.miner))
+            .map(|c| crate::candidates::offer_ev_per_hour(
+                c, ctx.target_gn.max(1.0),
+                self.capacity_peek(&c.miner).and_then(|o| o).map(|mc| mc.rate as f64),
+                ctx.ema_latency_secs, ctx.turns))
+            .fold(0.0f64, f64::max);
+        let bare_first = bare_ev.map(|e| e > signed_ev).unwrap_or(false);
+        if bare_ev.is_some() {
+            st.log("INFO", &format!("spend: mix116 bare_ev_h={:.4} signed_ev_h={:.4} first={}",
+                bare_ev.unwrap_or(0.0), signed_ev, if bare_first { "bare" } else { "signed-offer" }), ctx.now);
+        }
+        let catalog = |eng: &Self| -> Option<SessionRequest> {
+            if catalog_allowed(ctx.mult, catalog_today) {
+                eng.catalog_path(st, inputs, ctx)
+            } else {
+                st.log("INFO", &format!("spend: catalog path refused mult={} catalog_attempts_today={}/{} (signed-offer preferred)",
+                    ctx.mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into()),
+                    catalog_today, CATALOG_HIGH_MULT_DAILY_BUDGET), ctx.now);
+                None
+            }
+        };
+        let force = |eng: &Self| -> Option<SessionRequest> {
+            if force_allowed(ctx.mult) { eng.live_pick_path(st, inputs, ctx) } else {
+                st.log("INFO", &format!("spend: live-pick force refused mult={} (>60x force disabled)",
+                    ctx.mult.map(|m| format!("{:.2}x", m)).unwrap_or_else(|| "unknown".into())), ctx.now);
+                None
+            }
+        };
+        if bare_first {
+            self.bare_path(st, inputs, ctx)
+                .or_else(|| self.offer_path(st, inputs, ctx))
+                .or_else(|| catalog(self))
+                .or_else(|| force(self))
+        } else {
+            self.offer_path(st, inputs, ctx)
+                .or_else(|| self.bare_path(st, inputs, ctx))
+                .or_else(|| catalog(self))
+                .or_else(|| force(self))
+        }
+    }
     fn catalog_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<SessionRequest> {
         // #110 mailbox stale: catalog miners are already offer-path
         // candidates (#109); serial catalog validation (10 choices x
@@ -2217,6 +2384,7 @@ impl Engine {
                 max_tokens: if ctx.full_context { 256 } else { 1536 },
                 model_hash: choice.model_hash.clone(),
                 live_duration: live_dur,
+                close_early: false,
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
@@ -2342,6 +2510,7 @@ impl Engine {
             max_tokens: 1536,
             model_hash: String::new(),
             live_duration: 0,
+                close_early: false,
         };
         let d = self.prepare_session(st, ctx, req);
         if d.is_none() {
@@ -2448,6 +2617,11 @@ impl Engine {
             if ctx.excluded_miners.contains(&cand.miner) || ctx.excluded_domains.contains(&provider_domain(&cand.endpoint)) || self.miner_blocked_model(st, &cand.miner, &cand.model_slug, ctx.now) {
                 continue;
             }
+            // #116 bare-only supply (offers=0) has no signed
+            // offer to validate; minEscrow>1.6 cannot pass the
+            // auto long gate. Neither burns gated budget here.
+            if cand.source == "catalog" && cand.offer_count <= 0.0 { continue; }
+            if ctx.auto_rung.is_some() && cand.min_escrow > 1.6 { continue; }
             // #99 audit: candidate_gate was dead code — fraud/
             // blacklist/inactive facts gate must actually run.
             if let Err(why) = crate::candidates::candidate_gate(cand, g.escrow_cap) {
@@ -2628,6 +2802,7 @@ impl Engine {
                 max_tokens: if ctx.full_context { 256 } else { 1536 },
                 model_hash: hash.clone(),
                 live_duration: live_dur,
+                close_early: false,
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
@@ -3030,6 +3205,11 @@ impl Engine {
             g.sdk_ceiling_mult_refuse.to_string()
         } else { "48".into() });
         env.insert("VIA".into(), req.via.clone());
+        // #116 bare guards re-enforced in wrapper+bridge:
+        // funded-only, escrow<=1.5, balance floor 10, close-early A/B.
+        env.insert("BARE_ESCROW_CAP".into(), "1.5".into());
+        env.insert("BALANCE_FLOOR_FLOP".into(), "10".into());
+        env.insert("CLOSE_EARLY".into(), if req.close_early { "1".into() } else { "0".into() });
         env.insert("FLOP_DIR".into(), st.cfg.base_dir.display().to_string());
         env.insert("AGENT".into(), st.cfg.address.clone());
         env.insert("KEYSTORE".into(), st.cfg.keystore.display().to_string());

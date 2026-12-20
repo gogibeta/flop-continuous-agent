@@ -17,7 +17,7 @@ pub struct SessionRequest {
     pub escrow: f64,
     pub fee_estimate: f64,
     pub duration: u32,
-    pub via: String, // offer | force (wrapper-validated)
+    pub via: String, // offer | force | bare (wrapper-validated)
     pub rpc: String, // live-pick may supply its own RPC for force
     pub prompt: String, // first turn (compat)
     pub prompts: Vec<String>, // all turns, env-only to bridge (never argv)
@@ -36,6 +36,7 @@ pub struct SessionRequest {
     pub max_tokens: u32, // per-shape output cap (256 full-context, else guard 1536)
     pub model_hash: String, // #111 exact live-offer re-verify before wrapper
     pub live_duration: i64, // #111 validated offer duration; mismatch aborts
+    pub close_early: bool, // #116 coop close at turn-end, overlaps allowance wait (A/B)
 }
 
 /// Session-open mode per agent (15 Dec 2026): state/session_open_mode
