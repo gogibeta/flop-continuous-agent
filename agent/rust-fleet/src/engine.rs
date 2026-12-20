@@ -182,7 +182,17 @@ pub struct SpendInputs {
     pub catalog: Vec<CatalogChoice>,
     pub live_pick: Option<(Value, i64)>, // (json, age_secs)
     pub mailbox: Vec<Value>,
+    pub mailbox_age_secs: i64, // 0 = fresh fetch this cycle; >0 = stale file fallback age (#105)
     pub flopmesh: Vec<Value>,
+}
+
+/// #105: paid-share collapse block only on a FRESH mailbox snapshot.
+/// A stale file fallback (mailbox API down) ages every
+/// recentPaidSettlementAt past the 2h window, manufacturing 0%.
+pub fn paid_share_blocks(sampled: usize, paid_recent: usize, mailbox_age_secs: i64) -> bool {
+    sampled >= 50
+        && mailbox_age_secs <= 900
+        && (paid_recent as f64 / sampled as f64) < 0.10
 }
 
 impl Engine {
@@ -778,15 +788,17 @@ impl Engine {
         }
         let cat_miners = cat_miners.or_else(|| st.get_json("catalog-miners.json"));
         // mailbox 300
-        let mailbox: Vec<Value> = match self.mailbox_snapshot() {
+        let (mailbox, mailbox_age_secs): (Vec<Value>, i64) = match self.mailbox_snapshot() {
             Some(rows) => {
                 st.put_json("mailbox-offers.json", &json!({"data": rows}));
-                rows
+                (rows, 0)
             }
-            None => st
-                .get_json("mailbox-offers.json")
-                .map(|v| rows_of(&v))
-                .unwrap_or_default(),
+            None => (
+                st.get_json("mailbox-offers.json")
+                    .map(|v| rows_of(&v))
+                    .unwrap_or_default(),
+                file_age_secs(&st.cfg.state_dir().join("mailbox-offers.json"), now),
+            ),
         };
         // live-pick (force candidate + fee source); last-good file kept
         let live_pick = match self.live_pick_snapshot() {
@@ -951,6 +963,7 @@ impl Engine {
                 catalog,
                 live_pick,
                 mailbox,
+                mailbox_age_secs,
                 flopmesh,
             },
             cheapest,
@@ -1219,6 +1232,7 @@ impl Engine {
                     catalog: Vec::new(),
                     live_pick: None,
                     mailbox: Vec::new(),
+                    mailbox_age_secs: 999_999,
                     flopmesh: Vec::new(),
                 },
                 cheapest,
@@ -1550,10 +1564,19 @@ impl Engine {
             if sampled > 0 {
                 st.put("network_paid_share_2h", &format!("{:.3} ({}/{})", share, paid_recent, sampled));
             }
-            if sampled >= 50 && share < 0.10 {
+            if paid_share_blocks(sampled, paid_recent, inputs.mailbox_age_secs) {
                 return refuse(st, &format!(
                     "network paid-share preflight: {:.1}% of {} mailbox miners paid in 2h (<10%, collapsed network, no attempt burned)",
                     share * 100.0, sampled));
+            }
+            if sampled >= 50 && share < 0.10 {
+                // #105: stale snapshot (mailbox 502, file fallback)
+                // makes every paid timestamp >2h by construction —
+                // fail open, other gates (live offer, reliability,
+                // capacity) still protect the spend.
+                st.log("WARN", &format!(
+                    "network paid-share preflight: {:.1}% of {} but mailbox snapshot stale {}s — fail-open (data outage, not proven stall)",
+                    share * 100.0, sampled, inputs.mailbox_age_secs), now);
             }
         }
         if known_count > 0 && balance - fee - reserve < escrow_floor(g, low) {
@@ -2189,7 +2212,9 @@ impl Engine {
             if gated >= if ctx.auto_rung.is_some() { 16 } else { 8 } {
                 break;
             }
-            if !cand.mailbox_present {
+            if !cand.mailbox_present
+                && !(inputs.mailbox_age_secs > 900 && cand.source == "flopmesh")
+            {
                 skips += 1;
                 if skips <= 3 {
                     st.log(
@@ -2584,30 +2609,39 @@ impl Engine {
             return staging_terms.map(|(e, d)| (e, d, 1024));
         }
         let cli = self.cli_path(st);
-        let args: Vec<String> = vec![
-            "--network".into(),
-            "testnet".into(),
-            "--rpc".into(),
-            crate::rpc_pool::current(&self.cfg.rpc_url),
-            "session".into(),
-            "offers".into(),
-            "--miner".into(),
-            miner.to_string(),
-            "--model-hash".into(),
-            model_hash.to_string(),
-            "--precision".into(),
-            "2".into(),
-            "--max-flop".into(),
-            escrow_cap.to_string(),
-            "--indexer".into(),
-            "https://mailbox.testnet.flop.network".into(),
-            "--json".into(),
-        ];
-        let _permit = self.bridge_permits.acquire();
-        let res = session::run_with_timeout(&cli, &args, &BTreeMap::new(), None, Duration::from_secs(90));
-        let start = res.stdout.find(['{', '['])?;
-        let v: Value = serde_json::from_str(&res.stdout[start..]).ok()?;
-        best_live_offer_full(&v, low, min_turns)
+        // #105: mailbox indexer down (502) must not block live-offer
+        // validation when flopmesh serves the same signed offers.
+        for indexer in ["https://mailbox.testnet.flop.network", "https://flopmesh.com"] {
+            let args: Vec<String> = vec![
+                "--network".into(),
+                "testnet".into(),
+                "--rpc".into(),
+                crate::rpc_pool::current(&self.cfg.rpc_url),
+                "session".into(),
+                "offers".into(),
+                "--miner".into(),
+                miner.to_string(),
+                "--model-hash".into(),
+                model_hash.to_string(),
+                "--precision".into(),
+                "2".into(),
+                "--max-flop".into(),
+                escrow_cap.to_string(),
+                "--indexer".into(),
+                indexer.into(),
+                "--json".into(),
+            ];
+            let _permit = self.bridge_permits.acquire();
+            let res = session::run_with_timeout(&cli, &args, &BTreeMap::new(), None, Duration::from_secs(90));
+            if let Some(start) = res.stdout.find(['{', '[']) {
+                if let Ok(v) = serde_json::from_str::<Value>(&res.stdout[start..]) {
+                    if let Some(found) = best_live_offer_full(&v, low, min_turns) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn execute_session_batch(&self, st: &AgentState, req: &SessionRequest, now: i64, mult: Option<f64>, batch_size: usize, batch_id: &str) -> Outcome {
@@ -4316,6 +4350,16 @@ pub fn voucher_detail(d: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paid_share_stale_snapshot_fails_open_105() {
+        assert!(super::paid_share_blocks(427, 0, 0), "fresh collapse blocks");
+        assert!(super::paid_share_blocks(427, 0, 900));
+        assert!(!super::paid_share_blocks(427, 0, 901), "stale fails open");
+        assert!(!super::paid_share_blocks(427, 0, 15_000));
+        assert!(!super::paid_share_blocks(427, 335, 0), "healthy share");
+        assert!(!super::paid_share_blocks(49, 0, 0), "small sample");
+    }
+
     use super::*;
     #[test]
     fn identity_cache_rules() {
