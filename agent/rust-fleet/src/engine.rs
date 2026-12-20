@@ -777,7 +777,7 @@ impl Engine {
         // catalog miners (30-min cache, master)
         let cat_miners = self.cached_json(
             "catalog-miners",
-            1800,
+            300, // #109 supply freshness
             "https://flop-catalog.firstset.xyz/v1/miners",
             30,
         );
@@ -820,7 +820,7 @@ impl Engine {
             &catalog_key,
             30,
             &format!(
-                "https://flop-catalog.firstset.xyz/v1/pick?model=Qwen/Qwen3-14B&max_escrow={}",
+                "https://flop-catalog.firstset.xyz/v1/pick?model=Qwen/Qwen3-14B&max_escrow={}&n=10",
                 cap_planck
             ),
             20,
@@ -918,6 +918,14 @@ impl Engine {
         let mut fm_sorted: Vec<_> = all.iter().filter(|c| c.source == "flopmesh").cloned().collect();
         crate::candidates::sort_long_offer_fc(&mut fm_sorted, now, true);
         for c in fm_sorted.into_iter().take(60) {
+            if !candidates.iter().any(|x| x.miner == c.miner && x.model_hash == c.model_hash) {
+                candidates.push(c);
+            }
+        }
+        // #109 catalog-source candidates union (ready 14B pool)
+        let mut cat_sorted: Vec<_> = all.iter().filter(|c| c.source == "catalog").cloned().collect();
+        crate::candidates::sort_long_offer_fc(&mut cat_sorted, now, true);
+        for c in cat_sorted.into_iter().take(80) {
             if !candidates.iter().any(|x| x.miner == c.miner && x.model_hash == c.model_hash) {
                 candidates.push(c);
             }
@@ -1916,7 +1924,7 @@ impl Engine {
         // #107: 2400s offer can settle rung2 8t (proven cycle
         // 1619s; capacity fit need<=75% duration still binding).
         // Strict 3600 starved agent-01 in flopmesh-only supply.
-        if live_dur < ctx.duration_wanted.min(2400) {
+        if live_dur < 1200 { // #109 1200s offers run scaled turns
             return Some(format!("offer duration {} < rung duration {}", live_dur, ctx.duration_wanted));
         }
         if offer_max_turns < ctx.turns as i64 {
@@ -1926,7 +1934,7 @@ impl Engine {
     }
     fn plan_duration_turns(&self, ctx: &SpendCtx, g: &crate::config::Guards, live_dur: i64, offer_max_turns: i64) -> (u32, usize) {
         if ctx.auto_rung.is_some() {
-            let duration = (live_dur.min(ctx.duration_wanted).max(2400.min(ctx.duration_wanted))) as u32;
+            let duration = live_dur.min(ctx.duration_wanted).max(1200) as u32; // #109
             let eff = escalation::turns_eff(ctx.turns, offer_max_turns, None, duration as i64, ctx.ema_latency_secs);
             (duration, eff)
         } else if ctx.turns > 8 {
@@ -1955,7 +1963,7 @@ impl Engine {
         let g = &g_owned;
         let mut gated = 0;
         for choice in &inputs.catalog {
-            if gated >= 6 { // #108
+            if gated >= 10 { // #109 pick n=10
                 break;
             }
             let miner = &choice.account;
@@ -2047,7 +2055,7 @@ impl Engine {
                 continue;
             }
             let (duration, turns_eff) = self.plan_duration_turns(ctx, g, live_dur, offer_max_turns);
-            if ctx.auto_rung.is_some() && turns_eff < 2 {
+            if ctx.auto_rung.is_some() && turns_eff < 4 { // #109 min proven shape
                 st.log("INFO", &format!("spend: catalog miner {} auto turns_eff={} <2 (ema={:.0}s duration={}) — skip, no counted downgrade", miner, turns_eff, ctx.ema_latency_secs, duration), ctx.now);
                 self.registry.release(miner, &st.cfg.address, ctx.now);
                 continue;
@@ -2081,7 +2089,7 @@ impl Engine {
                 sizing_reason: self.sizing_reason(ctx, escrow, "qwen/qwen3-14b", choice.cap_gflops, &sizing),
                 context_tokens: self.ctx_context(ctx, "qwen/qwen3-14b"),
                 cap_gflops: choice.cap_gflops,
-                target_gn: ctx.target_gn,
+                target_gn: if ctx.full_context { ctx.target_gn.min(turns_eff as f64 * 1_310_000.0) } else { ctx.target_gn }, // #109 scaled
                 rung: ctx.auto_rung,
                 reliability_score: None,
                 full_context: ctx.full_context,
@@ -2239,7 +2247,7 @@ impl Engine {
         // stale mailbox candidates burned the gated budget and
         // cooled miners 10m each while fee dip wasted (20 Dec).
         if inputs.mailbox_age_secs > 900 {
-            sorted.sort_by_key(|c| if c.source == "flopmesh" { 0 } else { 1 });
+            sorted.sort_by_key(|c| match c.source.as_str() { "flopmesh" => 0, "catalog" => 1, _ => 2 });
         }
         let mut gated = 0;
         let mut skips = 0;
@@ -2249,10 +2257,11 @@ impl Engine {
             }
             // #107: mailbox stale = only fresh flopmesh-source
             // candidates; stale rows burn gated budget + cool miners.
-            if inputs.mailbox_age_secs > 900 && cand.source != "flopmesh" {
+            if inputs.mailbox_age_secs > 900 && cand.source != "flopmesh" && cand.source != "catalog" {
                 continue;
             }
             if !cand.mailbox_present
+                && cand.source != "catalog"
                 && !(inputs.mailbox_age_secs > 900 && cand.source == "flopmesh")
             {
                 skips += 1;
@@ -2307,7 +2316,7 @@ impl Engine {
             if ctx.full_context && cand.model_slug.to_lowercase().contains("32b") {
                 continue;
             }
-            if ctx.auto_rung.is_some() && cand.max_duration < ctx.duration_wanted.min(2400) {
+            if ctx.auto_rung.is_some() && cand.max_duration > 0 && cand.max_duration < 1200 { // #109 duration-adaptive turns
                 continue;
             }
             gated += 1;
@@ -2327,7 +2336,7 @@ impl Engine {
                 st.cool_miner(&cand.miner, 10.0, ctx.now);
                 continue;
             }
-            let (live_min, live_dur, offer_max_turns) = match self.live_offer_turns(st, &cand.miner, &hash, ctx.low, ctx.escrow_cap, Some((cand.min_escrow, cand.max_duration)), ctx.turns, inputs.mailbox_age_secs > 900 || cand.source == "flopmesh") {
+            let (live_min, live_dur, offer_max_turns) = match self.live_offer_turns(st, &cand.miner, &hash, ctx.low, ctx.escrow_cap, Some((cand.min_escrow, cand.max_duration)), ctx.turns, inputs.mailbox_age_secs > 900 || cand.source == "flopmesh" || cand.source == "catalog") {
                 Some(x) => x,
                 None => {
                     st.log("INFO", &format!("spend: offer miner {} no live mailbox offer — cooling 10m", cand.miner), ctx.now);
@@ -2384,7 +2393,7 @@ impl Engine {
                 continue;
             }
             let (duration, turns_eff) = self.plan_duration_turns(ctx, g, live_dur, offer_max_turns);
-            if ctx.auto_rung.is_some() && turns_eff < 2 {
+            if ctx.auto_rung.is_some() && turns_eff < 4 { // #109 min proven shape
                 st.log("INFO", &format!("spend: offer miner {} auto turns_eff={} <2 (ema={:.0}s duration={}) — skip, no counted downgrade", cand.miner, turns_eff, ctx.ema_latency_secs, duration), ctx.now);
                 self.registry.release(&cand.miner, &st.cfg.address, ctx.now);
                 continue;
@@ -2420,7 +2429,7 @@ impl Engine {
                 sizing_reason: self.sizing_reason(ctx, escrow, &cand.model_slug, cand.cap_gflops, &sizing),
                 context_tokens: self.ctx_context(ctx, &cand.model_slug),
                 cap_gflops: cand.cap_gflops,
-                target_gn: ctx.target_gn,
+                target_gn: if ctx.full_context { ctx.target_gn.min(turns_eff as f64 * 1_310_000.0) } else { ctx.target_gn }, // #109 scaled
                 rung: ctx.auto_rung,
                 reliability_score: cand.reliability_score(),
                 full_context: ctx.full_context,

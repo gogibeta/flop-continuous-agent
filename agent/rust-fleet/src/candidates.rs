@@ -483,6 +483,56 @@ pub fn merge_candidates(
     for o in mailbox {
         add(o, "mailbox", &mut out);
     }
+    // #109 catalog miners as candidates: mailbox 502 + flopmesh
+    // list only ~38 offers starved the fleet while catalog had
+    // 389 ready 14B miners (337 with offers>0, 20 Dec). Catalog
+    // terms are unknown (minEscrow may be null, no duration):
+    // placeholder escrow 0.5 / duration 0, live-offer CLI check
+    // still binds before any spend. Reliability/cap from catalog.
+    if let Some(cm) = catalog_miners {
+        for c in rows_of(cm) {
+            let miner = s(c.get("account"));
+            let model = s(c.get("model")).to_lowercase();
+            if miner.is_empty() || !model.contains("qwen3-14b") { continue; }
+            if s(c.get("status")) != "ok" { continue; }
+            if c.get("offers").and_then(json_f64).unwrap_or(0.0) <= 0.0 { continue; }
+            let endpoint = miner_endpoint.get(&miner).cloned().unwrap_or_default();
+            if endpoint.is_empty() { continue; }
+            let rel = c.get("reliability").cloned().unwrap_or(Value::Null);
+            let settled = rel.get("settled").and_then(json_f64).unwrap_or(0.0);
+            let timeouts = rel.get("timeouts").and_then(json_f64).unwrap_or(0.0);
+            let esc = c.get("minEscrow").and_then(flop_amount).filter(|v| *v > 0.0).unwrap_or(0.5);
+            if esc > cap { continue; }
+            out.push(Candidate {
+                miner: miner.clone(),
+                model_slug: s(c.get("model")),
+                endpoint,
+                model_hash: s(c.get("modelHash")),
+                min_escrow: esc.max(0.5),
+                max_duration: 0,
+                routable: true,
+                source: "catalog".into(),
+                mailbox_present: false,
+                mailbox_min_escrow: None,
+                settle_rate: if settled + timeouts > 0.0 { Some(settled / (settled + timeouts)) } else { None },
+                settled_count: settled,
+                timeout_count: timeouts,
+                recent_paid_at: None,
+                capacity_free_slots: None,
+                capacity_fits: None,
+                paid_per_gn: miner_paid_per_gn.get(&miner).copied(),
+                cap_gflops: cap_of(&c).or_else(|| miner_cap_gflops.get(&miner).copied()),
+                offer_open_failed: rel.get("offerOpenFailed").and_then(json_f64).unwrap_or(0.0),
+                voided_count: rel.get("voided").and_then(json_f64).unwrap_or(0.0),
+                force_expired: rel.get("forceOpenExpired").and_then(json_f64).unwrap_or(0.0),
+                fraud_upheld: rel.get("fraudUpheld").and_then(json_f64).unwrap_or(0.0),
+                blacklisted: false,
+                active: Some(true),
+                in_progress: None,
+                waiting: None,
+            });
+        }
+    }
     // Dedup by (miner, modelHash or slug) keeping cheaper/longer (master).
     let mut dedup: BTreeMap<(String, String), Candidate> = BTreeMap::new();
     for c in out {
@@ -511,7 +561,7 @@ pub fn candidate_gate(c: &Candidate, cap: f64) -> Result<(), &'static str> {
     if !c.routable {
         return Err("not routable");
     }
-    if c.max_duration < 600 {
+    if c.max_duration < 600 && c.source != "catalog" {
         return Err("duration<600");
     }
     if c.min_escrow > cap {
@@ -916,7 +966,7 @@ pub fn catalog_choices(d: &Value, cap: f64) -> Vec<CatalogChoice> {
                     .unwrap_or(std::cmp::Ordering::Equal),
             )
     });
-    out.truncate(5);
+    out.truncate(10); // #109 pick n=10
     out
 }
 
@@ -1060,6 +1110,25 @@ mod tests {
         // mailbox row carries no endpoint, so discovery map decides
         let c = cands.iter().find(|c| c.miner == "mnoep").unwrap();
         assert_eq!(c.endpoint, "https://fresh.example");
+    }
+    #[test]
+    fn merge_catalog_miners_as_candidates_109() {
+        let catalog = json!({"miners":[
+            {"account":"cat1","model":"qwen/qwen3-14b","modelHash":"h14","status":"ok","offers":3,
+             "capGflopsPerSec":300000,"minEscrow":null,
+             "reliability":{"settled":900,"timeouts":100,"offerOpenFailed":50,"voided":0,"forceOpenExpired":0,"fraudUpheld":0},
+             "endpoints":[{"origin":"https://cat1.example","status":"ok","model":"qwen/qwen3-14b"}]},
+            {"account":"cat2","model":"qwen/qwen3-14b","modelHash":"h14","status":"not-ready","offers":3,
+             "endpoints":[{"origin":"https://cat2.example","status":"ok","model":"qwen/qwen3-14b"}]},
+            {"account":"cat3","model":"qwen/qwen3-14b","modelHash":"h14","status":"ok","offers":0,
+             "endpoints":[{"origin":"https://cat3.example","status":"ok","model":"qwen/qwen3-14b"}]}
+        ]});
+        let cands = merge_candidates(&[], &[], None, Some(&catalog), 2.5, false);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].source, "catalog");
+        assert_eq!(cands[0].max_duration, 0);
+        assert!(candidate_gate(&cands[0], 2.5).is_ok());
+        assert!(cands[0].reliability_score().unwrap() > 0.85);
     }
     #[test]
     fn merge_low_scan_prefers_affordable_mailbox_terms() {
