@@ -5,7 +5,7 @@
 - `bridges/` — Node scripts the daemon still shells out to:
   `run-settled-session.sh` (session-open wrapper: official
   `@flop-labs/cli` by default), `run-session-sdk.mjs` (funded-only
-  SDK-direct open, `maxFeeMultiplierRaw` per-agent (default 85x, max 100x; fee gate <=1.25 funded-only), enabled per agent via
+  SDK-direct open, `maxFeeMultiplierRaw` per-agent (default 85x, max 110x #118; fee gate <=1.38 funded-only), enabled per agent via
   `state/session_open_mode` = `sdk`), `run-session-sdk-multi.mjs`
   (multi-turn auto-escalation ladder DEFAULT every agent,
   18 Dec 2026 #95: flag `auto`/missing/`on`/invalid = persisted

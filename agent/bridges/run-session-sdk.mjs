@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // run-session-sdk.mjs — SDK-direct session open for FUNDED agents only
 // (15 Dec 2026, xiaoye6888/kvzuobai upgrade; ceiling raised to
-// 100x + fee gate 1.25 for funded SDK agents only, user 16 Dec).
+// 110x + fee gate 1.38 for funded SDK agents only, user 20 Dec #118).
 //
 // Why: @flop-labs/cli 0.12.2 calls SDK runDirectSession WITHOUT
 // maxFeeMultiplierRaw, so the SDK default 50x ceiling refuses every
@@ -11,9 +11,9 @@
 // prompt, maxFlop, maxTokens, maxDurationSeconds, via, endpoint,
 // indexerUrl, genesis-pinned FlopClient from the same keystore),
 // plus exactly one extra option: maxFeeMultiplierRaw = per-agent
-// SDK_MAX_MULT (default 85x, hard cap 100x).
+// SDK_MAX_MULT (default 85x, hard cap 110x #118; above = pre-open exit 75, zero burn).
 // Per-agent escrow cap (<=27 funded SDK agents, user-approved 17 Dec
-// 2026; wrapper hard-caps cli mode at 2.5), fee_max (<=1.25 funded
+// 2026; wrapper hard-caps cli mode at 2.5), fee_max (<=1.38 funded
 // SDK, daemon passes per-agent value; CLI path stays 1.0), ratio,
 // reserve and attempt guards are
 // enforced by the Rust daemon + wrapper before this runs; the bridge
@@ -32,7 +32,7 @@
 //   MINER MODEL ENDPOINT MAX_FLOP PROMPT VIA RPC MAX_DURATION
 //   MAX_TOKENS FEE_ESTIMATE FEE_MAX_FLOP ESCROW_CAP_FLOP
 //   KEYSTORE AGENT FLOP_SESSION_PW (password, env only, never logged)
-//   SDK_MAX_MULT (optional, default 85, hard-capped at 100)
+//   SDK_MAX_MULT (optional, default 85, hard-capped at 110)
 //   FLOP_INDEXER_URL (default https://mailbox.testnet.flop.network)
 //   FLOP_CLI_NODE_MODULES (override for staging; default
 //     <script dir>/cli/node_modules, where @flop-labs/cli 0.12.2 and
@@ -47,7 +47,7 @@ import { fileURLToPath } from 'node:url';
 const BASE = path.dirname(fileURLToPath(import.meta.url));
 const env = process.env;
 const DRY = process.argv.includes('--dry-run') || env.DRY_RUN === '1';
-const HARD_MAX_MULT = 100n;
+const HARD_MAX_MULT = 110n; // #118 funded cap; friends pass 48
 const SCALE = 10n ** 18n;
 
 function fail(msg, code = 1) {
@@ -71,7 +71,7 @@ const escrowCap = Number(env.ESCROW_CAP_FLOP || '2.5');
 let sdkMaxMult = HARD_MAX_MULT;
 if (env.SDK_MAX_MULT) {
   const n = Number(env.SDK_MAX_MULT);
-  if (!Number.isFinite(n) || n <= 0 || n > 100) fail(`SDK_MAX_MULT must be in (0,100], got ${env.SDK_MAX_MULT}`);
+  if (!Number.isFinite(n) || n <= 0 || n > 110) fail(`SDK_MAX_MULT must be in (0,110], got ${env.SDK_MAX_MULT}`);
   sdkMaxMult = BigInt(Math.floor(n));
 }
 if (!miner || !model || !endpoint || !prompt) fail('MINER, MODEL, ENDPOINT and PROMPT are required');
@@ -79,7 +79,7 @@ if (!endpoint.startsWith('https://')) fail(`ENDPOINT must be an https origin, go
 if (via !== 'offer' && via !== 'force') fail(`VIA must be offer or force, got: ${via}`);
 if (maxTokens !== 1536) fail(`MAX_TOKENS must stay 1536 (hard guard), got ${maxTokens}`);
 if (!(maxDurationSeconds >= 600 && maxDurationSeconds <= 1200)) fail(`MAX_DURATION must be 600-1200, got ${maxDurationSeconds}`);
-if (!(feeEstimate > 0 && feeEstimate <= feeMax && feeMax <= 1.25)) fail(`fee estimate ${feeEstimate} outside (0, ${feeMax}] with funded-SDK fee_max <= 1.25`);
+if (!(feeEstimate > 0 && feeEstimate <= feeMax && feeMax <= 1.38)) fail(`fee estimate ${feeEstimate} outside (0, ${feeMax}] with funded-SDK fee_max <= 1.38`);
 
 // Exact decimal FLOP -> raw bigint (no float rounding on escrow).
 function parseFlopRaw(s, name) {
@@ -239,7 +239,7 @@ try {
     endpoint,
     headers: {},
     indexerUrl,
-    maxFeeMultiplierRaw: sdkMaxMult * SCALE, // per-agent cap <=100x; 0n (disable) is never used
+    maxFeeMultiplierRaw: sdkMaxMult * SCALE, // per-agent cap <=110x #118; 0n (disable) is never used
   });
   // Same JSON shape the CLI --json prints (wrapper/daemon parity).
   console.log(JSON.stringify({

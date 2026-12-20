@@ -152,14 +152,14 @@ for N in $(seq 1 "$AGENT_COUNT"); do
     || die "AGENT_${NN}_ESCROW_CAP_FLOP must be 0.5-27.0, got $AGENT_CAP"
   eval "SDK_MULT_IN=\${AGENT_${NN}_SDK_MAX_MULT:-}"
   AGENT_SDK_MULT="${SDK_MULT_IN:-85}"
-  python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0 < v <= 100 else 1)" "$AGENT_SDK_MULT" \
-    || die "AGENT_${NN}_SDK_MAX_MULT must be (0,100], got $AGENT_SDK_MULT"
+  python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0 < v <= 110 else 1)" "$AGENT_SDK_MULT" \
+    || die "AGENT_${NN}_SDK_MAX_MULT must be (0,110], got $AGENT_SDK_MULT"
   eval "SDK_FEE_IN=\${AGENT_${NN}_SDK_FEE_MAX_FLOP:-}"
   AGENT_SDK_FEE="${SDK_FEE_IN:-1.0}"
-  python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0 < v <= 1.25 else 1)" "$AGENT_SDK_FEE" \
-    || die "AGENT_${NN}_SDK_FEE_MAX_FLOP must be (0,1.25], got $AGENT_SDK_FEE"
+  python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0 < v <= 1.38 else 1)" "$AGENT_SDK_FEE" \
+    || die "AGENT_${NN}_SDK_FEE_MAX_FLOP must be (0,1.38], got $AGENT_SDK_FEE"
   # Wallet lifecycle (17 Dec 2026): funded-sdk approval, default 0.
-  # Balance alone NEVER grants SDK/cap-5/100x; set 1 only for an
+  # Balance alone NEVER grants SDK/cap/110x; set 1 only for an
   # agent a human has approved (live fleet: agent-01/06 only).
   eval "APPROVED_IN=\${AGENT_${NN}_FUNDED_SDK_APPROVED:-}"
   AGENT_APPROVED="${APPROVED_IN:-0}"

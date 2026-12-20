@@ -14,8 +14,8 @@
 //!   funded-sdk  mode-balance >= 3.0 AND FUNDED_SDK_APPROVED=1 in the
 //!               agent's OWN run-loop.sh AND session_open_mode=sdk.
 //!               Hard-off below 3.0 exactly (no hysteresis): SDK
-//!               privileges (escrow cap <=5, fee <=1.25, ceiling
-//!               <=100x) exist only in this mode. Balance alone
+//!               privileges (escrow cap <=27, fee <=1.38, ceiling
+//!               <=110x #118) exist only in this mode. Balance alone
 //!               never grants them — a friend at 50 FLOP with
 //!               approved=0 stays funded-cli (cap 2.5, fee 1.0,
 //!               >=49x refused) forever until a human approves.
@@ -226,8 +226,8 @@ pub fn effective_caps(
     if mode.is_sdk() {
         (
             configured_escrow_cap.min(27.0),
-            configured_sdk_fee_max.min(1.25),
-            configured_sdk_ceiling.min(100.0),
+            configured_sdk_fee_max.min(1.38),
+            configured_sdk_ceiling.min(110.0),
         )
     } else {
         (configured_escrow_cap.min(2.5), 1.0, 49.0)
@@ -310,18 +310,18 @@ mod tests {
     #[test]
     fn friend_balance_never_grants_sdk() {
         // Friend at 50 FLOP, approved=0: funded-cli, CLI caps, even
-        // with session_open_mode=sdk and cap-5/1.25/100x config.
+        // with session_open_mode=sdk and cap/1.38/110x config (#118).
         assert_eq!(r(None, 50.0, false, true), BalanceMode::FundedCli);
         assert_eq!(r(Some(BalanceMode::FundedCli), 50.0, false, true), BalanceMode::FundedCli);
-        let (cap, fee, ceil) = effective_caps(BalanceMode::FundedCli, 5.0, 1.25, 100.0);
+        let (cap, fee, ceil) = effective_caps(BalanceMode::FundedCli, 5.0, 1.38, 110.0);
         assert_eq!((cap, fee, ceil), (2.5, 1.0, 49.0));
-        let (cap, fee, ceil) = effective_caps(BalanceMode::FundedSdk, 5.0, 1.25, 100.0);
-        assert_eq!((cap, fee, ceil), (5.0, 1.25, 100.0));
+        let (cap, fee, ceil) = effective_caps(BalanceMode::FundedSdk, 5.0, 1.38, 110.0);
+        assert_eq!((cap, fee, ceil), (5.0, 1.38, 110.0));
         // configured values above hard maxima clamp even in sdk mode
         let (cap, fee, ceil) = effective_caps(BalanceMode::FundedSdk, 99.0, 9.0, 900.0);
-        assert_eq!((cap, fee, ceil), (27.0, 1.25, 100.0));
+        assert_eq!((cap, fee, ceil), (27.0, 1.38, 110.0));
         for m in [BalanceMode::DipQueue, BalanceMode::Bootstrap] {
-            assert_eq!(effective_caps(m, 5.0, 1.25, 100.0), (2.5, 1.0, 49.0));
+            assert_eq!(effective_caps(m, 5.0, 1.38, 110.0), (2.5, 1.0, 49.0));
         }
     }
     #[test]

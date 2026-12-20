@@ -145,7 +145,7 @@ restore the step-1 backup archive. Re-migrate anytime with
 - Session open uses the official Node CLI by default; funded
   agents can opt into the SDK-direct bridge (`run-session-sdk.mjs`,
   `maxFeeMultiplierRaw` = per-agent `SDK_MAX_MULT`, default 85x,
-  max 100x, fee gate `SDK_FEE_MAX_FLOP` <=1.25 funded-only) via
+  max 110x #118, fee gate `SDK_FEE_MAX_FLOP` <=1.38 funded-only) via
   `state/session_open_mode` = `sdk`
   (write `cli` for instant rollback). Faucet
   signing and reclaim construction are native Rust. Reclaim live
@@ -153,8 +153,8 @@ restore the step-1 backup archive. Re-migrate anytime with
   `state/reclaim_native_mode` to `native` per agent when ready,
   or write `node` to any mode flag for instant per-agent rollback.
 - Guards are identical and hard-bounded: attempts >24, escrow
-  per-agent cap >5, CLI fee cap >1.0, SDK fee cap >1.25 or SDK
-  ceiling >100x are refused by the daemon. Automatic reclaim:
+  per-agent cap >5, CLI fee cap >1.0, SDK fee cap >1.38 or SDK
+  ceiling >110x are refused by the daemon. Automatic reclaim:
   funded budget is the timeout-scaled reserve cap; below-1
   agents queue and auto-submit at their affordable dip.
 - Multi-wallet: >1 wallet only for distinct real people;
@@ -177,7 +177,7 @@ claimable.
 | `dip-queue` | mode balance < 0.90 | >= 1.10 | escrow <=2.5, fee <=1.0, refuse >=49x; fee-dip sniper wakes **all** dip-queue agents |
 | `bootstrap` | 0.90-3.0 | <0.90 or >=3.0 | 0.5 floor / 0.6 prefer sizing, CLI, cap 2.5, fee 1.0, refuse >=49x |
 | `funded-cli` | >= 3.0 | < 2.60 | cap 2.5, fee 1.0, refuse >=49x |
-| `funded-sdk` | >= 3.0 **and** `FUNDED_SDK_APPROVED=1` in the agent's own `run-loop.sh` **and** `state/session_open_mode=sdk` | hard-off below 3.0 exactly | cap <=27, fee <=1.25, ceiling <=100x — only in this mode |
+| `funded-sdk` | >= 3.0 **and** `FUNDED_SDK_APPROVED=1` in the agent's own `run-loop.sh` **and** `state/session_open_mode=sdk` | hard-off below 3.0 exactly | cap <=27, fee <=1.38, ceiling <=110x — only in this mode |
 
 Balance alone never grants funded-sdk: a friend at 50 FLOP with
 approved=0 stays `funded-cli` forever until a human approves.

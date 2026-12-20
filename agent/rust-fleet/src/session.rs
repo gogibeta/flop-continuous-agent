@@ -25,7 +25,7 @@ pub struct SessionRequest {
     pub wanted_turns: usize, // turns wanted before offer/duration/force downgrade
     pub single_fallback_reason: String, // "" if multi; else why single (force_maxTurns1/offer_max_turns/duration/off)
     pub prompt_idx: usize,
-    pub sdk_path: bool, // funded SDK-direct open (per-agent ceiling <=100x) vs official CLI (49x gate)
+    pub sdk_path: bool, // funded SDK-direct open (per-agent ceiling <=110x #118) vs official CLI (49x gate)
     pub sizing_reason: String, // adaptive escrow audit trail (guards::adaptive_escrow)
     pub context_tokens: usize, // history trim band: short 16000; long ladder 24000/32000/36000
     pub cap_gflops: Option<f64>, // miner capGflopsPerSec when known (long gate >=1000)

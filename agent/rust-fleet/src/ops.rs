@@ -353,6 +353,19 @@ pub fn sniper_poll(engine: &Engine, state: &mut SniperState, write_triggers: boo
             );
         }
     }
+    // #119 surge tier machine: 30s poll, persisted fleet state.
+    // Tier entry (<=50x) also satisfies reclaim-defer submit
+    // (<=70x) and refill checks run per-cycle after settles;
+    // floors/fee-loss/breaker unchanged in spend.
+    let surge_path = cfg.root.join("flop-surge-state.json");
+    let mut surge = std::fs::read_to_string(&surge_path).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .map(|v| crate::surge::SurgeState::from_json(&v))
+        .unwrap_or_default();
+    let surge_changed = surge.poll(eval.mult, now);
+    if write_triggers || cfg.staging {
+        let _ = atomic_write_str_fast_if_changed(&surge_path, &surge.to_json().to_string());
+    }
     state.dip_hist.push(if eval.ok { eval.fee } else { None });
     state.dip_hist = state.dip_hist.iter().rev().take(3).rev().cloned().collect();
     state.reclaim_hist.push(if eval.ok { eval.mult } else { None });
@@ -371,6 +384,8 @@ pub fn sniper_poll(engine: &Engine, state: &mut SniperState, write_triggers: boo
         eval.reason,
         dip_count
     );
+    let mut msg = format!("{} surge_tier={}{}", msg, surge.tier,
+        if surge_changed { " SURGE_TIER_CHANGE" } else { "" });
     if !write_triggers || cfg.staging || cfg.dry_run {
         msg.push_str(" (report-only: no trigger written)");
         return msg;

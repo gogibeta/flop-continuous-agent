@@ -27,7 +27,7 @@ bash setup.sh
 | `AGENT_NN_KEYSTORE_FILE` + `AGENT_NN_PASSWORD` | Import an existing wallet per agent, or leave empty to generate a fresh ed25519 wallet (random password, mode 600). |
 | `PROXIES` / `PROXIES_FILE` | Optional, faucet-claim only, `user:pass@host:port` per line, no scheme. |
 | `FLOP_RPC_URL` | Default PublicNode testnet RPC. |
-| Guards | `MAX_SPENDS_PER_DAY=24`, `SPEND_MAX_ESCROW_FLOP=2.5` default, `AGENT_NN_ESCROW_CAP_FLOP` per-agent override (<=5, effective only on funded SDK path), `MIN_FREE_RESERVE_FLOP=1.2`, `FEE_MAX_FLOP=1.0` (CLI), optional per-agent `AGENT_NN_SDK_FEE_MAX_FLOP` (<=1.25) + `AGENT_NN_SDK_MAX_MULT` (<=100) for funded SDK agents — defaults conservative 1.0/85, hard-bounded in code. Escrow sizing is adaptive: identified compute value (catalog paid-rate x token Gn) +2.5%, bounded by cap/affordability/live-min buffer; a regime detector from own settled voucher deltas collapses sizing to measured value if vouchers stop equalling escrow. Chosen escrow + reason logged per session (`sizing=adaptive[...]`). |
+| Guards | `MAX_SPENDS_PER_DAY=24`, `SPEND_MAX_ESCROW_FLOP=2.5` default, `AGENT_NN_ESCROW_CAP_FLOP` per-agent override (<=5, effective only on funded SDK path), `MIN_FREE_RESERVE_FLOP=1.2`, `FEE_MAX_FLOP=1.0` (CLI), optional per-agent `AGENT_NN_SDK_FEE_MAX_FLOP` (<=1.38) + `AGENT_NN_SDK_MAX_MULT` (<=110, #118) for funded SDK agents — defaults conservative 1.0/85, hard-bounded in code. Escrow sizing is adaptive: identified compute value (catalog paid-rate x token Gn) +2.5%, bounded by cap/affordability/live-min buffer; a regime detector from own settled voucher deltas collapses sizing to measured value if vouchers stop equalling escrow. Chosen escrow + reason logged per session (`sizing=adaptive[...]`). |
 
 `.env` is gitignored. Never commit it.
 
@@ -75,7 +75,7 @@ Dry test without touching a live system:
   back to `auto`.
 - Fees: spends refuse at >=49x multiplier / fee >1.0 (CLI path)
   or above the per-agent SDK ceiling / fee gate (funded SDK
-  path; defaults 85x/1.0, live funded 100x/1.25) without burning
+  path; defaults 85x/1.0, live funded 110x/1.38 #118, above 110x skip zero-burn) without burning
   attempts; missing multiplier data refuses fail-closed.
   Low-balance wallets wake at fee <=0.24 and always stay CLI.
 - Session-open mode: default `cli`. Funded agents (balance >=3)
@@ -118,7 +118,7 @@ claimable.
 | `dip-queue` | mode balance < 0.90 | >= 1.10 | escrow <=2.5, fee <=1.0, refuse >=49x; fee-dip sniper wakes **all** dip-queue agents |
 | `bootstrap` | 0.90-3.0 | <0.90 or >=3.0 | 0.5 floor / 0.6 prefer sizing, CLI, cap 2.5, fee 1.0, refuse >=49x |
 | `funded-cli` | >= 3.0 | < 2.60 | cap 2.5, fee 1.0, refuse >=49x |
-| `funded-sdk` | >= 3.0 **and** `FUNDED_SDK_APPROVED=1` in the agent's own `run-loop.sh` **and** `state/session_open_mode=sdk` | hard-off below 3.0 exactly | cap <=5, fee <=1.25, ceiling <=100x — only in this mode |
+| `funded-sdk` | >= 3.0 **and** `FUNDED_SDK_APPROVED=1` in the agent's own `run-loop.sh` **and** `state/session_open_mode=sdk` | hard-off below 3.0 exactly | cap <=27, fee <=1.38, ceiling <=110x — only in this mode |
 
 Balance alone never grants funded-sdk: a friend at 50 FLOP with
 approved=0 stays `funded-cli` forever until a human approves.

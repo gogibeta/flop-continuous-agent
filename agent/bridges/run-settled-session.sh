@@ -49,7 +49,7 @@ VIA="${VIA:-offer}"
 # Session-open mode (15 Dec 2026): cli = official @flop-labs/cli
 # (SDK 50x default ceiling, daemon gates >=49x); sdk = funded-only
 # SDK-direct bridge run-session-sdk.mjs with maxFeeMultiplierRaw=
-# per-agent SDK_MAX_MULT (default 85x, hard cap 100x funded SDK
+# per-agent SDK_MAX_MULT (default 85x, hard cap 110x funded SDK #118
 # only, user 16 Dec; daemon gates above it, bridge re-reads chain
 # fail-closed pre-open, exit 75 = proven pre-open/no tx). The daemon
 # sets this per agent from state/session_open_mode; default cli.
@@ -197,7 +197,7 @@ if [ "$VIA" = "bare" ] && [ "${FUNDED_SDK:-0}" != "1" ]; then fail "bare-open is
 # FEE_MAX_FLOP / SDK_MAX_MULT / FUNDED_SDK). Above fleet
 # defaults (escrow 2.5, fee 1.0, ceiling 48x bridge) honoured
 # ONLY when FUNDED_SDK=1 (funded agent-01/06 user-approved:
-# ceiling 27, fee 1.25, 100x, long duration 3600). Multi-turn
+# ceiling 27, fee 1.38, 110x, long duration 3600). Multi-turn
 # bridge use by friends/low (FUNDED_SDK=0) hard-caps escrow
 # 2.5 / fee 1.0 / mult 48 / duration 1200, except regime-B
 # long (TURNS 17-30) at escrow exactly 1.0 may use duration
@@ -210,8 +210,8 @@ sdk = sys.argv[6] == "sdk"
 funded = sys.argv[8] == "1"
 turns = int(sys.argv[9])
 hard_cap = 27.0 if funded else 2.5
-hard_fee = 1.25 if funded else 1.0
-hard_mult = 100 if funded else 48
+hard_fee = 1.38 if funded else 1.0
+hard_mult = 110 if funded else 48
 try:
     sdk_mult = float(sys.argv[7])
 except ValueError:

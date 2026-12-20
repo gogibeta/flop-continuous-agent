@@ -50,15 +50,15 @@ watchdog in tmux. From then on everything is automatic:
   unlocked (2 clean settles at rung>=2) AND only while the live
   multiplier is <=30x — relock or a multiplier jump reverts to
   2.0 immediately; friends/CLI never get the raise (#97).
-- **Funded SDK-direct open (per-agent ceiling, default 85x, max 100x)**: `@flop-labs/cli` 0.12.2 has no
+- **Funded SDK-direct open (per-agent ceiling, default 85x, max 110x #118)**: `@flop-labs/cli` 0.12.2 has no
   flag to raise the SDK's default 50x ceiling, so funded agents
   (balance >=3, never low-balance) can opt into
   `agent/bridges/run-session-sdk.mjs`, which calls the official
   `@flop-labs/sdk` `runDirectSession` with the identical session
   object plus `maxFeeMultiplierRaw = SDK_MAX_MULT` from the agent's
-  own `run-loop.sh` (default 85x; live funded agents set 100x +
-  `SDK_FEE_MAX_FLOP=1.25`, user-approved 16 Dec 2026; hard bounds
-  100x/1.25 in daemon+wrapper+bridge; 0/disabled is never used).
+  own `run-loop.sh` (default 85x; live funded agents set 110x +
+  `SDK_FEE_MAX_FLOP=1.38`, user-approved 20 Dec 2026 #118, above 110x skip/zero-burn; hard bounds
+  110x/1.38 in daemon+wrapper+bridge; 0/disabled is never used).
   CLI/friends/low-balance keep fee cap 1.0 and the >=49x refusal
   whatever their run-loop says — funded caps are per-agent and
   effective only when balance >=3 and not low-balance. Enable per agent: `echo sdk > <agent>/state/session_open_mode`

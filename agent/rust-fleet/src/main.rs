@@ -23,6 +23,7 @@ mod registry;
 mod rpc_pool;
 mod session;
 mod state;
+mod surge;
 mod util;
 
 use config::{discover_agent, discover_agents, process_env_map, FleetConfig, Guards};
@@ -341,15 +342,18 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     assert!(guards::ceiling_refuse(g, None), "fail-closed");
     assert!(!guards::ceiling_refuse_path(g, Some(85.0), true));
     assert!(guards::ceiling_refuse_path(g, Some(85.01), true));
-    // Funded SDK raise matrix (16 Dec): 100x/1.25 ok, 101x/1.26 refuse, cli unchanged.
+    // Funded SDK raise matrix (#118): 110x/1.38 ok, 111x/1.39 refuse, cli unchanged.
     let mut raised = g.clone();
-    raised.sdk_ceiling_mult_refuse = 100.0;
-    raised.sdk_fee_max = 1.25;
-    raised.fee_max = 1.25;
-    assert!(!guards::ceiling_refuse_path(&raised, Some(100.0), true));
-    assert!(guards::ceiling_refuse_path(&raised, Some(101.0), true));
-    assert!(!guards::fee_too_high(&raised, 5.0, Some(1.25)));
-    assert!(guards::fee_too_high(&raised, 5.0, Some(1.26)));
+    raised.sdk_ceiling_mult_refuse = 110.0;
+    raised.sdk_fee_max = 1.38;
+    raised.fee_max = 1.38;
+    assert!(!guards::ceiling_refuse_path(&raised, Some(110.0), true));
+    assert!(guards::ceiling_refuse_path(&raised, Some(110.01), true));
+    assert!(!guards::fee_too_high(&raised, 5.0, Some(1.32396)));
+    assert!(guards::fee_too_high(&raised, 5.0, Some(1.39)));
+    // #118 fee-loss trap spot check (live 20 Dec agent-01 numbers).
+    assert!(!guards::fee_loss_budget_exhausted_above_floor(18.409258, Some(19.597417), Some(10.0), Some(110.0), false));
+    assert!(guards::fee_loss_budget_exhausted_above_floor(40.0, Some(100.0), Some(10.0), Some(110.0), false));
     assert!(guards::ceiling_refuse_path(&raised, Some(49.0), false));
     println!(
         "  opt16dec: signed-offer-first catalog<={}x-or-{}/day force<={}x high_mult>{}x budget={}/day breaker={}s probe=1 reclaim_defer bal>={} mult>{}x age<=12h spec_pin={}",
@@ -378,12 +382,12 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     assert_eq!(balance_mode::resolve(None, Some(50.0), 0.0, false, false, true).mode, balance_mode::BalanceMode::FundedCli, "friend bal50 approved=0 never SDK");
     assert_eq!(balance_mode::resolve(Some(balance_mode::BalanceMode::FundedSdk), Some(2.999999), 0.0, false, true, true).mode, balance_mode::BalanceMode::Bootstrap, "sdk hard-off below 3.0");
     assert_eq!(balance_mode::resolve(Some(balance_mode::BalanceMode::DipQueue), Some(1.10), 0.0, false, false, false).mode, balance_mode::BalanceMode::Bootstrap);
-    println!("  lifecycle17dec: dip-queue <0.90 enter / >=1.10 exit, bootstrap 0.90-3.0, funded-cli >=3.0 exit <2.60, funded-sdk >=3.0+approved(own run-loop)+session sdk hard-off <3.0; caps sdk-only escrow<=27 ceiling (adaptive sizing) fee<=1.25 ceil<=100x else 2.5/1.0/49x; sniper wakes all dip-queue; starter onboarding bootstrap-sized until first settle; stuck wallets kept (no replacement)");
+    println!("  lifecycle17dec: dip-queue <0.90 enter / >=1.10 exit, bootstrap 0.90-3.0, funded-cli >=3.0 exit <2.60, funded-sdk >=3.0+approved(own run-loop)+session sdk hard-off <3.0; caps sdk-only escrow<=27 ceiling (adaptive sizing) fee<=1.38 ceil<=110x #118 else 2.5/1.0/49x; sniper wakes all dip-queue; starter onboarding bootstrap-sized until first settle; stuck wallets kept (no replacement)");
     println!("  escalation18dec: auto ladder rungs 0:4t/full40k/2400s/7.5MGn 1:5t/full40k/2400s/9.375M 2:17t/24k/3600s/10M 3:24t/32k/3600s/15M 4:30t/36k/3600s/25M 5:40t/36k/3600s/32M 6:48t/36k/3600s/40M; full-context tariff escrow ratio-exempt user-approved; clean +1 settle-fail -2 turn-fail -1; parallel1 until 2 cleans rung>=2");
     assert_eq!(escalation::parse_flag("garbage"), escalation::FlagMode::Auto);
     assert_eq!(escalation::turns_eff(8, 1024, None, 1200, 103.0), 3, "old canary truncation reproduced");
     assert_eq!(escalation::turns_eff(12, 1024, None, 3600, 103.0), 12);
-    println!("  max108: high-mult budget 200/day spacing 0, fee-loss min(40,80% balance), breaker 6/600s, parallel funded<=6 friends<=3 user-ordered unlock, rung floor funded2/friends1, balance floor funded10/friends3");
+    println!("  max108/#118: cap110x funded fee<=1.38 (above skip zero-burn), high-mult budget 200/day spacing 0, fee-loss funded max(min(40,80% bal),ledger+80%(bal-10)) cap40/day friends min(40,80% bal), breaker 6/600s, parallel funded<=6 friends<=3, rung floor funded2/friends1, balance floor funded10/friends3");
     println!("  guard math spot checks: ok");
     println!("  reliability98: composite mailbox score settled/(settled+timeout+voided+force-expired+0.25*offer-open-failed) ranks all sorts, recent-paid<30m tier in ladder sort, fraud-upheld hard gate, fleet-shared miner outcomes + 2h turn/settle hard-fail cooldown, reserve covers up to 3 parked reclaims at 125x clamp");
     println!("self-test {}", if ok { "PASS" } else { "FAIL" });
@@ -608,7 +612,7 @@ fn main() {
         "mode-check" => {
             let prev = args.prev_mode.as_deref().and_then(balance_mode::BalanceMode::parse);
             let r = balance_mode::resolve(prev, args.balance, args.locked, args.locked_unknown, args.approved, args.session_sdk);
-            let v = balance_mode::resolution_json(&r, args.approved, args.session_sdk, false, "graduated", 5.0, 1.25, 100.0, util::now_epoch());
+            let v = balance_mode::resolution_json(&r, args.approved, args.session_sdk, false, "graduated", 5.0, 1.38, 110.0, util::now_epoch());
             println!("{}", serde_json::to_string_pretty(&v).unwrap());
             0
         }

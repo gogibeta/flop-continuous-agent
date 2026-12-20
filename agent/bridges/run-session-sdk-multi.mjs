@@ -40,9 +40,9 @@
 //  - One attempt per channel: the daemon counts one attempt for
 //    the whole session; this bridge never reopens/retries a turn.
 //  - Guards unchanged: escrow <= passed cap (<=27 funded only,
-//    <=2.5 friends/low), fee <= passed cap (<=1.25 funded,
+//    <=2.5 friends/low), fee <= passed cap (<=1.38 funded #118,
 //    <=1.0 friends/low), fee <=50% escrow, mult <=SDK_MAX_MULT
-//    (<=100x funded, 48x friends/low; daemon refuses >=49x)
+//    (<=110x funded #118, 48x friends/low; daemon refuses >=49x; >110 pre-open exit, zero burn)
 //    re-read fail-closed pre-open (exit 75 = proven no tx),
 //    max_tokens 1536/turn, duration 600-1200s.
 //
@@ -71,7 +71,7 @@ import { fileURLToPath } from 'node:url';
 const BASE = path.dirname(fileURLToPath(import.meta.url));
 const env = process.env;
 const DRY = process.argv.includes('--dry-run') || env.DRY_RUN === '1';
-const HARD_MAX_MULT = 100n;
+const HARD_MAX_MULT = 110n; // #118 funded cap; friends pass 48
 const SCALE = 10n ** 18n;
 let TURN_BUDGET_MS = 900_000; // set below: evidence close buffer (miner DA+TOPLOC+settle)
 
@@ -97,7 +97,7 @@ try { prompts = JSON.parse(env.PROMPTS_FILE ? fs.readFileSync(env.PROMPTS_FILE, 
 let sdkMaxMult = HARD_MAX_MULT;
 if (env.SDK_MAX_MULT) {
   const n = Number(env.SDK_MAX_MULT);
-  if (!Number.isFinite(n) || n <= 0 || n > 100) fail(`SDK_MAX_MULT must be in (0,100], got ${env.SDK_MAX_MULT}`);
+  if (!Number.isFinite(n) || n <= 0 || n > 110) fail(`SDK_MAX_MULT must be in (0,110], got ${env.SDK_MAX_MULT}`);
   sdkMaxMult = BigInt(Math.floor(n));
 }
 if (!miner || !model || !endpoint) fail('MINER, MODEL and ENDPOINT are required');
@@ -169,7 +169,7 @@ if (isBare) {
 } else if (isLong) {
   if (!(maxDurationSeconds >= 2400 && maxDurationSeconds <= 3600)) fail(`long multi-turn MAX_DURATION must be 2400-3600, got ${maxDurationSeconds}`);
 } else if (!(maxDurationSeconds >= 600 && maxDurationSeconds <= 1200)) fail(`MAX_DURATION must be 600-1200, got ${maxDurationSeconds}`);
-if (!(feeEstimate > 0 && feeEstimate <= feeMax && feeMax <= 1.25)) fail(`fee estimate ${feeEstimate} outside (0, ${feeMax}] with fee_max <= 1.25 hard guard`);
+if (!(feeEstimate > 0 && feeEstimate <= feeMax && feeMax <= 1.38)) fail(`fee estimate ${feeEstimate} outside (0, ${feeMax}] with fee_max <= 1.38 hard guard`);
 
 function parseFlopRaw(s, name) {
   const m = /^(\d+)(?:\.(\d{1,18}))?$/.exec(String(s).trim());
@@ -940,6 +940,18 @@ try {
         }
         if (channelDeadlineMs - Date.now() <= TURN_BUDGET_MS) {
           stoppedReason = outerStopped = `deadline: ${Math.max(0, Math.round((channelDeadlineMs - Date.now()) / 1000))}s left <= close budget`;
+          console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
+          break;
+        }
+      }
+      // #119 early latency abort (backtest: settled avg 73s vs
+      // unsettled 108s, avg90-110 settled 0/5): first turn >105s
+      // or avg of first 2 >100s -> settle acked prefix now.
+      if (ackedCheckpoint && turnLatenciesMs.length >= 1 && turnLatenciesMs.length <= 2) {
+        const firstMs = turnLatenciesMs[0];
+        const avg2Ms = turnLatenciesMs.length === 2 ? (turnLatenciesMs[0] + turnLatenciesMs[1]) / 2 : 0;
+        if ((turnLatenciesMs.length === 1 && firstMs > 105_000) || (turnLatenciesMs.length === 2 && avg2Ms > 100_000)) {
+          stoppedReason = outerStopped = `latency119: first=${Math.round(firstMs/1000)}s avg2=${Math.round(avg2Ms/1000)}s slow miner, settling acked prefix after ${turnLatenciesMs.length} turns`;
           console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
           break;
         }

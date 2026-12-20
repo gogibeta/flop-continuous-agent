@@ -74,8 +74,8 @@ pub fn miner_model_two_strikes(e: Option<&MinerOutcome>, now: i64) -> bool {
 /// (default, all low-balance agents): refuse at >=49x (CLI 0.12.2 has
 /// no override for the SDK 50x default). SDK-direct path (funded
 /// agents only, state/session_open_mode=sdk): refuse above the user
-/// per-agent cap (default 85x; live funded agent-01/06 100x, user
-/// 16 Dec 2026); exactly at cap is allowed (fee_max/ratio still
+/// per-agent cap (default 85x; live funded agent-01/06 110x, user
+/// 20 Dec 2026 #118; above 110x refuse/skip, zero burn); exactly at cap is allowed (fee_max/ratio still
 /// bind, and the bridge re-reads the chain multiplier fail-closed
 /// immediately before open).
 pub fn ceiling_refuse(g: &Guards, mult: Option<f64>) -> bool {
@@ -644,6 +644,50 @@ pub fn fee_loss_budget_exhausted_for(
 }
 pub fn fee_loss_budget_exhausted(nonsettled_fee_today: f64, balance: Option<f64>) -> bool {
     fee_loss_budget_exhausted_for(nonsettled_fee_today, balance, None, false)
+}
+/// #118 (20 Dec 2026) shrinking-budget trap fix, funded only.
+/// Old budget min(40, 80% of CURRENT balance) shrinks as fees are
+/// lost, so the ledger (accumulated at a higher balance) crosses
+/// it and refuses for the rest of the UTC day even with balance
+/// well above the hard floor (live 20 Dec: agent-01 ledger
+/// 18.409 > budget 15.678 at balance 19.597; agent-06 ledger
+/// 21.170 > budget 20.689 at balance 25.861 — both idle at ~100x
+/// under a keep-earning order). Funded budget is now the max of
+/// the old budget and `ledger + 80% of (balance - floor)`,
+/// still capped at the #108 absolute 40/day: remaining fee-loss
+/// headroom is 80% of the balance above the funded floor (10),
+/// so it reaches zero exactly as balance reaches the floor
+/// (the engine floor hard-stop still binds first) and a grant
+/// refill reopens headroom. Not unlimited: daily non-settled
+/// fees can never exceed 40, and settled fees never count.
+/// `floor=None` (friends/CLI/low) = old formula unchanged.
+pub fn fee_loss_budget_above_floor(
+    balance: Option<f64>,
+    floor: Option<f64>,
+    nonsettled_fee_today: f64,
+    mult: Option<f64>,
+    parallel_proven: bool,
+) -> Option<f64> {
+    let base = fee_loss_budget_for(balance, mult, parallel_proven)?;
+    let (Some(b), Some(f)) = (balance, floor) else { return Some(base) };
+    if !f.is_finite() || f < 0.0 || !nonsettled_fee_today.is_finite() {
+        return Some(base);
+    }
+    let headroom_budget = FEE_LOSS_BUDGET_CAP_FLOP
+        .min(nonsettled_fee_today.max(0.0) + (b - f).max(0.0) * FEE_LOSS_BUDGET_BALANCE_FRAC);
+    Some(base.max(headroom_budget))
+}
+pub fn fee_loss_budget_exhausted_above_floor(
+    nonsettled_fee_today: f64,
+    balance: Option<f64>,
+    floor: Option<f64>,
+    mult: Option<f64>,
+    parallel_proven: bool,
+) -> bool {
+    match fee_loss_budget_above_floor(balance, floor, nonsettled_fee_today, mult, parallel_proven) {
+        Some(budget) => nonsettled_fee_today >= budget && budget > 0.0,
+        None => false,
+    }
 }
 /// Parallel batch slot cap (#96 semantics, extracted for tests):
 /// stop adding slots once the already-collected siblings could
@@ -1357,20 +1401,22 @@ mod tests {
         assert!(!ceiling_refuse_path(&g(), Some(85.0), true));
         assert!(ceiling_refuse_path(&g(), Some(85.01), true));
         assert!(ceiling_refuse_path(&g(), Some(99.9), true));
-        // Funded SDK raise (16 Dec): 100x/fee 1.25 ok, 101x/1.26 refused;
+        // Funded SDK raise (#118): 110x/fee 1.38 ok, 111x refused;
         // CLI path unchanged at >=49x / fee 1.0 even with raised SDK caps.
         let mut raised = g();
-        raised.sdk_ceiling_mult_refuse = 100.0;
-        raised.sdk_fee_max = 1.25;
-        assert!(!ceiling_refuse_path(&raised, Some(100.0), true));
-        assert!(ceiling_refuse_path(&raised, Some(101.0), true));
+        raised.sdk_ceiling_mult_refuse = 110.0;
+        raised.sdk_fee_max = 1.38;
+        assert!(!ceiling_refuse_path(&raised, Some(110.0), true), "exactly 110x allowed");
+        assert!(ceiling_refuse_path(&raised, Some(110.01), true), "above 110x skip, zero burn");
+        assert!(ceiling_refuse_path(&raised, Some(111.0), true));
         assert!(ceiling_refuse_path(&raised, Some(49.0), false), "cli unchanged");
         assert!(!ceiling_refuse_path(&raised, Some(48.99), false));
         let mut sdk_fee = raised.clone();
         sdk_fee.fee_max = sdk_fee.sdk_fee_max; // agent_guards(sdk) effective
-        assert!(!fee_too_high(&sdk_fee, 5.0, Some(1.25)));
-        assert!(fee_too_high(&sdk_fee, 5.0, Some(1.26)));
-        assert!(fee_too_high(&sdk_fee, 2.5, Some(1.26)), "ratio+cap");
+        assert!(!fee_too_high(&sdk_fee, 5.0, Some(1.32396)), "110x fee 0.012036*110 passes 1.38 gate");
+        assert!(!fee_too_high(&sdk_fee, 5.0, Some(1.38)));
+        assert!(fee_too_high(&sdk_fee, 5.0, Some(1.39)));
+        assert!(fee_too_high(&sdk_fee, 2.5, Some(1.39)), "ratio+cap");
         assert!(fee_too_high(&raised, 5.0, Some(1.01)), "cli fee cap 1.0 unchanged");
         assert!(!fee_too_high(&raised, 5.0, Some(1.0)));
         // Reserve at 100x = timeout-scaled 1.5016 (existing formula).
@@ -1611,6 +1657,24 @@ mod tests {
         assert!(!fee_loss_batch_full(39.5, 1, 0.35, raised), "39.85 < 40");
         assert!(fee_loss_batch_full(39.5, 2, 0.35, raised), "40.20 >= 40: blocked");
         assert!(!fee_loss_batch_full(99.0, 3, 0.35, None), "unknown budget never blocks slots");
+        // #118 live trap: ledger > shrunk 80%-of-balance budget,
+        // balance above funded floor 10 -> headroom reopens.
+        // agent-01: bal 19.597417 ledger 18.409258 old budget 15.677934
+        assert!(fee_loss_budget_exhausted_for(18.409258, Some(19.597417), Some(100.0), false), "old formula refuses (trap)");
+        let b01 = fee_loss_budget_above_floor(Some(19.597417), Some(10.0), 18.409258, Some(110.0), false).unwrap();
+        assert!((b01 - (18.409258 + 0.8 * 9.597417)).abs() < 1e-9, "budget {b01}");
+        assert!(!fee_loss_budget_exhausted_above_floor(18.409258, Some(19.597417), Some(10.0), Some(110.0), false));
+        // agent-06: bal 25.861116 ledger 21.17 old budget 20.688893
+        let b06 = fee_loss_budget_above_floor(Some(25.861116), Some(10.0), 21.17, Some(110.0), false).unwrap();
+        assert!((b06 - (21.17 + 0.8 * 15.861116)).abs() < 1e-9, "budget {b06}");
+        assert!(!fee_loss_budget_exhausted_above_floor(21.17, Some(25.861116), Some(10.0), Some(110.0), false));
+        // Headroom -> 0 at the floor; absolute 40/day cap still binds;
+        // friends (floor None) keep the old formula exactly.
+        assert!(fee_loss_budget_exhausted_above_floor(18.409258, Some(10.0), Some(10.0), Some(110.0), false), "at floor: no headroom");
+        assert_eq!(fee_loss_budget_above_floor(Some(100.0), Some(10.0), 39.0, Some(110.0), false), Some(40.0), "40/day absolute cap");
+        assert!(fee_loss_budget_exhausted_above_floor(40.0, Some(100.0), Some(10.0), Some(110.0), false));
+        assert_eq!(fee_loss_budget_above_floor(Some(19.597417), None, 18.409258, Some(100.0), false), fee_loss_budget_for(Some(19.597417), Some(100.0), false), "friends unchanged");
+        assert_eq!(fee_loss_budget_above_floor(None, Some(10.0), 1.0, Some(110.0), false), None, "unknown balance: no invented budget");
         assert!(reclaim_defer(Some(15.0), Some(71.0), &[Some(3600)]));
         assert!(!reclaim_defer(Some(14.9), Some(100.0), &[Some(3600)]), "escrow needed");
         assert!(!reclaim_defer(Some(50.0), Some(70.0), &[Some(3600)]), "dip: submit");
