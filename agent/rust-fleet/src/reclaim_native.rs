@@ -1144,6 +1144,100 @@ fn fetch_account(rpc: &dyn Rpc, pubkey: &[u8; 32]) -> Result<Option<(u32, u128)>
     }
 }
 
+
+// ---------- on-chain miner capacity (#106) ----------
+// Authoritative alternative to the flopscan miner API, which 503s
+// for hours: hwCalibration.benchmarkBurstCaps (miner cap) +
+// computeChannel.minerCapacityReservationRate (per-session rate =
+// flopscan session_cap_rate, verified exact live 20 Dec on 4 miners:
+// 8519/10698/11829/7023) + minerCapacityReservations (reserved).
+// Same Blake2_128Concat map pattern as Channels. SDK semantics
+// (capacity-reservation.js): rate absent = whole cap; fits when
+// cap live (lease 604800 blocks, +30 inclusion margin, no recovery
+// pending) and reserved + rate <= cap and live reservations < 64.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MinerCapacity {
+    pub cap: u64,
+    pub rate: u64,
+    pub reserved: u64,
+    pub live_reservations: usize,
+    pub fits: bool,
+}
+fn miner_map_key(pallet: &[u8], item: &[u8], pubkey: &[u8; 32]) -> String {
+    let mut k = Vec::with_capacity(32 + 16 + 32);
+    k.extend(twox128(pallet));
+    k.extend(twox128(item));
+    k.extend(blake2_128(pubkey));
+    k.extend(pubkey);
+    format!("0x{}", hex_encode(&k))
+}
+pub fn decode_burst_cap(raw: &[u8]) -> Option<(u64, u32)> {
+    // cap u64 | empirical u64 | tier u8 | version u32 | acceptedAt u32
+    if raw.len() < 25 { return None; }
+    let cap = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+    let accepted = u32::from_le_bytes(raw[21..25].try_into().ok()?);
+    Some((cap, accepted))
+}
+pub fn decode_reservations(raw: &[u8], head: u64) -> Option<(u64, usize)> {
+    // compact len, entries: channelId 32 | rate u64 | lapsesAt u32
+    if raw.is_empty() { return Some((0, 0)); }
+    let (len, mut off) = match raw[0] & 0b11 {
+        0 => ((raw[0] >> 2) as usize, 1),
+        1 => {
+            if raw.len() < 2 { return None; }
+            ((u16::from_le_bytes(raw[0..2].try_into().ok()?) >> 2) as usize, 2)
+        }
+        2 => {
+            if raw.len() < 4 { return None; }
+            ((u32::from_le_bytes(raw[0..4].try_into().ok()?) >> 2) as usize, 4)
+        }
+        _ => return None,
+    };
+    let mut reserved: u64 = 0;
+    let mut live = 0usize;
+    for _ in 0..len {
+        if raw.len() < off + 44 { return None; }
+        let rate = u64::from_le_bytes(raw[off + 32..off + 40].try_into().ok()?);
+        let lapses = u32::from_le_bytes(raw[off + 40..off + 44].try_into().ok()?) as u64;
+        if lapses > head {
+            reserved = reserved.saturating_add(rate);
+            live += 1;
+        }
+        off += 44;
+    }
+    Some((reserved, live))
+}
+pub fn read_miner_capacity(rpc: &dyn Rpc, miner: &str) -> Option<MinerCapacity> {
+    let pubkey = ss58_decode_42(miner)?;
+    let header = rpc.call("chain_getHeader", json!([])).ok()?;
+    let head = parse_u64_hex(header.get("number")?)?;
+    let get = |pallet: &[u8], item: &[u8]| -> Option<Option<Vec<u8>>> {
+        let v = rpc.call("state_getStorage", json!([miner_map_key(pallet, item, &pubkey)])).ok()?;
+        match v.as_str() {
+            None => Some(None),
+            Some(hex) => hex_decode(hex).map(Some),
+        }
+    };
+    let (cap, accepted) = match get(b"HwCalibration", b"BenchmarkBurstCaps")? {
+        Some(raw) => decode_burst_cap(&raw)?,
+        None => (0, 0),
+    };
+    let recovery = get(b"HwCalibration", b"RecoveryRenewals")?.is_some();
+    let rate = match get(b"ComputeChannel", b"MinerCapacityReservationRate")? {
+        Some(raw) if raw.len() >= 8 => u64::from_le_bytes(raw[0..8].try_into().ok()?),
+        Some(_) => return None,
+        None => cap,
+    };
+    let (reserved, live) = match get(b"ComputeChannel", b"MinerCapacityReservations")? {
+        Some(raw) => decode_reservations(&raw, head)?,
+        None => (0, 0),
+    };
+    let cap_live = !recovery && cap > 0
+        && head.saturating_add(30).saturating_sub(accepted as u64) < 604_800;
+    let fits = cap_live && rate > 0 && reserved.saturating_add(rate) <= cap && live < 64;
+    Some(MinerCapacity { cap: if cap_live { cap } else { 0 }, rate, reserved, live_reservations: live, fits })
+}
+
 /// Unlock once per run (global serializer inside keystore.rs).
 /// Address mismatch refuses: never sign for another wallet.
 fn unlock_agent(
@@ -1930,6 +2024,27 @@ mod tests {
             account_storage_key(&agent01),
             "0x0000000000000000000000000000000000000000000000000000000000000000d143703610abe45d17852a4cdc2d74dab90181a13f17ad509df66e5f9fb8513abe82b39886effe7f2b9e6a06e3da5c04"
         );
+        // #106 live keys 20 Dec (api.query.*.key) for miner 5FLVgRbJ
+        let miner = ss58_decode_42("5FLVgRbJ67cTiGfksMNXynf5nbxmMSPUQZ75p1mnhTbYN2z1").unwrap();
+        assert_eq!(
+            miner_map_key(b"HwCalibration", b"BenchmarkBurstCaps", &miner),
+            "0x0000000000000000000000000000000000000000000000000000000000000000ecca6d21613915ec08ca99fb1e149eb090bfa2fcfa62bdf6474ac922e10b2df84b38f56fc063ee8d57bd7aa4ee170025"
+        );
+        assert_eq!(
+            miner_map_key(b"ComputeChannel", b"MinerCapacityReservationRate", &miner),
+            "0x0000000000000000000000000000000000000000000000000000000000000000ecca6d21613915ec08ca99fb1e149eb090bfa2fcfa62bdf6474ac922e10b2df84b38f56fc063ee8d57bd7aa4ee170025"
+        );
+        // live raw values 20 Dec: cap 74862 accepted 1268118, rate 9357
+        let cap_raw = hex_decode("6e240100000000006e24010000000000000400000096591300080000000000000000000000e0ebc801000000000000000000000000").unwrap();
+        assert_eq!(decode_burst_cap(&cap_raw), Some((74862, 1268118)));
+        let mut res = vec![0x08u8]; // compact len 2
+        for (rate, lapses) in [(9357u64, 1680859u32), (9357, 100u32)] {
+            res.extend([0x11u8; 32]);
+            res.extend(rate.to_le_bytes());
+            res.extend(lapses.to_le_bytes());
+        }
+        assert_eq!(decode_reservations(&res, 1680299), Some((9357, 1)), "lapsed excluded");
+        assert_eq!(decode_reservations(&[], 1), Some((0, 0)));
         assert_eq!(
             next_fee_multiplier_key(),
             "0x0000000000000000000000000000000000000000000000000000000000000000"
