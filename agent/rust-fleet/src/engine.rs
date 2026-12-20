@@ -2413,21 +2413,74 @@ impl Engine {
             let fresh = self.transport
                 .get(&format!("https://testnet.flopscan.io/api/miners/{}", req.miner), 15)
                 .and_then(|r| if r.status == 200 || r.status == 0 { r.json() } else { None });
-            if fresh.is_none() && req.target_gn >= 10_000_000.0 {
-                // #103 big-session fail-closed: cap_rate decides
-                // whether 15M Gn can settle at all; flopscan 503
-                // fail-open opened cap_rate=3550 (ceiling 9.6M)
-                // for a 15M target live 19 Dec. Abort, no attempt.
-                st.log("INFO", &format!(
-                    "spend: capacity re-read unavailable miner {} target_gn={:.0} — big-session fail-closed, no attempt counted",
-                    req.miner, req.target_gn), now_epoch());
-                // Do NOT cool the miner: flopscan 503 is API
-                // flakiness, not miner fault — cooling exhausted
-                // the viable pool live 19 Dec (best miner cooled
-                // right after a clean 12/12 settle). Next cycle
-                // retries the same candidate.
-                self.registry.release(&req.miner, &st.cfg.address, now_epoch());
-                return None;
+            if fresh.is_none() {
+                // #106 on-chain capacity fallback: flopscan miner
+                // API 503s for hours while fee dips burn. Chain
+                // storage is authoritative (rate = flopscan
+                // session_cap_rate exact, verified 20 Dec) and
+                // gets the SAME fit/turn-cap thresholds below.
+                let rpc = reclaim_native::HttpRpc {
+                    url: reclaim_native::https_rpc_url(&crate::rpc_pool::current(&self.cfg.rpc_url)),
+                    transport: self.transport.as_ref(),
+                };
+                match reclaim_native::read_miner_capacity(&rpc, &req.miner) {
+                    Some(mc) => {
+                        let now = now_epoch();
+                        st.put("last_capacity_read", &format!(
+                            "miner={} cap={} session_rate={} reserved={} live_res={} fits={} source=onchain",
+                            req.miner, mc.cap, mc.rate, mc.reserved, mc.live_reservations, mc.fits));
+                        st.log("INFO", &format!(
+                            "spend: capacity re-read onchain miner {} cap={} rate={} reserved={} live_res={} fits={} target_gn={:.0} duration={}",
+                            req.miner, mc.cap, mc.rate, mc.reserved, mc.live_reservations, mc.fits, req.target_gn, req.duration), now);
+                        if !mc.fits || !capacity_fit_ok(req.target_gn, mc.rate as f64, req.duration as i64) {
+                            st.log("INFO", &format!(
+                                "spend: capacity onchain abort miner {} fits={} rate={} need_secs={:?} duration={} — no attempt counted",
+                                req.miner, mc.fits, mc.rate,
+                                capacity_need_secs(req.target_gn, mc.rate as f64), req.duration), now);
+                            st.cool_miner(&req.miner, 10.0, now);
+                            self.registry.release(&req.miner, &st.cfg.address, now);
+                            return None;
+                        }
+                        if req.turns > 1 {
+                            if let Some(cap_turns) = settleable_turn_cap(
+                                mc.rate as f64, req.duration as i64, &req.model, req.context_tokens)
+                            {
+                                if cap_turns < 2 {
+                                    st.log("INFO", &format!(
+                                        "spend: settleable sizing skip (onchain) miner {} rate={} cap_turns={} — no attempt counted",
+                                        req.miner, mc.rate, cap_turns), now);
+                                    st.cool_miner(&req.miner, 10.0, now);
+                                    self.registry.release(&req.miner, &st.cfg.address, now);
+                                    return None;
+                                }
+                                if cap_turns < req.turns {
+                                    st.log("INFO", &format!(
+                                        "spend: settleable sizing (onchain) miner {} turns {}->{} rate={}",
+                                        req.miner, req.turns, cap_turns, mc.rate), now);
+                                    req.turns = cap_turns;
+                                    req.prompts.truncate(cap_turns);
+                                    if let Some(first) = req.prompts.first() {
+                                        req.prompt = first.clone();
+                                    }
+                                    req.sizing_reason = format!("{} settleable_turn_cap={} session_rate={} source=onchain", req.sizing_reason, cap_turns, mc.rate);
+                                }
+                            }
+                        }
+                    }
+                    None if req.target_gn >= 10_000_000.0 => {
+                        // #103 big-session fail-closed: both flopscan
+                        // and on-chain read unavailable; cap_rate
+                        // decides whether 15M Gn can settle at all.
+                        // Do NOT cool the miner: API/RPC flakiness
+                        // is not miner fault (19 Dec lesson).
+                        st.log("INFO", &format!(
+                            "spend: capacity re-read unavailable (flopscan+onchain) miner {} target_gn={:.0} — big-session fail-closed, no attempt counted",
+                            req.miner, req.target_gn), now_epoch());
+                        self.registry.release(&req.miner, &st.cfg.address, now_epoch());
+                        return None;
+                    }
+                    None => {}
+                }
             }
             if let Some(mj) = fresh {
                 let now = now_epoch();
