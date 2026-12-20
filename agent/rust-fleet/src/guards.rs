@@ -999,18 +999,19 @@ pub fn gn_per_turn_est(model_slug: &str, context_tokens: usize) -> f64 {
     300_000.0 * factor * (context_tokens as f64 / 16_000.0).max(0.5)
 }
 /// Settle-rate-aware turn cap (Kriptolia pallet cap, #93):
-/// expected Gn must fit cap_rate x (duration-300) blocks, the
-/// bridge settleable ceiling (300 blocks evidence reserve).
+/// expected Gn must fit cap_rate x (duration-900) blocks, the
+/// bridge settleable ceiling (#110: bridge reserves 900s close;
+/// duration-300 over-admitted turns that hit cap_ceiling).
 /// Returns None when rate unknown (no sizing change), else the
 /// max turns that can settle; caller skips when <2. The
 /// stricter cap_rate x 240 variant bound 50/57 historical
 /// wanted-turn picks (proxy) — too strict as a gate, kept as
 /// the logged quick-settle preference number only.
 pub fn settleable_turn_cap(session_cap_rate: f64, duration_secs: i64, model_slug: &str, context_tokens: usize) -> Option<usize> {
-    if session_cap_rate <= 0.0 || duration_secs <= 300 {
+    if session_cap_rate <= 0.0 || duration_secs <= 900 {
         return None;
     }
-    let settleable = session_cap_rate * (duration_secs - 300) as f64;
+    let settleable = session_cap_rate * (duration_secs - 900) as f64;
     Some((settleable / gn_per_turn_est(model_slug, context_tokens)).floor() as usize)
 }
 pub fn miner_gate(g: &Guards, r: Option<&Value>, now_ms: i64) -> MinerGate {
@@ -1594,10 +1595,14 @@ mod tests {
         assert!(capacity_blocked(&Capacity { zero_cap_share: 0.6, ..base }, true).is_some());
         assert!(capacity_blocked(&Capacity { open_count: 45, paid_share_2h: 0.1, ..base }, true).is_some());
         assert!(capacity_blocked(&Capacity { committed: 52.0, ..base }, true).is_some(), "52x4159 > 1.5x74862");
-        // canary8 14B@16k: rate 4159 x 900 blocks / 300k = 12 turns, no cut
-        assert_eq!(settleable_turn_cap(4159.0, 1200, "qwen/qwen3-14b", 16000), Some(12));
-        // rate 2237 (32B sample miner): 2237x900/(300k x2.42)=2 turns
-        assert_eq!(settleable_turn_cap(2237.0, 1200, "qwen/qwen3-32b-fp8", 16000), Some(2));
+        // #110 bridge ceiling: rate 4159 x 300 blocks / 300k = 4 turns
+        assert_eq!(settleable_turn_cap(4159.0, 1200, "qwen/qwen3-14b", 16000), Some(4));
+        // full-context 1200s rate2600: 2600x300/1.3M = 0 turns, cannot settle
+        assert_eq!(settleable_turn_cap(2600.0, 1200, "qwen/qwen3-14b", 40000), Some(0));
+        // full-context 2400s rate10488: 10488x1500/1.3M = 12 turns
+        assert_eq!(settleable_turn_cap(10488.0, 2400, "qwen/qwen3-14b", 40000), Some(12));
+        // rate 2237 (32B sample miner): 2237x300/(300k x2.42)=0 turns
+        assert_eq!(settleable_turn_cap(2237.0, 1200, "qwen/qwen3-32b-fp8", 16000), Some(0));
         assert_eq!(settleable_turn_cap(0.0, 1200, "qwen/qwen3-14b", 16000), None);
         assert!(gn_per_turn_est("qwen/qwen3-32b-fp8", 16000) > 2.4 * gn_per_turn_est("qwen/qwen3-14b", 16000));
     }

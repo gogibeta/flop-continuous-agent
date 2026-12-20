@@ -775,11 +775,19 @@ pub fn sort_long_offer_fc(cands: &mut [Candidate], _now: i64, full_context: bool
             if c.is_14b() { 0 } else if is_32b(c) { 2 } else { 3 }
         } else { model_tier(c, _now) }
     };
+    // #110 graded cap tier: settleable ceiling = rate*(dur-900),
+    // rate tracks burst cap (cap75k->rate~2600 cannot settle
+    // full-context 2400s 5t; cap167k->rate10488 can). Cheapest-
+    // escrow-first picked low-cap miners that capacity-aborted
+    // after minutes of CLI validation. High cap first.
     let cap_tier = |c: &Candidate| -> i64 {
         match c.cap_gflops {
-            Some(v) if v >= 1000.0 => 0,
-            Some(_) => 2,
-            None => 1,
+            Some(v) if v >= 300_000.0 => 0,
+            Some(v) if v >= 150_000.0 => 1,
+            Some(v) if v >= 100_000.0 => 2,
+            Some(v) if v >= 1000.0 => 3,
+            Some(_) => 5,
+            None => 4,
         }
     };
     cands.sort_by(|a, b| {

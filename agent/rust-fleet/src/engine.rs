@@ -1959,6 +1959,13 @@ impl Engine {
 
     /// 1) Catalog 14B choices, up to 3 gated candidates (master).
     fn catalog_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<SessionRequest> {
+        // #110 mailbox stale: catalog miners are already offer-path
+        // candidates (#109); serial catalog validation (10 choices x
+        // CLI live-offer ~12s x2 indexers) delayed funded agents >5m
+        // while friends fired. Skip to offer path.
+        if inputs.mailbox_age_secs > 900 {
+            return None;
+        }
         let g_owned = self.agent_guards(&st.cfg, ctx.sdk_path);
         let g = &g_owned;
         let mut gated = 0;
@@ -2481,7 +2488,7 @@ impl Engine {
                         st.log("INFO", &format!(
                             "spend: capacity re-read onchain miner {} cap={} rate={} reserved={} live_res={} fits={} target_gn={:.0} duration={}",
                             req.miner, mc.cap, mc.rate, mc.reserved, mc.live_reservations, mc.fits, req.target_gn, req.duration), now);
-                        if !mc.fits || !capacity_fit_ok(req.target_gn, mc.rate as f64, req.duration as i64) {
+                        if !mc.fits { // #110 fit-abort removed: settleable scaling below salvages >=4t, else skips
                             st.log("INFO", &format!(
                                 "spend: capacity onchain abort miner {} fits={} rate={} need_secs={:?} duration={} — no attempt counted",
                                 req.miner, mc.fits, mc.rate,
@@ -2494,7 +2501,7 @@ impl Engine {
                             if let Some(cap_turns) = settleable_turn_cap(
                                 mc.rate as f64, req.duration as i64, &req.model, req.context_tokens)
                             {
-                                if cap_turns < 2 {
+                                if cap_turns < if req.full_context { 4 } else { 2 } {
                                     st.log("INFO", &format!(
                                         "spend: settleable sizing skip (onchain) miner {} rate={} cap_turns={} — no attempt counted",
                                         req.miner, mc.rate, cap_turns), now);
@@ -2507,6 +2514,7 @@ impl Engine {
                                         "spend: settleable sizing (onchain) miner {} turns {}->{} rate={}",
                                         req.miner, req.turns, cap_turns, mc.rate), now);
                                     req.turns = cap_turns;
+                                    if req.full_context { req.target_gn = cap_turns as f64 * 1_310_000.0; }
                                     req.prompts.truncate(cap_turns);
                                     if let Some(first) = req.prompts.first() {
                                         req.prompt = first.clone();
@@ -2558,21 +2566,14 @@ impl Engine {
                 st.log("INFO", &format!(
                     "spend: capacity fit miner {} need_secs={:?} duration={} rate={:.0} free_cap={:.0} target_gn={:.0}",
                     req.miner, need, req.duration, cap_read.session_cap_rate, free_cap, req.target_gn), now);
-                if !capacity_fit_ok(req.target_gn, cap_read.session_cap_rate, req.duration as i64) {
-                    st.log("INFO", &format!(
-                        "spend: capacity fit abort miner {} need={:.0}s > 75% of {}s — no attempt counted",
-                        req.miner, need.unwrap_or(0.0), req.duration), now);
-                    st.cool_miner(&req.miner, 10.0, now);
-                    self.registry.release(&req.miner, &st.cfg.address, now);
-                    return None;
-                }
+                // #110 fit-abort removed: settleable scaling below salvages >=4t, else skips
                 if req.turns > 1 {
                     if let Some(cap_turns) = settleable_turn_cap(
                         cap_read.session_cap_rate, req.duration as i64, &req.model, req.context_tokens)
                     {
                         let quick240 = (cap_read.session_cap_rate * 240.0
                             / gn_per_turn_est(&req.model, req.context_tokens)).floor() as usize;
-                        if cap_turns < 2 {
+                        if cap_turns < if req.full_context { 4 } else { 2 } {
                             st.log("INFO", &format!(
                                 "spend: settleable sizing skip miner {} session_rate={:.0} duration={} cap_turns={} quick240_turns={} — expected Gn cannot settle, no attempt counted",
                                 req.miner, cap_read.session_cap_rate, req.duration, cap_turns, quick240), now);
@@ -2585,6 +2586,7 @@ impl Engine {
                                 "spend: settleable sizing miner {} turns {}->{} session_rate={:.0} duration={} quick240_turns={} (pallet cap rate x blocks)",
                                 req.miner, req.turns, cap_turns, cap_read.session_cap_rate, req.duration, quick240), now);
                             req.turns = cap_turns;
+                            if req.full_context { req.target_gn = cap_turns as f64 * 1_310_000.0; }
                             // Prompts truncate WITH turns: the
                             // bridge requires exactly TURNS prompts
                             // (old code truncated turns only and
