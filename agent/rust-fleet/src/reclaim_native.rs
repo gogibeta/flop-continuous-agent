@@ -1162,6 +1162,9 @@ pub struct MinerCapacity {
     pub reserved: u64,
     pub live_reservations: usize,
     pub fits: bool,
+    /// Blocks until the earliest live reservation lapses (#113:
+    /// fits=false cool should track lease expiry, not flat 10m).
+    pub next_lapse_blocks: Option<u64>,
 }
 fn miner_map_key(pallet: &[u8], item: &[u8], pubkey: &[u8; 32]) -> String {
     let mut k = Vec::with_capacity(32 + 16 + 32);
@@ -1178,9 +1181,9 @@ pub fn decode_burst_cap(raw: &[u8]) -> Option<(u64, u32)> {
     let accepted = u32::from_le_bytes(raw[21..25].try_into().ok()?);
     Some((cap, accepted))
 }
-pub fn decode_reservations(raw: &[u8], head: u64) -> Option<(u64, usize)> {
+pub fn decode_reservations(raw: &[u8], head: u64) -> Option<(u64, usize, Option<u64>)> {
     // compact len, entries: channelId 32 | rate u64 | lapsesAt u32
-    if raw.is_empty() { return Some((0, 0)); }
+    if raw.is_empty() { return Some((0, 0, None)); }
     let (len, mut off) = match raw[0] & 0b11 {
         0 => ((raw[0] >> 2) as usize, 1),
         1 => {
@@ -1195,6 +1198,7 @@ pub fn decode_reservations(raw: &[u8], head: u64) -> Option<(u64, usize)> {
     };
     let mut reserved: u64 = 0;
     let mut live = 0usize;
+    let mut next_lapse: Option<u64> = None;
     for _ in 0..len {
         if raw.len() < off + 44 { return None; }
         let rate = u64::from_le_bytes(raw[off + 32..off + 40].try_into().ok()?);
@@ -1202,10 +1206,12 @@ pub fn decode_reservations(raw: &[u8], head: u64) -> Option<(u64, usize)> {
         if lapses > head {
             reserved = reserved.saturating_add(rate);
             live += 1;
+            let d = lapses - head;
+            next_lapse = Some(next_lapse.map(|n| n.min(d)).unwrap_or(d));
         }
         off += 44;
     }
-    Some((reserved, live))
+    Some((reserved, live, next_lapse))
 }
 pub fn read_miner_capacity(rpc: &dyn Rpc, miner: &str) -> Option<MinerCapacity> {
     let pubkey = ss58_decode_42(miner)?;
@@ -1228,14 +1234,14 @@ pub fn read_miner_capacity(rpc: &dyn Rpc, miner: &str) -> Option<MinerCapacity> 
         Some(_) => return None,
         None => cap,
     };
-    let (reserved, live) = match get(b"ComputeChannel", b"MinerCapacityReservations")? {
+    let (reserved, live, next_lapse_blocks) = match get(b"ComputeChannel", b"MinerCapacityReservations")? {
         Some(raw) => decode_reservations(&raw, head)?,
-        None => (0, 0),
+        None => (0, 0, None),
     };
     let cap_live = !recovery && cap > 0
         && head.saturating_add(30).saturating_sub(accepted as u64) < 604_800;
     let fits = cap_live && rate > 0 && reserved.saturating_add(rate) <= cap && live < 64;
-    Some(MinerCapacity { cap: if cap_live { cap } else { 0 }, rate, reserved, live_reservations: live, fits })
+    Some(MinerCapacity { cap: if cap_live { cap } else { 0 }, rate, reserved, live_reservations: live, fits, next_lapse_blocks })
 }
 
 /// Unlock once per run (global serializer inside keystore.rs).
@@ -2043,8 +2049,8 @@ mod tests {
             res.extend(rate.to_le_bytes());
             res.extend(lapses.to_le_bytes());
         }
-        assert_eq!(decode_reservations(&res, 1680299), Some((9357, 1)), "lapsed excluded");
-        assert_eq!(decode_reservations(&[], 1), Some((0, 0)));
+        assert_eq!(decode_reservations(&res, 1680299), Some((9357, 1, Some(560))), "lapsed excluded");
+        assert_eq!(decode_reservations(&[], 1), Some((0, 0, None)));
         assert_eq!(
             next_fee_multiplier_key(),
             "0x0000000000000000000000000000000000000000000000000000000000000000"
