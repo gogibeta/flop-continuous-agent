@@ -823,7 +823,7 @@ pub fn endpoint_domain(endpoint: &str) -> String {
     if host.is_empty() || !host.contains('.') {
         return String::new();
     }
-    for suffix in ["sslip.io", "nip.io", "surf.computer"] {
+    for suffix in ["sslip.io", "nip.io", "surf.computer", "flopmesh.com"] {
         if host.ends_with(suffix) {
             return host;
         }
@@ -1581,7 +1581,7 @@ mod tests {
         let settled = MinerOutcome { settled: 1, ..settle2.clone() };
         assert!(!miner_stage_blacklisted(Some(&settled), now));
         assert_eq!(endpoint_domain("https://edge-07.f.tensormesh.app"), "tensormesh.app");
-        assert_eq!(endpoint_domain("https://m21.flopmesh.com:443/x"), "flopmesh.com");
+        assert_eq!(endpoint_domain("https://m21.flopmesh.com:443/x"), "m21.flopmesh.com"); // #107 shared indexer fleet: per-host, one bad miner must not cool all flopmesh
         assert_eq!(endpoint_domain("https://62-169-158-229.sslip.io"), "62-169-158-229.sslip.io");
         assert_eq!(endpoint_domain(""), "");
     }

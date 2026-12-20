@@ -911,6 +911,17 @@ impl Engine {
                 candidates.push(c);
             }
         }
+        // #107 mailbox outage: flopmesh signed offers are the only
+        // fresh supply, but mailbox_present-first long sort truncates
+        // them out of the union behind 600 stale mailbox rows.
+        // Always union flopmesh-source candidates too.
+        let mut fm_sorted: Vec<_> = all.iter().filter(|c| c.source == "flopmesh").cloned().collect();
+        crate::candidates::sort_long_offer_fc(&mut fm_sorted, now, true);
+        for c in fm_sorted.into_iter().take(60) {
+            if !candidates.iter().any(|x| x.miner == c.miner && x.model_hash == c.model_hash) {
+                candidates.push(c);
+            }
+        }
         let mut force: Vec<Candidate> = all
             .iter()
             .filter(|c| c.min_escrow <= 0.8)
@@ -1887,7 +1898,10 @@ impl Engine {
         if ctx.full_context && model.to_lowercase().contains("32b") {
             return Some(format!("full-context dossier needs 14B 40k context, model {} is 32B", model));
         }
-        if live_dur < ctx.duration_wanted {
+        // #107: 2400s offer can settle rung2 8t (proven cycle
+        // 1619s; capacity fit need<=75% duration still binding).
+        // Strict 3600 starved agent-01 in flopmesh-only supply.
+        if live_dur < ctx.duration_wanted.min(2400) {
             return Some(format!("offer duration {} < rung duration {}", live_dur, ctx.duration_wanted));
         }
         if offer_max_turns < ctx.turns as i64 {
@@ -1897,7 +1911,7 @@ impl Engine {
     }
     fn plan_duration_turns(&self, ctx: &SpendCtx, g: &crate::config::Guards, live_dur: i64, offer_max_turns: i64) -> (u32, usize) {
         if ctx.auto_rung.is_some() {
-            let duration = ctx.duration_wanted as u32;
+            let duration = (live_dur.min(ctx.duration_wanted).max(2400.min(ctx.duration_wanted))) as u32;
             let eff = escalation::turns_eff(ctx.turns, offer_max_turns, None, duration as i64, ctx.ema_latency_secs);
             (duration, eff)
         } else if ctx.turns > 8 {
@@ -1955,7 +1969,7 @@ impl Engine {
                 );
                 continue;
             }
-            if !mailbox_snapshot_has(&inputs.mailbox, miner, g.escrow_cap) {
+            if inputs.mailbox_age_secs <= 900 && !mailbox_snapshot_has(&inputs.mailbox, miner, g.escrow_cap) {
                 st.log(
                     "INFO",
                     &format!("spend: catalog miner {} not in mailbox snapshot within cap — next choice, no gated attempt", miner),
@@ -1980,7 +1994,7 @@ impl Engine {
                 st.cool_miner(miner, 10.0, ctx.now);
                 continue;
             }
-            let (live_min, live_dur, offer_max_turns) = match self.live_offer_turns(st, miner, &hash, ctx.low, ctx.escrow_cap, Some((choice.min_escrow, choice.max_duration)), ctx.turns) {
+            let (live_min, live_dur, offer_max_turns) = match self.live_offer_turns(st, miner, &hash, ctx.low, ctx.escrow_cap, Some((choice.min_escrow, choice.max_duration)), ctx.turns, inputs.mailbox_age_secs > 900) {
                 Some(x) => x,
                 None => {
                     st.log("INFO", &format!("spend: catalog miner {} no live mailbox offer — cooling 10m", miner), ctx.now);
@@ -2206,11 +2220,22 @@ impl Engine {
             let outcomes = st.miner_outcomes();
             sorted.sort_by_key(|c| miner_history_tier(outcomes.get(&c.miner)));
         }
+        // #107: stale mailbox (>15m) = flopmesh fresh offers first;
+        // stale mailbox candidates burned the gated budget and
+        // cooled miners 10m each while fee dip wasted (20 Dec).
+        if inputs.mailbox_age_secs > 900 {
+            sorted.sort_by_key(|c| if c.source == "flopmesh" { 0 } else { 1 });
+        }
         let mut gated = 0;
         let mut skips = 0;
         for cand in &sorted {
             if gated >= if ctx.auto_rung.is_some() { 16 } else { 8 } {
                 break;
+            }
+            // #107: mailbox stale = only fresh flopmesh-source
+            // candidates; stale rows burn gated budget + cool miners.
+            if inputs.mailbox_age_secs > 900 && cand.source != "flopmesh" {
+                continue;
             }
             if !cand.mailbox_present
                 && !(inputs.mailbox_age_secs > 900 && cand.source == "flopmesh")
@@ -2267,7 +2292,7 @@ impl Engine {
             if ctx.full_context && cand.model_slug.to_lowercase().contains("32b") {
                 continue;
             }
-            if ctx.auto_rung.is_some() && cand.max_duration < ctx.duration_wanted {
+            if ctx.auto_rung.is_some() && cand.max_duration < ctx.duration_wanted.min(2400) {
                 continue;
             }
             gated += 1;
@@ -2287,7 +2312,7 @@ impl Engine {
                 st.cool_miner(&cand.miner, 10.0, ctx.now);
                 continue;
             }
-            let (live_min, live_dur, offer_max_turns) = match self.live_offer_turns(st, &cand.miner, &hash, ctx.low, ctx.escrow_cap, Some((cand.min_escrow, cand.max_duration)), ctx.turns) {
+            let (live_min, live_dur, offer_max_turns) = match self.live_offer_turns(st, &cand.miner, &hash, ctx.low, ctx.escrow_cap, Some((cand.min_escrow, cand.max_duration)), ctx.turns, inputs.mailbox_age_secs > 900 || cand.source == "flopmesh") {
                 Some(x) => x,
                 None => {
                     st.log("INFO", &format!("spend: offer miner {} no live mailbox offer — cooling 10m", cand.miner), ctx.now);
@@ -2652,6 +2677,7 @@ impl Engine {
         escrow_cap: f64,
         staging_terms: Option<(f64, i64)>,
         min_turns: usize,
+        prefer_flopmesh: bool,
     ) -> Option<(f64, i64, i64)> {
         if model_hash.is_empty() {
             return None;
@@ -2664,7 +2690,8 @@ impl Engine {
         let cli = self.cli_path(st);
         // #105: mailbox indexer down (502) must not block live-offer
         // validation when flopmesh serves the same signed offers.
-        for indexer in ["https://mailbox.testnet.flop.network", "https://flopmesh.com"] {
+        let indexers: [&str; 2] = if prefer_flopmesh { ["https://flopmesh.com", "https://mailbox.testnet.flop.network"] } else { ["https://mailbox.testnet.flop.network", "https://flopmesh.com"] };
+        for indexer in indexers {
             let args: Vec<String> = vec![
                 "--network".into(),
                 "testnet".into(),
