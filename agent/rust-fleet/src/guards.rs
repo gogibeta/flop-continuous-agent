@@ -716,6 +716,11 @@ pub struct MinerOutcome {
     /// failed 4; at 6h it was mixed (10 vs 7), so 2h only.
     pub last_stage: String,
     pub last_fail_epoch: i64,
+    /// #111 per-miner turn latency EMA (ms) from own settled/
+    /// verified sessions; fast miners settle big rungs, slow
+    /// miners timeout (33s vs 160s/turn evidence).
+    pub latency_ema_ms: f64,
+    pub latency_samples: u32,
 }
 pub fn parse_miner_outcomes(v: &Value) -> BTreeMap<String, MinerOutcome> {
     let mut out = BTreeMap::new();
@@ -748,6 +753,8 @@ pub fn parse_miner_outcomes(v: &Value) -> BTreeMap<String, MinerOutcome> {
                         .get("last_fail_epoch")
                         .and_then(|x| x.as_i64())
                         .unwrap_or(0),
+                    latency_ema_ms: e.get("latency_ema_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    latency_samples: e.get("latency_samples").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                 },
             );
         }
@@ -823,17 +830,11 @@ pub fn endpoint_domain(endpoint: &str) -> String {
     if host.is_empty() || !host.contains('.') {
         return String::new();
     }
-    for suffix in ["sslip.io", "nip.io", "surf.computer", "flopmesh.com"] {
-        if host.ends_with(suffix) {
-            return host;
-        }
-    }
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() >= 2 {
-        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
-    } else {
-        host
-    }
+    // #111 per-host cooling, never provider-wide: registrable-
+    // domain key cooled whole fleets (tensormesh/flopmesh/sslip
+    // neighbours are distinct miners; one bad host must not
+    // block supply). Miner registry still stops same-miner.
+    host
 }
 /// Own-history demotion (16 Dec opt): settle rate <50% after 2+
 /// own tries cools the miner 2h from its last own outcome. The
@@ -1580,7 +1581,7 @@ mod tests {
         assert!(!miner_stage_blacklisted(Some(&settle1), now));
         let settled = MinerOutcome { settled: 1, ..settle2.clone() };
         assert!(!miner_stage_blacklisted(Some(&settled), now));
-        assert_eq!(endpoint_domain("https://edge-07.f.tensormesh.app"), "tensormesh.app");
+        assert_eq!(endpoint_domain("https://edge-07.f.tensormesh.app"), "edge-07.f.tensormesh.app"); // #111 per-host
         assert_eq!(endpoint_domain("https://m21.flopmesh.com:443/x"), "m21.flopmesh.com"); // #107 shared indexer fleet: per-host, one bad miner must not cool all flopmesh
         assert_eq!(endpoint_domain("https://62-169-158-229.sslip.io"), "62-169-158-229.sslip.io");
         assert_eq!(endpoint_domain(""), "");

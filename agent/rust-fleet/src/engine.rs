@@ -52,6 +52,9 @@ pub struct Engine {
     /// Last observed faucet /limits funded flag + since when, for
     /// flip stagger (funded pair first when treasury refills).
     faucet_funded_state: Mutex<Option<(bool, i64)>>,
+    /// #111 live-offer validation cache (miner|hash|turns ->
+    /// (epoch, terms)); HTTP validation replaces CLI node.
+    live_offer_cache: Mutex<BTreeMap<String, (i64, Option<(f64, i64, i64)>)>>,
 }
 
 /// Spend-plan context computed once per cycle (master spend_plan locals).
@@ -213,6 +216,7 @@ impl Engine {
             shadow_disabled: Mutex::new(BTreeSet::new()),
             reclaim_shadow_disabled: Mutex::new(BTreeSet::new()),
             faucet_funded_state: Mutex::new(None),
+            live_offer_cache: Mutex::new(BTreeMap::new()),
         }
     }
     pub fn sweep_registry(&self, now: i64) -> usize { self.registry.sweep_stale(now) }
@@ -876,13 +880,14 @@ impl Engine {
             }
         };
         // merge + sort + truncate
-        let all: Vec<_> = merge_candidates(
+        let all: Vec<_> = crate::candidates::merge_candidates_ex(
             &mailbox,
             &flopmesh,
             fm_miners.as_ref(),
             cat_miners.as_ref(),
             cap,
             low_scan,
+            mailbox_age_secs > 900,
         )
         .into_iter()
         .filter(|c| !self.cfg.is_fleet_address(&c.miner))
@@ -2012,7 +2017,7 @@ impl Engine {
                 continue;
             }
             if !self.probe_ok_cool(st, &choice.origin, "qwen/qwen3-14b", miner, ctx.now, "catalog") {
-                continue;
+                self.registry.release(miner, &st.cfg.address, ctx.now); continue;
             }
             let hash = if !choice.model_hash.is_empty() {
                 choice.model_hash.clone()
@@ -2022,32 +2027,32 @@ impl Engine {
             if hash.is_empty() {
                 st.log("INFO", &format!("spend: catalog miner {} modelHash unresolved — cooling 10m", miner), ctx.now);
                 st.cool_miner(miner, 10.0, ctx.now);
-                continue;
+                self.registry.release(miner, &st.cfg.address, ctx.now); continue;
             }
             let (live_min, live_dur, offer_max_turns) = match self.live_offer_turns(st, miner, &hash, ctx.low, ctx.escrow_cap, Some((choice.min_escrow, choice.max_duration)), ctx.turns, inputs.mailbox_age_secs > 900) {
                 Some(x) => x,
                 None => {
                     st.log("INFO", &format!("spend: catalog miner {} no live mailbox offer — cooling 10m", miner), ctx.now);
                     st.cool_miner(miner, 10.0, ctx.now);
-                    continue;
+                    self.registry.release(miner, &st.cfg.address, ctx.now); continue;
                 }
             };
             let (escrow, sizing) = self.ctx_escrow(ctx, g, choice.min_escrow, live_min, "qwen/qwen3-14b", None);
             if live_min > escrow + 1e-9 {
                 st.log("INFO", &format!("spend: catalog miner {} skipped — live_min={} above escrow cap {:.6}, no attempt burned", miner, live_min, escrow), ctx.now);
-                continue;
+                self.registry.release(miner, &st.cfg.address, ctx.now); continue;
             }
             if let Some(why) = self.auto_offer_gate(ctx, offer_max_turns, live_dur, "qwen/qwen3-14b") {
                 st.log("INFO", &format!("spend: catalog miner {} auto gate skip: {}", miner, why), ctx.now);
-                continue;
+                self.registry.release(miner, &st.cfg.address, ctx.now); continue;
             }
             if sizing.excessive_live_min && !is_long_turns(ctx.turns) && ctx.auto_rung.is_none() {
                 st.log("INFO", &format!("spend: catalog miner {} skipped — regime-B live_min={} exceeds cap, no attempt burned", miner, live_min), ctx.now);
-                continue;
+                self.registry.release(miner, &st.cfg.address, ctx.now); continue;
             }
             if is_long_turns(ctx.turns) && !long_offer_ok(14.0, offer_max_turns, live_dur, live_min, choice.cap_gflops) {
                 st.log("INFO", &format!("spend: catalog miner {} long gate skip maxTurns={} dur={} live_min={} cap_gflops={:?} (need 14B/32B, >=64, >=3600, <=1.6, cap>=1000 if known)", miner, offer_max_turns, live_dur, live_min, choice.cap_gflops), ctx.now);
-                continue;
+                self.registry.release(miner, &st.cfg.address, ctx.now); continue;
             }
             if !ctx.affordable(g, escrow) {
                 st.log(
@@ -2055,17 +2060,12 @@ impl Engine {
                     &format!("spend: catalog miner {} live terms unaffordable — live_min={} escrow={:.6} fee_est={} balance={} reserve={}", miner, live_min, escrow, esc6(ctx.fee), ctx.balance, ctx.reserve),
                     ctx.now,
                 );
-                continue;
-            }
-            if !self.registry.claim_with_limit_ttl(miner, &st.cfg.address, ctx.now, ctx.parallel, (ctx.duration_wanted + 1800).max(5400)) {
-                st.log("INFO", &format!("spend: catalog miner {} fleet-busy/full — next choice", miner), ctx.now);
-                continue;
+                self.registry.release(miner, &st.cfg.address, ctx.now); continue;
             }
             let (duration, turns_eff) = self.plan_duration_turns(ctx, g, live_dur, offer_max_turns);
             if ctx.auto_rung.is_some() && turns_eff < 4 { // #109 min proven shape
                 st.log("INFO", &format!("spend: catalog miner {} auto turns_eff={} <2 (ema={:.0}s duration={}) — skip, no counted downgrade", miner, turns_eff, ctx.ema_latency_secs, duration), ctx.now);
-                self.registry.release(miner, &st.cfg.address, ctx.now);
-                continue;
+                self.registry.release(miner, &st.cfg.address, ctx.now); continue;
             }
             let fallback_reason = single_fallback_reason(ctx.turns, turns_eff, offer_max_turns, duration as i64, "offer");
             if !fallback_reason.is_empty() {
@@ -2101,6 +2101,8 @@ impl Engine {
                 reliability_score: None,
                 full_context: ctx.full_context,
                 max_tokens: if ctx.full_context { 256 } else { 1536 },
+                model_hash: choice.model_hash.clone(),
+                live_duration: live_dur,
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
@@ -2224,6 +2226,8 @@ impl Engine {
             reliability_score: None,
             full_context: false,
             max_tokens: 1536,
+            model_hash: String::new(),
+            live_duration: 0,
         };
         let d = self.prepare_session(st, ctx, req);
         if d.is_none() {
@@ -2255,6 +2259,36 @@ impl Engine {
         // cooled miners 10m each while fee dip wasted (20 Dec).
         if inputs.mailbox_age_secs > 900 {
             sorted.sort_by_key(|c| match c.source.as_str() { "flopmesh" => 0, "catalog" => 1, _ => 2 });
+        }
+        // #111 latency history: known-fast miners first within
+        // the sorted order (stable), known-slow (>120s/turn) last.
+        {
+            let outcomes = st.miner_outcomes();
+            sorted.sort_by_key(|c| match outcomes.get(&c.miner) {
+                Some(o) if o.latency_samples > 0 && o.latency_ema_ms <= 60_000.0 => 0,
+                Some(o) if o.latency_samples > 0 && o.latency_ema_ms > 120_000.0 => 2,
+                _ => 1,
+            });
+        }
+        // #111 parallel live-offer prefetch (HTTP, 4 threads):
+        // serial CLI validation took minutes/candidate at host
+        // load ~20-46; HTTP + cache makes validation ~1s.
+        if !self.cfg.staging {
+            let jobs: Vec<(String, String)> = sorted.iter().take(16)
+                .filter(|c| !c.model_hash.is_empty())
+                .map(|c| (c.miner.clone(), c.model_hash.clone())).collect();
+            let low = ctx.low; let cap2 = ctx.escrow_cap; let turns2 = ctx.turns;
+            let prefer = inputs.mailbox_age_secs > 900;
+            std::thread::scope(|s| {
+                for chunk in jobs.chunks(4) {
+                    let chunk: Vec<_> = chunk.to_vec();
+                    s.spawn(move || {
+                        for (m, h) in &chunk {
+                            self.live_offer_cached(m, h, low, cap2, turns2, prefer);
+                        }
+                    });
+                }
+            });
         }
         let mut gated = 0;
         let mut skips = 0;
@@ -2326,12 +2360,24 @@ impl Engine {
             if ctx.auto_rung.is_some() && cand.max_duration > 0 && cand.max_duration < 1200 { // #109 duration-adaptive turns
                 continue;
             }
-            gated += 1;
-            if !self.gate_ok_cool(st, &cand.miner, ctx.now, "offer", &cand.endpoint) {
+            // #111 hard tier before validation budget is spent.
+            if !crate::candidates::hard_tier_ok(cand, ctx.auto_rung.map(|r| r as u8), ctx.sdk_path) {
                 continue;
             }
-            if !self.probe_ok_cool(st, &cand.endpoint, &cand.model_slug, &cand.miner, ctx.now, "offer") {
+            gated += 1;
+            // #111 fleet miner/offer lock BEFORE validation:
+            // parallel agents validating same miner raced the
+            // single-use offer nonce (nonce_used funnel).
+            if !self.registry.claim_with_limit_ttl(&cand.miner, &st.cfg.address, ctx.now, ctx.parallel, 900) {
+                st.log("INFO", &format!("spend: offer miner {} fleet-busy/full (pre-validation lock) — next candidate", cand.miner), ctx.now);
                 continue;
+            }
+            let release = |eng: &Self| eng.registry.release(&cand.miner, &st.cfg.address, ctx.now);
+            if !self.gate_ok_cool(st, &cand.miner, ctx.now, "offer", &cand.endpoint) {
+                release(self); continue;
+            }
+            if !self.probe_ok_cool(st, &cand.endpoint, &cand.model_slug, &cand.miner, ctx.now, "offer") {
+                release(self); continue;
             }
             let hash = if !cand.model_hash.is_empty() {
                 cand.model_hash.clone()
@@ -2341,28 +2387,28 @@ impl Engine {
             if hash.is_empty() {
                 st.log("INFO", &format!("spend: offer miner {} modelHash unresolved — cooling 10m", cand.miner), ctx.now);
                 st.cool_miner(&cand.miner, 10.0, ctx.now);
-                continue;
+                release(self); continue;
             }
             let (live_min, live_dur, offer_max_turns) = match self.live_offer_turns(st, &cand.miner, &hash, ctx.low, ctx.escrow_cap, Some((cand.min_escrow, cand.max_duration)), ctx.turns, inputs.mailbox_age_secs > 900 || cand.source == "flopmesh" || cand.source == "catalog") {
                 Some(x) => x,
                 None => {
-                    st.log("INFO", &format!("spend: offer miner {} no live mailbox offer — cooling 10m", cand.miner), ctx.now);
+                    st.log("INFO", &format!("spend: offer miner {} no live mailbox offer — cooling 10m fleet-wide", cand.miner), ctx.now);
                     st.cool_miner(&cand.miner, 10.0, ctx.now);
-                    continue;
+                    release(self); continue;
                 }
             };
             let (escrow, sizing) = self.ctx_escrow(ctx, g, cand.min_escrow, live_min, &cand.model_slug, cand.paid_per_gn);
             if live_min > escrow + 1e-9 {
                 st.log("INFO", &format!("spend: offer miner {} skipped — live_min={} above escrow cap {:.6}, no attempt burned", cand.miner, live_min, escrow), ctx.now);
-                continue;
+                release(self); continue;
             }
             if let Some(why) = self.auto_offer_gate(ctx, offer_max_turns, live_dur, &cand.model_slug) {
                 st.log("INFO", &format!("spend: offer miner {} auto gate skip: {}", cand.miner, why), ctx.now);
-                continue;
+                release(self); continue;
             }
             if sizing.excessive_live_min && !is_long_turns(ctx.turns) && ctx.auto_rung.is_none() {
                 st.log("INFO", &format!("spend: offer miner {} skipped — regime-B live_min={} exceeds cap, no attempt burned", cand.miner, live_min), ctx.now);
-                continue;
+                release(self); continue;
             }
             if !ctx.affordable(g, escrow) {
                 st.log(
@@ -2373,7 +2419,7 @@ impl Engine {
                     ),
                     ctx.now,
                 );
-                continue;
+                release(self); continue;
             }
             // Regime-B long gates BEFORE registry claim (a skip
             // must not leak a fleet claim): 14B primary / 32B
@@ -2384,7 +2430,7 @@ impl Engine {
             // reject preopen and wasted the cycle on one miner.
             if ctx.auto_rung.is_none() && ctx.turns > 8 && live_dur < 2400 {
                 st.log("INFO", &format!("spend: offer miner {} explicit-turns duration {} <2400 skip", cand.miner, live_dur), ctx.now);
-                continue;
+                release(self); continue;
             }
             if is_long_turns(ctx.turns) || ctx.auto_rung.is_some() {
                 let params = model_params_b(&cand.model_slug).unwrap_or(0.0);
@@ -2392,18 +2438,13 @@ impl Engine {
                 // cannot reach target Gn (#96).
                 if params < 14.0 || (is_long_turns(ctx.turns) && !long_offer_ok(params, offer_max_turns, live_dur, live_min, cand.cap_gflops)) {
                     st.log("INFO", &format!("spend: offer miner {} long gate skip model={} params={} maxTurns={} dur={} live_min={} cap_gflops={:?}", cand.miner, cand.model_slug, params, offer_max_turns, live_dur, live_min, cand.cap_gflops), ctx.now);
-                    continue;
+                    release(self); continue;
                 }
-            }
-            if !self.registry.claim_with_limit_ttl(&cand.miner, &st.cfg.address, ctx.now, ctx.parallel, (ctx.duration_wanted + 1800).max(5400)) {
-                st.log("INFO", &format!("spend: offer miner {} fleet-busy/full — next candidate", cand.miner), ctx.now);
-                continue;
             }
             let (duration, turns_eff) = self.plan_duration_turns(ctx, g, live_dur, offer_max_turns);
             if ctx.auto_rung.is_some() && turns_eff < 4 { // #109 min proven shape
                 st.log("INFO", &format!("spend: offer miner {} auto turns_eff={} <2 (ema={:.0}s duration={}) — skip, no counted downgrade", cand.miner, turns_eff, ctx.ema_latency_secs, duration), ctx.now);
-                self.registry.release(&cand.miner, &st.cfg.address, ctx.now);
-                continue;
+                release(self); continue;
             }
             let fallback_reason = single_fallback_reason(ctx.turns, turns_eff, offer_max_turns, duration as i64, "offer");
             if !fallback_reason.is_empty() {
@@ -2441,6 +2482,8 @@ impl Engine {
                 reliability_score: cand.reliability_score(),
                 full_context: ctx.full_context,
                 max_tokens: if ctx.full_context { 256 } else { 1536 },
+                model_hash: hash.clone(),
+                live_duration: live_dur,
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
@@ -2488,7 +2531,16 @@ impl Engine {
                         st.log("INFO", &format!(
                             "spend: capacity re-read onchain miner {} cap={} rate={} reserved={} live_res={} fits={} target_gn={:.0} duration={}",
                             req.miner, mc.cap, mc.rate, mc.reserved, mc.live_reservations, mc.fits, req.target_gn, req.duration), now);
-                        if !mc.fits { // #110 fit-abort removed: settleable scaling below salvages >=4t, else skips
+                        // #111 reserved-share gate; proven high-cap exempt.
+                        if !crate::candidates::reserved_share_ok(mc.cap as f64, mc.reserved as f64, req.cap_gflops, req.reliability_score, req.rung.map(|r| r as u8), req.sdk_path) {
+                            st.log("INFO", &format!("spend: reserved-share abort miner {} reserved={} cap={} share={:.2} rung={:?} — no attempt counted", req.miner, mc.reserved, mc.cap, mc.reserved as f64 / mc.cap.max(1) as f64, req.rung), now);
+                            st.cool_miner(&req.miner, 10.0, now);
+                            self.registry.release(&req.miner, &st.cfg.address, now);
+                            return None;
+                        }
+                        let proven_high = req.cap_gflops.map(|v| v >= 300_000.0).unwrap_or(false)
+                            && req.reliability_score.map(|r| r >= 0.65).unwrap_or(false);
+                        if !mc.fits && !proven_high { // #111 proven high-cap: settleable scaling salvages
                             st.log("INFO", &format!(
                                 "spend: capacity onchain abort miner {} fits={} rate={} need_secs={:?} duration={} — no attempt counted",
                                 req.miner, mc.fits, mc.rate,
@@ -2548,6 +2600,13 @@ impl Engine {
                     cap_read.zero_cap_share, cap_read.open_count, cap_read.paid_share_2h,
                     cap_read.committed, cap_read.in_flight));
                 let blocked = capacity_blocked(&cap_read, mj.get("calibration").is_some());
+                // #111 reserved-share (committed x rate / cap)
+                if !crate::candidates::reserved_share_ok(cap_read.miner_cap, cap_read.committed * cap_read.session_cap_rate, req.cap_gflops, req.reliability_score, req.rung.map(|r| r as u8), req.sdk_path) {
+                    st.log("INFO", &format!("spend: reserved-share abort (flopscan) miner {} committed={:.0} rate={:.0} cap={:.0} — no attempt counted", req.miner, cap_read.committed, cap_read.session_cap_rate, cap_read.miner_cap), now);
+                    st.cool_miner(&req.miner, 10.0, now);
+                    self.registry.release(&req.miner, &st.cfg.address, now);
+                    return None;
+                }
                 let gate = miner_gate(g, Some(&mj), now * 1000);
                 if blocked.is_some() || gate != MinerGate::Ok {
                     let why = blocked.unwrap_or("flopscan gate re-read");
@@ -2598,6 +2657,22 @@ impl Engine {
                             req.sizing_reason = format!("{} settleable_turn_cap={} session_rate={:.0}", req.sizing_reason, cap_turns, cap_read.session_cap_rate);
                         }
                     }
+                }
+            }
+        }
+        // #111 exact live-offer re-verify before wrapper: fresh
+        // HTTP terms must still match validated duration/escrow;
+        // raced/expired offers abort no-count + fleet cool.
+        if !self.cfg.staging && req.via == "offer" && !req.model_hash.is_empty() {
+            match self.live_offer_http(&req.miner, &req.model_hash, ctx.low, req.turns, false) {
+                Some((live_min, live_dur, _)) if live_min <= req.escrow + 1e-9
+                    && live_dur >= req.duration as i64
+                    && (req.live_duration <= 0 || live_dur == req.live_duration) => {}
+                other => {
+                    st.log("INFO", &format!("spend: exact live-offer re-verify abort miner {} validated_dur={} now={:?} escrow={:.6} — no attempt counted, fleet cool 10m", req.miner, req.live_duration, other, req.escrow), now_epoch());
+                    st.cool_miner(&req.miner, 10.0, now_epoch());
+                    self.registry.release(&req.miner, &st.cfg.address, now_epoch());
+                    return None;
                 }
             }
         }
@@ -2680,6 +2755,7 @@ impl Engine {
         if let Some(r) = recheck {
             req.fee_estimate = r.fee;
         }
+        self.registry.refresh_claim(&req.miner, &st.cfg.address, now_epoch(), (req.duration as i64 + 1800).max(5400));
         Some(req)
     }
 
@@ -2694,9 +2770,52 @@ impl Engine {
             None => false,
         }
     }
+    /// #111 HTTP live-offer validation: indexer GET
+    /// /api/session-offers?miner= returns same signed rows CLI
+    /// printed, without a ~300MB Node process per candidate
+    /// (host load 20-46, validation minutes -> ~1s). Rows are
+    /// filtered to exact miner+modelHash before best-terms pick.
+    fn live_offer_http(&self, miner: &str, model_hash: &str, low: bool, min_turns: usize, prefer_flopmesh: bool) -> Option<(f64, i64, i64)> {
+        let indexers: [&str; 2] = if prefer_flopmesh {
+            ["https://flopmesh.com", "https://mailbox.testnet.flop.network"]
+        } else {
+            ["https://mailbox.testnet.flop.network", "https://flopmesh.com"]
+        };
+        for indexer in indexers {
+            let url = format!("{}/api/session-offers?miner={}&limit=50", indexer, miner);
+            if let Some(v) = self.get_json(&url, 15) {
+                let rows: Vec<Value> = crate::candidates::rows_of(&v).into_iter().filter(|o| {
+                    let i = o.get("offer").unwrap_or(o);
+                    i.get("miner").and_then(|x| x.as_str()) == Some(miner)
+                        && i.get("modelHash").and_then(|x| x.as_str()) == Some(model_hash)
+                }).collect();
+                if let Some(found) = best_live_offer_full(&Value::Array(rows), low, min_turns) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    fn live_offer_cached(&self, miner: &str, model_hash: &str, low: bool, _escrow_cap: f64, min_turns: usize, prefer_flopmesh: bool) -> Option<(f64, i64, i64)> {
+        let key = format!("{}|{}|{}|{}", miner, model_hash, min_turns, low);
+        let now = now_epoch();
+        if let Ok(c) = self.live_offer_cache.lock() {
+            if let Some((ts, v)) = c.get(&key) {
+                if now - ts <= 90 {
+                    return *v;
+                }
+            }
+        }
+        let v = self.live_offer_http(miner, model_hash, low, min_turns, prefer_flopmesh);
+        if let Ok(mut c) = self.live_offer_cache.lock() {
+            c.retain(|_, (ts, _)| now - *ts <= 300);
+            c.insert(key, (now, v));
+        }
+        v
+    }
     fn live_offer_turns(
         &self,
-        st: &AgentState,
+        _st: &AgentState,
         miner: &str,
         model_hash: &str,
         low: bool,
@@ -2709,45 +2828,9 @@ impl Engine {
             return None;
         }
         if self.cfg.staging {
-            // snapshot terms are the fixture's live terms; staging
-            // offers grant maxTurns=1024 (fixture parity)
             return staging_terms.map(|(e, d)| (e, d, 1024));
         }
-        let cli = self.cli_path(st);
-        // #105: mailbox indexer down (502) must not block live-offer
-        // validation when flopmesh serves the same signed offers.
-        let indexers: [&str; 2] = if prefer_flopmesh { ["https://flopmesh.com", "https://mailbox.testnet.flop.network"] } else { ["https://mailbox.testnet.flop.network", "https://flopmesh.com"] };
-        for indexer in indexers {
-            let args: Vec<String> = vec![
-                "--network".into(),
-                "testnet".into(),
-                "--rpc".into(),
-                crate::rpc_pool::current(&self.cfg.rpc_url),
-                "session".into(),
-                "offers".into(),
-                "--miner".into(),
-                miner.to_string(),
-                "--model-hash".into(),
-                model_hash.to_string(),
-                "--precision".into(),
-                "2".into(),
-                "--max-flop".into(),
-                escrow_cap.to_string(),
-                "--indexer".into(),
-                indexer.into(),
-                "--json".into(),
-            ];
-            let _permit = self.bridge_permits.acquire();
-            let res = session::run_with_timeout(&cli, &args, &BTreeMap::new(), None, Duration::from_secs(90));
-            if let Some(start) = res.stdout.find(['{', '[']) {
-                if let Ok(v) = serde_json::from_str::<Value>(&res.stdout[start..]) {
-                    if let Some(found) = best_live_offer_full(&v, low, min_turns) {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-        None
+        self.live_offer_cached(miner, model_hash, low, escrow_cap, min_turns, prefer_flopmesh)
     }
 
     fn execute_session_batch(&self, st: &AgentState, req: &SessionRequest, now: i64, mult: Option<f64>, batch_size: usize, batch_id: &str) -> Outcome {
@@ -3046,8 +3129,9 @@ impl Engine {
             st.log("INFO", "spend: settlement pending (closed/settling/force-posted, acked work) — no breaker/fee-loss/blacklist penalty", now2);
         } else { match outcome {
             Outcome::Settled => {
-                st.record_miner_outcome(&req.miner, true, now2);
-                st.record_miner_outcome(&format!("{}|{}", req.model, req.miner), true, now2);
+                let lat = last.get("avg_turn_latency_ms").and_then(|v| v.as_f64());
+                st.record_miner_outcome_latency(&req.miner, true, "", lat, now2);
+                st.record_miner_outcome_latency(&format!("{}|{}", req.model, req.miner), true, "", lat, now2);
                 st.note_outcome(g, outcome, now2, true);
             }
             Outcome::Failed => {
@@ -3058,8 +3142,8 @@ impl Engine {
                 // >60s engaged reply (255s text turn) is not a
                 // blacklist failure for slowness; never-ack counts.
                 if counts_toward_blacklist(now2 - now, ec) {
-                    st.record_miner_outcome_stage(&req.miner, false, stage, now2);
-                    st.record_miner_outcome_stage(&format!("{}|{}", req.model, req.miner), false, stage, now2);
+                    st.record_miner_outcome_latency(&req.miner, false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
+                    st.record_miner_outcome_latency(&format!("{}|{}", req.model, req.miner), false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                 }
                 st.note_outcome(g, outcome, now2, false);
                 if is_never_ack_error(ec) {
@@ -3114,8 +3198,8 @@ impl Engine {
                     last.get("verified_turns").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     last.get("channel").and_then(|v| v.as_str()).unwrap_or(""));
                 if counts_toward_blacklist(now2 - now, ec) {
-                    st.record_miner_outcome_stage(&req.miner, false, stage, now2);
-                    st.record_miner_outcome_stage(&format!("{}|{}", req.model, req.miner), false, stage, now2);
+                    st.record_miner_outcome_latency(&req.miner, false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
+                    st.record_miner_outcome_latency(&format!("{}|{}", req.model, req.miner), false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                 }
                 st.note_outcome(g, outcome, now2, false);
                 if is_never_ack_error(ec) {

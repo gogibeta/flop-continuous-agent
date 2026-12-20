@@ -325,6 +325,10 @@ impl AgentState {
     /// Stage-separated outcome (ugoz, #93): stage in
     /// {"open","turn","settle"} increments its own counter.
     pub fn record_miner_outcome_stage(&self, miner: &str, settled: bool, stage: &str, now: i64) {
+        self.record_miner_outcome_latency(miner, settled, stage, None, now);
+    }
+    /// #111 latency EMA per miner (fleet-shared outcomes file).
+    pub fn record_miner_outcome_latency(&self, miner: &str, settled: bool, stage: &str, latency_ms: Option<f64>, now: i64) {
         let apply = |d: &mut Value| {
             if !d.is_object() {
                 *d = json!({});
@@ -342,6 +346,12 @@ impl AgentState {
                 e[&sk] = json!(v);
                 e["last_stage"] = json!(stage);
                 e["last_fail_epoch"] = json!(now);
+            }
+            if let Some(lat) = latency_ms.filter(|v| *v > 0.0) {
+                let ema = e.get("latency_ema_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let n = e.get("latency_samples").and_then(|v| v.as_u64()).unwrap_or(0);
+                e["latency_ema_ms"] = json!(if n == 0 { lat } else { ema * 0.7 + lat * 0.3 });
+                e["latency_samples"] = json!(n + 1);
             }
             e["last"] = json!(key);
             e["last_utc"] = json!(iso_utc(now));
@@ -373,10 +383,28 @@ impl AgentState {
             let _ = crate::util::atomic_write_str(&fp, &fd.to_string());
         }
     }
+    fn fleet_cooled_path(&self) -> Option<PathBuf> {
+        self.cfg.base_dir.parent().map(|r| r.join("flop-fleet-cooled-miners.json"))
+    }
+    /// #111 fleet-wide miner cooling: a no-live/nonce/prelock
+    /// failure by one agent cools the miner for every agent —
+    /// per-agent files let 5 agents serially burn validation
+    /// on the same dead miner.
     pub fn cooled_miners(&self) -> BTreeMap<String, f64> {
-        self.get_json("cooled_miners.json")
+        let mut d: BTreeMap<String, f64> = self.get_json("cooled_miners.json")
             .map(|v| crate::guards::parse_cooled(&v))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(fp) = self.fleet_cooled_path() {
+            if let Ok(text) = std::fs::read_to_string(&fp) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    for (k, until) in crate::guards::parse_cooled(&v) {
+                        let e = d.entry(k).or_insert(0.0);
+                        if until > *e { *e = until; }
+                    }
+                }
+            }
+        }
+        d
     }
     pub fn cool_miner(&self, miner: &str, mins: f64, now: i64) {
         let _lock = FileLock::acquire(&self.p("cooled_miners.lock"), Duration::from_secs(10), 120);
@@ -385,8 +413,21 @@ impl AgentState {
             .into_iter()
             .filter(|(_, until)| *until > now as f64)
             .collect();
-        d.insert(miner.to_string(), now as f64 + mins * 60.0);
+        let until = now as f64 + mins * 60.0;
+        let e = d.entry(miner.to_string()).or_insert(0.0);
+        if until > *e { *e = until; }
         self.put_json("cooled_miners.json", &json!(d));
+        if let Some(fp) = self.fleet_cooled_path() {
+            let lock_path = PathBuf::from(format!("{}.lock", fp.display()));
+            let _flock = FileLock::acquire(&lock_path, Duration::from_secs(10), 120);
+            let mut fd: BTreeMap<String, f64> = std::fs::read_to_string(&fp).ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .map(|v| crate::guards::parse_cooled(&v)).unwrap_or_default()
+                .into_iter().filter(|(_, u)| *u > now as f64).collect();
+            let e = fd.entry(miner.to_string()).or_insert(0.0);
+            if until > *e { *e = until; }
+            let _ = crate::util::atomic_write_str(&fp, &json!(fd).to_string());
+        }
     }
     /// Server-neighbour cooldowns (Kriptolia, #93): endpoint
     /// domain -> until epoch, same shape as cooled_miners.json.

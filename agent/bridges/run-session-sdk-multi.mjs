@@ -275,7 +275,7 @@ if (promptGenEnabled) {
 const nm = env.FLOP_CLI_NODE_MODULES || path.join(BASE, 'cli', 'node_modules');
 const cc = (...p) => path.join(nm, '@flop-labs', 'sdk', 'dist', 'compute-channel', ...p);
 let sdk, Keyring, cryptoWaitReady, decodeAddress, randomAsU8a, u8aToHex;
-let createDirectSessionRuntime, ChannelSession, signOfferAcceptance;
+let createDirectSessionRuntime, ChannelSession, signOfferAcceptance, offerFromRow, cappedOfferText;
 let STRUCTURED, encodeChatTurnEnvelope, u8aEq, decodeTextTurnOutput;
 let channelIdV1, forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob;
 try {
@@ -288,6 +288,7 @@ try {
   ({ createDirectSessionRuntime } = await import(cc('direct-session-chain.js')));
   ({ ChannelSession } = await import(cc('session.js')));
   ({ signOfferAcceptance } = await import(cc('offers.js')));
+  ({ offerFromRow, cappedOfferText } = await import(cc('offer-row.js'))); // #111 POST /session/offer
   ({ STRUCTURED_CHAT_TURN_VERSION: STRUCTURED, encodeChatTurnEnvelope, u8aEq } = await import(cc('protocol.js')));
   ({ decodeTextTurnOutput } = await import(cc('transport-http.js')));
   ({ channelIdV1, forceSettlePayable } = await import(cc('transcript.js')));
@@ -301,7 +302,7 @@ try {
 }
 // Fail closed pre-open if the pinned SDK surface moved.
 for (const [name, fn] of Object.entries({
-  createDirectSessionRuntime, ChannelSession, signOfferAcceptance,
+  createDirectSessionRuntime, ChannelSession, signOfferAcceptance, offerFromRow, cappedOfferText,
   encodeChatTurnEnvelope, u8aEq, decodeTextTurnOutput, channelIdV1,
   forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob,
 })) {
@@ -417,7 +418,7 @@ try {
   let headBlock = 0n;
   try { headBlock = BigInt(String(await retry429(() => client.api.query.system.number(), 'head'))); } catch (e) { throw new Error(`RPC_FAILED head block unreadable, expiry gate fail-closed pre-open: ${e?.message || e}`); }
   const mine = offers.filter(({ offer }) => sameAccount(offer.miner, miner));
-  const signedList = mine.filter(({ offer }) => !offer.forward
+  const pickSigned = (list) => list.filter(({ offer }) => !offer.forward
     && u8aEq(offer.modelHash, identity.modelHash) && offer.precision === identity.precision
     && offer.minEscrow <= maxFlopRaw
     && offer.maxTurns >= (turns >= 17 ? 64 : turns)
@@ -430,6 +431,33 @@ try {
       if (pa !== pb) return pa < pb ? -1 : 1;
       return Number(BigInt(b.offer.expiry ?? 0) - BigInt(a.offer.expiry ?? 0));
     });
+  let signedList = pickSigned(mine);
+  if (!signedList.length && endpoint) {
+    // #111 free POST /session/offer: ask miner to freshly sign
+    // one spot offer (no body/auth/escrow; SDK LongSession
+    // requestOffer, live-verified 20 Dec). One POST per open —
+    // a signed-unused offer may hold miner capacity. Same
+    // filters/signature path as listed offers; no bare open.
+    try {
+      const resp = await fetch(`${endpoint.replace(/\/+$/, '')}/session/offer`,
+        { method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(10_000) });
+      if (resp.status === 200) {
+        const text = await cappedOfferText(resp, 16 * 1024);
+        if (text !== undefined) {
+          const fresh = offerFromRow(JSON.parse(text));
+          if (sameAccount(fresh.offer.miner, miner)) {
+            mine.push(fresh);
+            signedList = pickSigned(mine);
+            console.error(`sdk multi bridge: POST /session/offer fresh signed offer maxDur=${fresh.offer.maxDuration} minEsc=${fresh.offer.minEscrow} usable=${signedList.length > 0}`);
+          }
+        }
+      } else {
+        console.error(`sdk multi bridge: POST /session/offer status=${resp.status} (no offer)`);
+      }
+    } catch (e) {
+      console.error(`sdk multi bridge: POST /session/offer failed ${String(e?.message || e).slice(0, 120)}`);
+    }
+  }
   const signed = signedList[0];
   if (!signed) {
     const diag = mine.map(({ offer }) => `fwd=${!!offer.forward} model=${u8aEq(offer.modelHash, identity.modelHash)} prec=${offer.precision}/${identity.precision} minEsc=${offer.minEscrow} maxTurns=${offer.maxTurns} maxDur=${offer.maxDuration}/${rt.maxDuration} expiry=${offer.expiry} head=${headBlock}`).join(' | ');

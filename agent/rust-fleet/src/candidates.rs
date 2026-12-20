@@ -128,6 +128,22 @@ pub fn merge_candidates(
     cap: f64,
     low_scan: bool,
 ) -> Vec<Candidate> {
+    merge_candidates_ex(mailbox, flopmesh, flopmesh_miners, catalog_miners, cap, low_scan, false)
+}
+/// #111: mailbox_stale (>900s snapshot) must not overwrite fresh
+/// flopmesh/catalog terms. Stale mailbox escrow/duration/hash
+/// previously replaced fresh flopmesh terms in enrich + dedup
+/// kept cheaper stale row, so live validation chased dead offers
+/// (no-live-offer funnel) while fresh terms were discarded.
+pub fn merge_candidates_ex(
+    mailbox: &[Value],
+    flopmesh: &[Value],
+    flopmesh_miners: Option<&Value>,
+    catalog_miners: Option<&Value>,
+    cap: f64,
+    low_scan: bool,
+    mailbox_stale: bool,
+) -> Vec<Candidate> {
     let mut miner_endpoint: BTreeMap<String, String> = BTreeMap::new();
     let mut miner_slug: BTreeMap<String, String> = BTreeMap::new();
     let mut hash_slug: BTreeMap<String, String> = BTreeMap::new();
@@ -424,7 +440,7 @@ pub fn merge_candidates(
                     .unwrap_or_else(|| r.get("reliability").cloned().unwrap_or(Value::Null));
                 let settled = rel.get("settledCount").and_then(json_f64).unwrap_or(0.0);
                 let timeout = rel.get("timeoutCount").and_then(json_f64).unwrap_or(0.0);
-                cand.mailbox_present = true;
+                cand.mailbox_present = !mailbox_stale || source == "mailbox";
                 cand.settled_count = settled;
                 cand.timeout_count = timeout;
                 cand.offer_open_failed = rel
@@ -455,18 +471,23 @@ pub fn merge_candidates(
                 if cand.cap_gflops.is_none() {
                     cand.cap_gflops = cap_of(r).or_else(|| miner_cap_gflops.get(&miner).copied());
                 }
-                let mb_esc = esc_of(ri.get("minEscrow"));
-                cand.mailbox_min_escrow = Some(mb_esc);
-                if mb_esc < 999.0 {
-                    cand.min_escrow = mb_esc;
-                }
-                let mb_dur = dur_of(ri.get("maxDuration"));
-                if mb_dur > 0 {
-                    cand.max_duration = mb_dur;
-                }
-                let mb_hash = s(ri.get("modelHash").or_else(|| r.get("modelHash")));
-                if !mb_hash.is_empty() {
-                    cand.model_hash = mb_hash;
+                // #111 stale mailbox: reliability facts may inform
+                // ranking, but escrow/duration/hash terms of a
+                // fresh flopmesh/catalog row are never overwritten.
+                if !(mailbox_stale && source != "mailbox") {
+                    let mb_esc = esc_of(ri.get("minEscrow"));
+                    cand.mailbox_min_escrow = Some(mb_esc);
+                    if mb_esc < 999.0 {
+                        cand.min_escrow = mb_esc;
+                    }
+                    let mb_dur = dur_of(ri.get("maxDuration"));
+                    if mb_dur > 0 {
+                        cand.max_duration = mb_dur;
+                    }
+                    let mb_hash = s(ri.get("modelHash").or_else(|| r.get("modelHash")));
+                    if !mb_hash.is_empty() {
+                        cand.model_hash = mb_hash;
+                    }
                 }
             }
         }
@@ -544,9 +565,11 @@ pub fn merge_candidates(
                 c.model_hash.clone()
             },
         );
+        let rank = |s: &str| if mailbox_stale { match s { "flopmesh" => 0, "catalog" => 1, _ => 2 } } else { 0 };
         match dedup.get(&key) {
             Some(old)
-                if (old.min_escrow, -old.max_duration) <= (c.min_escrow, -c.max_duration) => {}
+                if (rank(&old.source), old.min_escrow, -old.max_duration)
+                    <= (rank(&c.source), c.min_escrow, -c.max_duration) => {}
             _ => {
                 dedup.insert(key, c);
             }
@@ -557,6 +580,40 @@ pub fn merge_candidates(
 
 /// Candidate gates before probe/live-offer: routable, duration>=600,
 /// min_escrow<=cap, capacity fits/slots, not blacklisted/inactive.
+/// #111 hard tier: rung>=2 or funded sessions only spend
+/// validation/open budget on cap>=100k OR reliability>=0.45
+/// miners. Low-cap unknown miners capacity-abort / timeout
+/// after minutes of validation (0/7 settle post-#109).
+/// Unknown cap+reliability fails for hard tier (catalog carries
+/// both, so supply remains); friends rung0-1 keep low-cap pool.
+pub fn hard_tier_ok(c: &Candidate, rung: Option<u8>, funded: bool) -> bool {
+    if !(funded || rung.map(|r| r >= 2).unwrap_or(false)) {
+        return true;
+    }
+    c.cap_gflops.map(|v| v >= 100_000.0).unwrap_or(false)
+        || c.reliability_score().map(|r| r >= 0.45).unwrap_or(false)
+}
+/// #111 reserved-share: low-cap friend rung0-1 sessions need
+/// reserved<=50% of cap; proven high-cap (cap>=300k and
+/// reliability>=0.65) exempt — their reserved pool still
+/// settles (fast miner evidence 19-20 Dec).
+pub fn reserved_share_ok(cap: f64, reserved: f64, cand_cap: Option<f64>, reliability: Option<f64>, rung: Option<u8>, funded: bool) -> bool {
+    if cap <= 0.0 || reserved <= 0.0 {
+        return true;
+    }
+    // Reserved ~95% of cap is NORMAL for busy high-cap miners
+    // (30 live reservations x rate; live 20 Dec share 0.94-0.95
+    // fits=true) — gating funded/rung>=2 on share blocks all.
+    // Gate only friends low-cap rung0-1; cap>=300k exempt.
+    if cand_cap.map(|v| v >= 300_000.0).unwrap_or(false)
+        || reliability.map(|r| r >= 0.65).unwrap_or(false) {
+        return true;
+    }
+    if funded || rung.map(|r| r >= 2).unwrap_or(false) {
+        return true;
+    }
+    reserved / cap <= 0.50
+}
 pub fn candidate_gate(c: &Candidate, cap: f64) -> Result<(), &'static str> {
     if !c.routable {
         return Err("not routable");
@@ -1097,6 +1154,32 @@ mod tests {
         assert_eq!(m14.settled_count, 600.0);
         assert!(m14.settle_rate.unwrap() > 0.93);
         assert!(candidate_gate(m14, 2.5).is_ok());
+    }
+    #[test]
+    fn stale_mailbox_does_not_overwrite_flopmesh_111() {
+        let mb = vec![json!({"offer":{"miner":"m1","modelHash":"h14","minEscrow":0.5,"maxDuration":1200},"endpoint":"https://m1.example","model":"qwen/qwen3-14b"})];
+        let fm = vec![json!({"miner":"m1","model":"qwen/qwen3-14b","modelHash":"h14","endpoint":"https://m1.example","minEscrow":0.47,"maxDuration":3600,"routable":true})];
+        let fresh = merge_candidates_ex(&mb, &fm, None, None, 2.5, false, false);
+        assert_eq!(fresh[0].max_duration, 1200, "fresh mailbox binds");
+        let stale = merge_candidates_ex(&mb, &fm, None, None, 2.5, false, true);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].source, "flopmesh");
+        assert_eq!(stale[0].max_duration, 3600, "stale mailbox must not overwrite fresh duration");
+        assert!((stale[0].min_escrow - 0.47).abs() < 1e-9);
+        assert!(!stale[0].mailbox_present);
+    }
+    #[test]
+    fn hard_tier_and_reserved_share_111() {
+        let (mb, fm) = fixture();
+        let mut cands = merge_candidates(&mb, &fm, None, None, 2.5, false);
+        let c = &mut cands[0];
+        c.cap_gflops = Some(50_000.0); c.settled_count = 10.0; c.timeout_count = 90.0;
+        assert!(!hard_tier_ok(c, Some(2), false), "low cap+low rel blocked rung2");
+        assert!(hard_tier_ok(c, Some(1), false), "friend rung1 pool kept");
+        c.cap_gflops = Some(150_000.0);
+        assert!(hard_tier_ok(c, Some(2), false));
+        assert!(!reserved_share_ok(100_000.0, 60_000.0, Some(50_000.0), Some(0.3), Some(1), false));
+        assert!(reserved_share_ok(400_000.0, 300_000.0, Some(400_000.0), Some(0.8), Some(1), false), "proven high-cap exempt");
     }
     #[test]
     fn merge_catalog_endpoint_discovery() {

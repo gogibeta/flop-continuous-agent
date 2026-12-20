@@ -147,10 +147,23 @@ impl Registry {
         }
         m.insert(
             miner.to_string(),
-            json!({"agent": me, "expires": now + ttl_secs.max(self.ttl_secs), "claimed_utc": iso_utc(now)}),
+            json!({"agent": me, "expires": now + ttl_secs, "claimed_utc": iso_utc(now)}),
         );
         self.save(&m);
         true
+    }
+    /// #111 extend my validation claim (900s) to session TTL
+    /// once prepare succeeds; leaked validation claims expire
+    /// in minutes instead of blocking fleet cap for 90m.
+    pub fn refresh_claim(&self, miner: &str, me: &str, now: i64, ttl_secs: i64) {
+        let _lock = match FileLock::acquire(&self.lock_path(), Duration::from_secs(10), 120) {
+            Some(l) => l, None => return,
+        };
+        let mut m = self.load(now);
+        if m.get(miner).and_then(|e| e.get("agent")).and_then(|a| a.as_str()) == Some(me) {
+            m.insert(miner.to_string(), json!({"agent": me, "expires": now + ttl_secs, "claimed_utc": iso_utc(now)}));
+            self.save(&m);
+        }
     }
     pub fn release(&self, miner: &str, me: &str, now: i64) {
         if !self.path.exists() {
