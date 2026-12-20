@@ -373,7 +373,7 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     assert!(!guards::counts_toward_blacklist(255, ""), "slow reply not blacklisted");
     assert!(!guards::catalog_allowed(Some(100.0), 2));
     assert!(!guards::force_allowed(Some(100.0)));
-    assert!(guards::high_mult_budget_exhausted(Some(100.0), 2));
+    assert!(guards::high_mult_budget_exhausted(Some(100.0), 200));
     // Wallet lifecycle modes (17 Dec 2026) spot checks.
     assert_eq!(balance_mode::resolve(None, Some(50.0), 0.0, false, false, true).mode, balance_mode::BalanceMode::FundedCli, "friend bal50 approved=0 never SDK");
     assert_eq!(balance_mode::resolve(Some(balance_mode::BalanceMode::FundedSdk), Some(2.999999), 0.0, false, true, true).mode, balance_mode::BalanceMode::Bootstrap, "sdk hard-off below 3.0");
@@ -383,7 +383,7 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     assert_eq!(escalation::parse_flag("garbage"), escalation::FlagMode::Auto);
     assert_eq!(escalation::turns_eff(8, 1024, None, 1200, 103.0), 3, "old canary truncation reproduced");
     assert_eq!(escalation::turns_eff(12, 1024, None, 3600, 103.0), 12);
-    println!("  feeloss97: daily non-settled fee-loss budget min(2.0,25% balance); cap 6.0 (min(6.0,25% balance)) ONLY funded-sdk-approved parallel-unlocked (2 cleans rung>=2) at mult<=30x, relock/mult-jump/unknown-mult reverts to 2.0, friends unchanged");
+    println!("  max108: high-mult budget 200/day spacing 0, fee-loss min(40,80% balance), breaker 6/600s, parallel funded<=6 friends<=3 user-ordered unlock, rung floor funded2/friends1, balance floor funded10/friends3");
     println!("  guard math spot checks: ok");
     println!("  reliability98: composite mailbox score settled/(settled+timeout+voided+force-expired+0.25*offer-open-failed) ranks all sorts, recent-paid<30m tier in ladder sort, fraud-upheld hard gate, fleet-shared miner outcomes + 2h turn/settle hard-fail cooldown, reserve covers up to 3 parked reclaims at 125x clamp");
     println!("self-test {}", if ok { "PASS" } else { "FAIL" });
