@@ -37,6 +37,9 @@ pub struct SessionRequest {
     pub model_hash: String, // #111 exact live-offer re-verify before wrapper
     pub live_duration: i64, // #111 validated offer duration; mismatch aborts
     pub close_early: bool, // #116 coop close at turn-end, overlaps allowance wait (A/B)
+    pub backlog_tier: i8, // #117 backlog/recency tier at pick: 0 pass, 1 unknown, 2 fail
+    pub eff_rate: f64, // #117 reservation/cap rate at pick (0 unknown)
+    pub safe_max_v: f64, // #117 adaptive-target voucher ceiling at pick
 }
 
 /// Session-open mode per agent (15 Dec 2026): state/session_open_mode
@@ -94,6 +97,16 @@ pub fn classify_error(stderr: &str, channel: &str) -> &'static str {
         || err.contains("genesis hash") && err.contains("mismatch")
     {
         "genesis_mismatch"
+    } else if err.contains("broken_da") || err.contains("da register") || err.contains("da upload")
+        || err.contains("transcript blob") || err.contains("blob upload") || err.contains("blob register")
+    {
+        // #117 broken DA: transcript/DA retirement failed.
+        "broken_da"
+    } else if err.contains("signer") || err.contains("signature invalid")
+        || err.contains("signature mismatch") || err.contains("invalid signature")
+    {
+        // #117 signer: enclave/checkpoint signature failure.
+        "signer"
     } else if err.contains("gpu_busy") || err.contains("gpu busy") {
         // #112: miner accepted open then 429 gpu_busy on turn —
         // provider capacity, not RPC rate limit / generic opened.

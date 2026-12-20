@@ -467,8 +467,91 @@ pub fn is_never_ack_error(error_class: &str) -> bool {
 /// cools 6h); fast failures still count. Regime breaker unchanged.
 pub fn counts_toward_blacklist(duration_secs: i64, error_class: &str) -> bool {
     is_never_ack_error(error_class)
-        || matches!(error_class, "toploc_evidence_missing" | "coop_close_stalled" | "ack_401")
+        || matches!(error_class, "toploc_evidence_missing" | "coop_close_stalled" | "ack_401" | "broken_da" | "signer" | "unclosed")
         || duration_secs <= 60
+}
+
+/// #117 granular persisted bans (sipalingnode ideas,
+/// reimplemented): unclosed 60m, broken-DA 120m, signer 30m.
+/// Miner minutes only; domain cooling keeps existing rules.
+/// Verified>=4 unsettled still cools miner+provider 24h
+/// (#114, stronger) — engine checks that first, so these
+/// bans bind the verified<4 / specific-class residue that
+/// previously got the generic miner_cool_mins.
+pub fn granular_ban_mins(error_class: &str) -> Option<f64> {
+    match error_class {
+        "broken_da" => Some(120.0),
+        "coop_close_stalled" | "toploc_evidence_missing" | "unclosed" => Some(60.0),
+        "signer" | "ack_401" => Some(30.0),
+        _ => None,
+    }
+}
+
+/// #117 backlog/recency miner gate (sipalingnode ideas,
+/// reimplemented) over flopscan recentSessions, on top of
+/// the #114 evidence gate (rel>=0.55/settled>=500/cap>=100k).
+/// Definitions (indexer rows, newest first after sort):
+/// freshOpen = open/PendingAck rows updated within 2h in the
+/// last 50; settled = settled rows in last 50; settled15 =
+/// settled among newest 15. Pass: freshOpen<=21 AND
+/// settled>=freshOpen-4 AND settled15>=1 AND settled/total
+/// >=32% in last 50. None = insufficient data (<15 rows or
+/// API down): fail-open, ranked between pass and fail, never
+/// a hard block on missing data (#94 lesson). Engine drops
+/// fail only when >=3 pass (soft fallback, thin supply).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacklogStats {
+    pub fresh_open: usize,
+    pub settled: usize,
+    pub settled15: usize,
+    pub total: usize,
+    pub pass: bool,
+}
+pub fn backlog_stats(r: Option<&Value>, now_ms: i64) -> Option<BacklogStats> {
+    let r = r?;
+    if !r.is_object() || r.get("error").is_some() {
+        return None;
+    }
+    let mut sess = r
+        .get("work")
+        .and_then(|w| w.get("recentSessions"))
+        .or_else(|| r.get("recentSessions"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if sess.len() < 15 {
+        return None;
+    }
+    let ts = |x: &Value| -> f64 {
+        let v = x.get("updatedAt").and_then(crate::util::json_f64)
+            .or_else(|| x.get("timestamp").and_then(crate::util::json_f64))
+            .unwrap_or(0.0);
+        if v > 0.0 && v < 1e12 { v * 1000.0 } else { v }
+    };
+    sess.sort_by(|a, b| ts(b).partial_cmp(&ts(a)).unwrap_or(std::cmp::Ordering::Equal));
+    sess.truncate(50);
+    let status = |x: &Value| x.get("status").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+    let now = now_ms as f64;
+    let fresh_open = sess.iter().filter(|x| {
+        matches!(status(x).as_str(), "open" | "pendingack" | "pending_ack")
+            && ts(x) > 0.0 && now - ts(x) <= 2.0 * 3600e3
+    }).count();
+    let settled = sess.iter().filter(|x| status(x) == "settled").count();
+    let settled15 = sess.iter().take(15).filter(|x| status(x) == "settled").count();
+    let total = sess.len();
+    let pass = fresh_open <= 21
+        && settled + 4 >= fresh_open
+        && settled15 >= 1
+        && (settled as f64 / total as f64) >= 0.32;
+    Some(BacklogStats { fresh_open, settled, settled15, total, pass })
+}
+/// Ranking tier: 0 pass, 1 unknown (fail-open), 2 fail.
+pub fn backlog_tier(stats: Option<BacklogStats>) -> i8 {
+    match stats {
+        Some(st) if st.pass => 0,
+        Some(_) => 2,
+        None => 1,
+    }
 }
 
 /// Catalog path allowed only at <=60x, or within 2 catalog
@@ -1674,5 +1757,43 @@ mod tests {
             {"status":"PendingAck"}]}});
         assert_eq!(miner_gate(&g(), Some(&no_ts), now_ms), MinerGate::Ok);
     }
+    #[test]
+    fn backlog_recency_gate_117() {
+        let now_ms = 1_797_800_000_000i64;
+        let mk = |rows: Vec<(&str, i64)>| {
+            let sess: Vec<Value> = rows.iter().map(|(st, age_s)| serde_json::json!({
+                "status": st, "updatedAt": now_ms - age_s * 1000,
+            })).collect();
+            serde_json::json!({"work": {"recentSessions": sess}})
+        };
+        // Healthy: 10 fresh open, 20 settled of 50, recent settle.
+        let mut rows: Vec<(&str, i64)> = (0..10).map(|i| ("open", 60 + i)).collect();
+        rows.extend((0..20).map(|i| ("settled", 600 + i * 60)));
+        rows.extend((0..20).map(|i| ("timedout", 3600 + i * 60)));
+        let st = backlog_stats(Some(&mk(rows)), now_ms).expect("stats");
+        assert!(st.pass && st.fresh_open == 10 && st.settled == 20, "{st:?}");
+        assert_eq!(backlog_tier(Some(st)), 0);
+        // Backlogged: 30 fresh open, few settled -> fail.
+        let mut rows: Vec<(&str, i64)> = (0..30).map(|i| ("open", 60 + i)).collect();
+        rows.extend((0..5).map(|i| ("settled", 600 + i * 60)));
+        rows.extend((0..15).map(|i| ("timedout", 3600 + i * 60)));
+        let st = backlog_stats(Some(&mk(rows)), now_ms).expect("stats");
+        assert!(!st.pass && backlog_tier(Some(st)) == 2, "{st:?}");
+        // No settle in newest 15 -> fail even with ratio ok.
+        let mut rows: Vec<(&str, i64)> = (0..15).map(|i| ("open", 60 + i)).collect();
+        rows.extend((0..20).map(|i| ("settled", 7200 + i * 60)));
+        rows.extend((0..15).map(|i| ("timedout", 9000 + i * 60)));
+        let st = backlog_stats(Some(&mk(rows)), now_ms).expect("stats");
+        assert!(!st.pass && st.settled15 == 0, "{st:?}");
+        // Missing/thin data fail-open unknown.
+        assert_eq!(backlog_stats(None, now_ms), None);
+        assert_eq!(backlog_tier(None), 1);
+        let thin = mk((0..5).map(|i| ("settled", i)).collect());
+        assert_eq!(backlog_stats(Some(&thin), now_ms), None);
+        // Granular bans.
+        assert_eq!(granular_ban_mins("broken_da"), Some(120.0));
+        assert_eq!(granular_ban_mins("coop_close_stalled"), Some(60.0));
+        assert_eq!(granular_ban_mins("signer"), Some(30.0));
+        assert_eq!(granular_ban_mins("gpu_busy"), None);
+    }
 }
-

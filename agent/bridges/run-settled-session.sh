@@ -114,7 +114,7 @@ WRAPPER_TIMEOUT_SECS="$TIMEOUT_SECS"; export WRAPPER_TIMEOUT_SECS
 # 96 truncated replies to "length".
 # Hard guard: exactly 1536 tokens.
 # #99 full-context shape: 256 output tokens, context reset.
-if [ "${CONTEXT_RESET:-0}" = "1" ]; then MAX_TOKENS="${MAX_TOKENS:-256}"; case "$MAX_TOKENS" in 256|512) ;; *) MAX_TOKENS=256;; esac; else MAX_TOKENS="1536"; fi
+if [ "${CONTEXT_RESET:-0}" = "1" ]; then MAX_TOKENS="${MAX_TOKENS:-256}"; case "$MAX_TOKENS" in 8|256|512) ;; *) MAX_TOKENS=256;; esac; else MAX_TOKENS="1536"; fi
 DRY_RUN="${DRY_RUN:-0}"
 # Chain RPC for the CLI's channel open/settle reads. The network's own
 # wss://testnet.flop.network can 429 ("Too many connections") from a
@@ -203,7 +203,7 @@ if [ "$VIA" = "bare" ] && [ "${FUNDED_SDK:-0}" != "1" ]; then fail "bare-open is
 # long (TURNS 17-30) at escrow exactly 1.0 may use duration
 # 3600 — duration only, no funded caps by copy-paste/bridge.
 FUNDED_SDK="${FUNDED_SDK:-0}"
-python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-48}" "$FUNDED_SDK" "$TURNS" "$VIA" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-48}, funded_sdk $FUNDED_SDK, turns $TURNS)"
+python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-48}" "$FUNDED_SDK" "$TURNS" "$VIA" "${CONTEXT_RESET:-0}" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-48}, funded_sdk $FUNDED_SDK, turns $TURNS)"
 import sys
 esc, fee, fee_max, cap, duration = map(float, sys.argv[1:6])
 sdk = sys.argv[6] == "sdk"
@@ -222,7 +222,8 @@ except ValueError:
 # by daemon formula max(1.0,2fee,live_min,target tariff) cap2.5.
 long_mode = turns >= 17 or duration > 1200
 bare = len(sys.argv) > 10 and sys.argv[10] == "bare"
-long_ok = (1200 <= duration <= 10800 and esc <= 1.5) if bare else ((not long_mode) or (2400 <= duration <= 3600 and esc <= 2.5 and (turns < 17 or esc >= 1.0)))
+ctx_reset = len(sys.argv) > 11 and sys.argv[11] == "1"
+long_ok = (900 <= duration <= 10800 and esc <= 1.5) if bare else ((900 <= duration <= 3600 and esc <= 2.5) if ctx_reset else ((not long_mode) or (2400 <= duration <= 3600 and esc <= 2.5 and (turns < 17 or esc >= 1.0))))
 # Multi-turn (auto/explicit) may use a 3600s channel under CLI
 # guards — duration only, escrow/fee/mult hard caps unchanged.
 max_duration = 10800 if bare else (3600 if (funded or turns > 1) else 1200)
@@ -672,6 +673,10 @@ elif "cooperative close not settled" in err_l or "close is in progress" in err_l
     error_class = "coop_close_stalled"
 elif verified_n and ("401" in err_l and "ack" in err_l):
     error_class = "ack_401"
+elif "broken_da" in err_l or "da register" in err_l or "da upload" in err_l or "transcript blob" in err_l or "blob upload" in err_l:
+    error_class = "broken_da"  # #117 granular ban 120m
+elif "signer" in err_l or "signature invalid" in err_l or "signature mismatch" in err_l or "invalid signature" in err_l:
+    error_class = "signer"  # #117 granular ban 30m
 elif "gpu_busy" in err_l or "gpu busy" in err_l:
     error_class = "gpu_busy"  # #114 wrapper never emitted it; #112 provider cooling was dead code
 elif verified_n:
@@ -737,6 +742,11 @@ row = {
     "context_tokens": obj.get("context_tokens"),
     "target_gn": obj.get("target_gn"),
     "close_early": obj.get("close_early"),
+    "adaptive_target_gn": obj.get("adaptive_target_gn"),
+    "chars_per_token": obj.get("chars_per_token"),
+    "precision_turn": obj.get("precision_turn"),
+    "paced_ms": obj.get("paced_ms"),
+    "settle_margin_blocks": obj.get("settle_margin_blocks"),
     "close_early_outcome": obj.get("close_early_outcome"),
     "settle_wait_ms": obj.get("settle_wait_ms"),
 }

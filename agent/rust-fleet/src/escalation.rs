@@ -173,7 +173,13 @@ pub fn tariff_escrow_floor(target_gn: f64, live_min: f64) -> f64 {
 }
 pub fn escrow_for_shape(target_gn: f64, fee: f64, live_min: f64, agent_cap: f64, full_context: bool) -> f64 {
     if full_context {
-        return tariff_escrow_floor(target_gn, live_min).min(AUTO_ESCROW_CAP.min(agent_cap));
+        // #117 cheap escrow: live_min+0.01, floor 0.5 (refill
+        // unlock), ceiling 1.05 where tariff allows; a binding
+        // live_min above 1.05 is kept (ranked behind cheap
+        // supply, anti-rollover logged at pick).
+        let base = 0.5f64.max(target_gn.max(0.0) * 2.05e-8 * 1.1);
+        return crate::candidates::cheap_escrow(live_min, live_min > 0.0, base)
+            .min(AUTO_ESCROW_CAP.min(agent_cap));
     }
     let target_term = target_gn.max(0.0) * 2.05e-8 * 1.1;
     let want = 1.0f64.max(2.0 * fee).max(live_min).max(target_term);

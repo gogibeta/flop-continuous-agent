@@ -127,6 +127,12 @@ TURN_BUDGET_MS = isLong ? 900_000 : 700_000; // close buffer only; turn projecti
 // ~7m after close on canary2, allowance maturity is the binding
 // wait, not evidence, at high reservation rates).
 if (via === 'bare') TURN_BUDGET_MS = Math.min(900, Math.max(300, Math.floor(maxDurationSeconds / 4))) * 1000;
+// #117 settle margin max(380, 30% duration) blocks (~secs) for
+// the full-context shape: evidence/DA/TOPLOC must land inside
+// the channel. 1800s->540, 1200s->380, 3600s->1080 (was flat
+// 900 long / duration/4 bare). Legacy shapes unchanged.
+const settleMarginBlocks = Math.max(380, Math.ceil(maxDurationSeconds * 0.30));
+if (env.CONTEXT_RESET === '1') TURN_BUDGET_MS = settleMarginBlocks * 1000;
 const targetGn = Number(env.TARGET_GN || '0');
 // #116 close-early A/B: initiate cooperative close at turn-end
 // so miner DA/TOPLOC retirement overlaps the cap-allowance
@@ -149,13 +155,17 @@ if (!Array.isArray(prompts) || prompts.length !== turns || prompts.some((p) => t
 if (env.CONTEXT_RESET !== '1' && env.PROMPT && env.PROMPT !== prompts[0]) fail('PROMPT must equal PROMPTS_JSON[0]'); // full-context prompt travels via PROMPTS_FILE only (env size limit)
 const contextReset = env.CONTEXT_RESET === '1';
 if (contextReset) {
-  if (![256,512].includes(maxTokens)) fail(`full-context MAX_TOKENS must be 256/512, got ${maxTokens}`);
+  // #117 A/B: 8 vs 256 on the same genuine 39.8k dossier.
+  if (![8,256,512].includes(maxTokens)) fail(`full-context MAX_TOKENS must be 8/256/512, got ${maxTokens}`);
   if (historyTokens !== 40000) fail('full-context HISTORY_TOKENS must be 40000');
 } else if (!(maxTokens >= 1024 && maxTokens <= 1536)) fail(`MAX_TOKENS must be 1024-1536 per turn (hard guard), got ${maxTokens}`);
 // Long channel (turns>=17 or duration>1200) is 2400-3600s;
 // short multi stays 600-1200s.
 if (isBare) {
-  if (!(maxDurationSeconds >= 1200 && maxDurationSeconds <= 10800)) fail(`bare MAX_DURATION must be 1200-10800 (chain maxUnconsented 14400), got ${maxDurationSeconds}`);
+  // #117 duration tier 900-1800 (margin 380-540 inside).
+  if (!(maxDurationSeconds >= 900 && maxDurationSeconds <= 10800)) fail(`bare MAX_DURATION must be 900-10800 (chain maxUnconsented 14400), got ${maxDurationSeconds}`);
+} else if (contextReset) {
+  if (!(maxDurationSeconds >= 900 && maxDurationSeconds <= 3600)) fail(`full-context MAX_DURATION must be 900-3600, got ${maxDurationSeconds}`);
 } else if (isLong) {
   if (!(maxDurationSeconds >= 2400 && maxDurationSeconds <= 3600)) fail(`long multi-turn MAX_DURATION must be 2400-3600, got ${maxDurationSeconds}`);
 } else if (!(maxDurationSeconds >= 600 && maxDurationSeconds <= 1200)) fail(`MAX_DURATION must be 600-1200, got ${maxDurationSeconds}`);
@@ -262,6 +272,7 @@ const promptTopic = env.PROMPT_TOPIC || '';
 const promptSources = prompts.map(() => 'fallback');
 const promptGenReasons = prompts.map(() => null);
 let outerReceipts = []; let outerTurnLatenciesMs = []; let outerSession = null; let outerStopped = null; let outerAcked = null; let outerEvidenceStatus = null; const bridgeStartedMs = Date.now();
+let outerAdaptiveTargetGn = null; let outerCharsPerToken = null; let outerPrecisionTurn = null; let outerPacedMs = 0;
 async function maybeGeneratePrompt(kind, fallback, timeoutMs, totalTimeoutMs, priorReply = '') {
   // Dynamic import: a partial deploy without prompt-gen.mjs must
   // degrade to pool prompts, never break the bridge.
@@ -882,6 +893,25 @@ try {
     const settleableCeilingGn = capRate > 0n && opened.maxDuration > reserveBlocks
       ? capRate * (opened.maxDuration - reserveBlocks) : 0n;
     console.error(`sdk multi bridge: cap_rate=${capRate} settleable_ceiling_gn=${settleableCeilingGn} history_tokens=${historyTokens}`);
+    // #117 adaptive target: min(cap*(duration-margin),
+    // (escrow-0.02)/pricePerGn, ceiling TARGET_GN). Live cap/
+    // price from the opened channel; unknown cap/price drops
+    // that term. Stop at 97.5% (below), precision final turn
+    // scales the dossier to 96% of the remainder.
+    const pricePerGnRaw = BigInt(opened.pricePerGn ?? 0);
+    let adaptiveTargetGn = targetGn > 0 ? BigInt(Math.floor(targetGn)) : null;
+    if (capRate > 0n) {
+      const byCap = capRate * BigInt(Math.max(0, maxDurationSeconds - settleMarginBlocks));
+      adaptiveTargetGn = adaptiveTargetGn === null || byCap < adaptiveTargetGn ? byCap : adaptiveTargetGn;
+    }
+    if (pricePerGnRaw > 0n) {
+      const headroom = maxFlopRaw > 20_000_000_000_000_000n ? maxFlopRaw - 20_000_000_000_000_000n : 0n;
+      const byEscrow = headroom / pricePerGnRaw;
+      adaptiveTargetGn = adaptiveTargetGn === null || byEscrow < adaptiveTargetGn ? byEscrow : adaptiveTargetGn;
+    }
+    outerAdaptiveTargetGn = adaptiveTargetGn === null ? null : adaptiveTargetGn.toString();
+    console.error(`sdk multi bridge: adaptive117 target_gn=${adaptiveTargetGn} ceiling=${targetGn || '-'} margin_blocks=${settleMarginBlocks} price_per_gn_raw=${pricePerGnRaw}`);
+    let charsPerToken = null; let gnPerToken = null; let pacedMs = 0;
     let lastInfoRefreshMs = Date.now();
     for (let t = 0; t < turns; t++) {
       const projectedTurnMs = turnLatenciesMs.length
@@ -947,6 +977,41 @@ try {
         }
         if (!refreshed && ackedCheckpoint) { stoppedReason = outerStopped = 'challenge_refresh_failed: settling acked prefix, no unackable turn served'; break; }
       }
+      // #117 paced turns fill allowance: spread turns over
+      // the allowance window (target/capRate) instead of
+      // finishing early and idling to maturity. Bounded:
+      // <=120s/turn, only with margin+projected headroom.
+      if (contextReset && t > 0 && adaptiveTargetGn && capRate > 0n && ackedCheckpoint) {
+        const allowanceMs = Number(adaptiveTargetGn * 1000n / capRate);
+        const elapsedMs = Date.now() - (channelDeadlineMs - maxDurationSeconds * 1000);
+        const idealStartMs = allowanceMs * t / turns;
+        const waitMs = Math.min(120_000, Math.max(0, Math.floor(idealStartMs - elapsedMs)));
+        if (waitMs > 5_000 && channelDeadlineMs - Date.now() > TURN_BUDGET_MS + projectedTurnMs + waitMs) {
+          console.error(`sdk multi bridge: pacing117 wait_ms=${waitMs} before turn ${t + 1}`);
+          await sleepMs(waitMs); pacedMs += waitMs; outerPacedMs = pacedMs;
+        }
+      }
+      // #117 precision final turn: remainder within one full
+      // turn -> scale dossier chars to 96% of remainder using
+      // turn-1 calibrated chars/token + Gn/token. Genuine
+      // dossier truncated at a brief boundary, synthesis tail
+      // kept. Never grows the prompt.
+      if (contextReset && adaptiveTargetGn && ackedCheckpoint && receipts.length > 0) {
+        const remainingGn = adaptiveTargetGn - ackedGn();
+        const lastGn = receipts[receipts.length - 1].gN;
+        if (remainingGn > 0n && remainingGn <= lastGn * 115n / 100n && gnPerToken && charsPerToken) {
+          const wantChars = Math.floor(0.96 * Number(remainingGn) / gnPerToken * charsPerToken);
+          const full = prompts[t];
+          if (wantChars >= 8_000 && wantChars < full.length) {
+            const tail = full.slice(-420);
+            let cut = full.lastIndexOf('\n## Brief', wantChars);
+            if (cut < 4_000) cut = wantChars;
+            prompts[t] = full.slice(0, cut) + '\n\n' + tail;
+            outerPrecisionTurn = t + 1;
+            console.error(`sdk multi bridge: precision117 turn=${t + 1} chars=${prompts[t].length}/${full.length} remaining_gn=${remainingGn}`);
+          }
+        }
+      }
       // History band (est chars/4): short 16k, long ladder
       // 24k/32k/36k. Trim oldest pairs, keep initial + recent:
       // retained context is re-read every turn, Gn/turn is the
@@ -980,7 +1045,9 @@ try {
         messages.pop();
         const msg = turnError instanceof Error ? turnError.message : String(turnError);
         if (!ackedCheckpoint) throw turnError;
-        stoppedReason = outerStopped = /tariff exceeds escrow/.test(msg) ? `tariff: ${msg}` : `turn_error: ${msg}`;
+        // #117 early-settle post-ack error: acked prefix
+        // settles now, no further turns into a failing miner.
+        stoppedReason = outerStopped = /tariff exceeds escrow/.test(msg) ? `tariff: ${msg}` : `early_settle_post_ack: ${msg}`;
         console.error(`sdk multi bridge: turn ${t + 1} failed after ${receipts.length} verified turn(s), settling prefix: ${msg}`);
         break;
       }
@@ -1014,11 +1081,20 @@ try {
         : new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
       messages.push({ role: 'assistant', content: lastReply });
       console.error(`sdk multi bridge: turn ${t + 1}/${turns} verified gN=${receipt.gN} aggregate_gn=${session.aggregateGn()} completion_tokens=${receipt.completionTokens ?? '?'}`);
-      // Auto-ladder TARGET_GN: rung proven once acked Gn reaches
-      // target — close and settle the acked prefix now instead
-      // of serving extra turns into deadline/tariff risk.
-      if (targetGn > 0 && ackedGn() >= BigInt(Math.floor(targetGn))) {
-        stoppedReason = outerStopped = `target_gn_reached: acked_gn=${ackedGn()} >= target ${Math.floor(targetGn)} after ${receipts.length} turns`;
+      // #117 self-calibrate chars/token + Gn/token from the
+      // turn-1 receipt (promptTokens/completionTokens).
+      if (receipts.length === 1 && receipt.promptTokens) {
+        charsPerToken = prompts[0].length / Number(receipt.promptTokens);
+        gnPerToken = Number(receipt.gN) / Math.max(1, Number(receipt.promptTokens) + Number(receipt.completionTokens || 0));
+        outerCharsPerToken = Math.round(charsPerToken * 1000) / 1000;
+        console.error(`sdk multi bridge: calibrate117 chars_per_token=${outerCharsPerToken} gn_per_token=${gnPerToken.toFixed(2)}`);
+      }
+      // #117 stop at 97.5% of adaptive target (was 100% of
+      // fixed TARGET_GN): last-turn overshoot risk into cap/
+      // tariff ceiling buys <2.5% voucher.
+      const stopTarget = adaptiveTargetGn ?? (targetGn > 0 ? BigInt(Math.floor(targetGn)) : null);
+      if (stopTarget && ackedGn() * 1000n >= stopTarget * 975n) {
+        stoppedReason = outerStopped = `target_gn_reached: acked_gn=${ackedGn()} >= 97.5% adaptive target ${stopTarget} after ${receipts.length} turns`;
         console.error(`sdk multi bridge: stopping: ${stoppedReason}`);
         break;
       }
@@ -1043,6 +1119,8 @@ try {
       per_turn_completion_tokens: receipts.map((r) => r.completionTokens?.toString() ?? null),
       stopped_reason: stoppedReason, evidence_status: outerEvidenceStatus,
       close_early: closeEarly, close_early_outcome: closeEarlyOutcome, settle_wait_ms: settleWaitMs,
+      adaptive_target_gn: outerAdaptiveTargetGn, chars_per_token: outerCharsPerToken,
+      precision_turn: outerPrecisionTurn, paced_ms: outerPacedMs, settle_margin_blocks: settleMarginBlocks,
       context_tokens: historyTokens, target_gn: targetGn || null,
       per_turn_latency_ms: turnLatenciesMs,
       avg_turn_latency_ms: turnLatenciesMs.length ? Math.round(turnLatenciesMs.reduce((a, b) => a + b, 0) / turnLatenciesMs.length) : null,
@@ -1092,6 +1170,8 @@ try {
     per_turn_latency_ms: outerTurnLatenciesMs,
     cooperative: null,
     stopped_reason: outerStopped, evidence_status: outerEvidenceStatus,
+    adaptive_target_gn: outerAdaptiveTargetGn, chars_per_token: outerCharsPerToken,
+    precision_turn: outerPrecisionTurn, paced_ms: outerPacedMs, settle_margin_blocks: settleMarginBlocks,
     channel: chan,
     recovery: chan ? 'inspect finalized channel and terminal events before retrying' : 'no channel reported',
   }));

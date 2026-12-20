@@ -712,6 +712,61 @@ pub struct BarePlan {
     pub ev_per_hour: f64,
     /// Expected voucher per FLOP spent (fee + tariff payable).
     pub ev_per_flop: f64,
+    /// #117 adaptive shape: turns/target sized to this miner's
+    /// rate + duration (not the fixed 12t/15.9M #116 shape).
+    pub turns: usize,
+    pub target_gn: f64,
+    /// #117 tier flags (sipalingnode ideas, reimplemented):
+    /// effRate>=8000, duration 900-1800, safeMaxV>=0.18.
+    pub eff_rate: f64,
+    pub tier_ok: bool,
+    pub safe_max_v: f64,
+}
+
+/// #117 settle margin in blocks (~seconds): max(380, 30% of
+/// duration). Evidence/DA/TOPLOC retirement must land inside
+/// the channel; the old flat 900s reserve was half an 1800s
+/// channel yet too thin for 3600s (30% = 1080).
+pub fn settle_margin_blocks(duration_secs: i64) -> i64 {
+    380.max((duration_secs as f64 * 0.30).ceil() as i64)
+}
+/// #117 adaptive Gn target: min(cap allowance inside the
+/// settle margin, escrow headroom at pricePerGn, ceiling).
+/// price_per_gn is FLOP/Gn (tariff ~2.05e-8); <=0 = unknown,
+/// term dropped. Bridge mirrors this with live cap/price.
+pub fn adaptive_target_gn(cap_rate: f64, duration_secs: i64, escrow: f64, price_per_gn: f64, ceiling_gn: f64) -> f64 {
+    let window = (duration_secs - settle_margin_blocks(duration_secs)).max(0) as f64;
+    let mut target = cap_rate.max(0.0) * window;
+    if price_per_gn > 0.0 {
+        target = target.min(((escrow - 0.02).max(0.0)) / price_per_gn);
+    }
+    if ceiling_gn > 0.0 {
+        target = target.min(ceiling_gn);
+    }
+    target.max(0.0)
+}
+/// #117 cheap escrow: minEscrow+0.01, floor 0.5 (faucet refill
+/// unlock), ceiling 1.05 where the tariff term allows it.
+/// A known miner minimum above 1.05 still binds (open would
+/// reject below it) — caller ranks those behind cheap supply.
+/// Anti-rollover: escrow above 1.75x expected payable is
+/// lockup that buys nothing; reported, not capped below a
+/// binding minimum.
+pub fn cheap_escrow(min_escrow: f64, min_known: bool, tariff_floor: f64) -> f64 {
+    let want = if min_known { (min_escrow + 0.01).max(tariff_floor) } else { tariff_floor };
+    let capped = if want <= 1.05 { want } else if min_known && min_escrow > 1.05 { want } else { 1.05 };
+    (capped.max(0.5) * 100.0).ceil() / 100.0
+}
+pub fn anti_rollover_ok(escrow: f64, target_gn: f64) -> bool {
+    let payable = target_gn.max(0.0) * VOUCHER_PER_GN;
+    escrow <= (1.75 * payable).max(0.5) + 1e-9
+}
+/// #117 max_tokens A/B arm by attempt: 2x2 factorial with the
+/// #116 close-early parity (even attempts), so the 8-vs-256
+/// comparison is not confounded with close timing. Same
+/// genuine 39.8k dossier either arm.
+pub fn max_tokens_ab(attempts: u32) -> u32 {
+    if (attempts / 2) % 2 == 1 { 8 } else { 256 }
 }
 
 /// Hard bare gate (#114 evidence tier, no soft fallback: bare
@@ -752,43 +807,65 @@ pub fn bare_plan(c: &Candidate, rate: f64, fee: f64, latency_secs: f64) -> Optio
         return None;
     }
     let lat = if latency_secs > 0.0 { latency_secs } else { 60.0 };
-    let turn_secs = BARE_TURNS as f64 * lat;
-    let settle_wait = BARE_TARGET_GN / rate;
-    let preferred: u32 = if rate >= BARE_FAST_RATE { 2400 } else { 3600 };
-    let mut chosen = None;
-    for duration in [preferred, 3600, 2400] {
-        if chosen.is_some() { break; }
-        // Expiry headroom: turns + allowance wait overlap, then
-        // evidence/close needs >=600s inside the channel.
-        if turn_secs.max(settle_wait) + 600.0 > duration as f64 { continue; }
-        let floor = rate * duration as f64 * BARE_TARIFF;
-        let need = if c.min_escrow_known { (floor * 1.05).max(c.min_escrow) } else { floor * 1.05 };
-        let escrow = (need * 100.0).ceil() / 100.0;
-        if escrow < 0.5 || escrow > BARE_ESCROW_CAP { continue; }
-        chosen = Some((duration, floor, escrow));
-    }
-    let (duration, floor, escrow) = chosen?;
     let rel = c.reliability_score().unwrap_or(0.55).clamp(0.0, 1.0);
     let ready = c.ready24h.unwrap_or(0.8).clamp(0.0, 1.0);
     let p_settle = (0.55 + 0.45 * rel) * (0.7 + 0.3 * ready);
-    let expected_voucher = p_settle * BARE_TARGET_GN * VOUCHER_PER_GN;
-    let cycle_secs = turn_secs.max(settle_wait) + 420.0;
-    // Cost: open fee (sunk) + tariff payable on settled Gn.
-    // Escrow above payable is refunded on cooperative settle;
-    // it is lockup/reclaim exposure, not spend.
-    let cost_flop = fee + p_settle * BARE_TARGET_GN * VOUCHER_PER_GN;
-    Some(BarePlan {
-        duration,
-        escrow,
-        floor,
-        allowance_gn: rate * duration as f64,
-        settle_wait_secs: settle_wait,
-        cycle_secs,
-        expected_voucher,
-        cost_flop,
-        ev_per_hour: expected_voucher / (cycle_secs / 3600.0),
-        ev_per_flop: expected_voucher / cost_flop,
-    })
+    // #117 duration search (sipalingnode 900-1800 tier first in
+    // effect via EV): shorter channel = lower escrow floor
+    // (rate*duration*tariff) and shorter allowance wait, at a
+    // smaller adaptive target. Choose max EV/hour subject to
+    // turns fitting inside duration-margin and escrow cap.
+    // GN_PER_TURN: measured 1.31M @39.8k dossier (#103).
+    const GN_PER_TURN: f64 = 1_310_000.0;
+    let mut best: Option<BarePlan> = None;
+    for duration in [900u32, 1200, 1500, 1800, 2400, 3600] {
+        let margin = settle_margin_blocks(duration as i64) as f64;
+        let floor = rate * duration as f64 * BARE_TARIFF;
+        let need = if c.min_escrow_known { (floor * 1.05).max(c.min_escrow) } else { floor * 1.05 };
+        let escrow = (need.max(0.5) * 100.0).ceil() / 100.0;
+        if escrow > BARE_ESCROW_CAP { continue; }
+        let target = adaptive_target_gn(rate, duration as i64, escrow, 2.05e-8, BARE_TARGET_GN);
+        if target < 4.0 * GN_PER_TURN * 0.8 { continue; }
+        let turns = ((target / GN_PER_TURN).ceil() as usize).clamp(4, BARE_TURNS);
+        let turn_secs = turns as f64 * lat;
+        if turn_secs > duration as f64 - margin { continue; }
+        let settle_wait = target / rate;
+        let cycle_secs = turn_secs.max(settle_wait) + 420.0;
+        let expected_voucher = p_settle * target * VOUCHER_PER_GN;
+        let cost_flop = fee + p_settle * target * VOUCHER_PER_GN;
+        let safe_max_v = target * VOUCHER_PER_GN;
+        let plan = BarePlan {
+            duration,
+            escrow,
+            floor,
+            allowance_gn: rate * duration as f64,
+            settle_wait_secs: settle_wait,
+            cycle_secs,
+            expected_voucher,
+            cost_flop,
+            ev_per_hour: expected_voucher / (cycle_secs / 3600.0),
+            ev_per_flop: expected_voucher / cost_flop,
+            turns,
+            target_gn: target,
+            eff_rate: rate,
+            tier_ok: rate >= 8_000.0 && (900..=1800).contains(&duration) && safe_max_v >= 0.18,
+            safe_max_v,
+        };
+        // Tier plans (eff>=8000, 900-1800, safeMaxV>=0.18)
+        // beat non-tier regardless of raw EV: the 15.9M
+        // ceiling makes 2400s look equal-EV while locking
+        // escrow longer. EV argmax inside each class.
+        let better = match &best {
+            None => true,
+            Some(b) if plan.tier_ok && !b.tier_ok => true,
+            Some(b) if b.tier_ok && !plan.tier_ok => false,
+            Some(b) => plan.ev_per_hour > b.ev_per_hour,
+        };
+        if better {
+            best = Some(plan);
+        }
+    }
+    best
 }
 
 /// Signed-offer EV estimate for the bare-vs-offer mix (#116):
@@ -1610,22 +1687,27 @@ mod tests {
         c.min_escrow_known = false; // catalog placeholder: unknown minimum
         assert!(bare_gate_ok(&c), "unknown minimum is bare supply (info-proof)");
         c.min_escrow = 0.5; c.min_escrow_known = true;
-        // Proven scale2 miner rate 7409: floor 1.1025, escrow 1.16
-        // by formula (manual canary used 1.15), duration 3600.
+        // #117 adaptive shape at proven scale2 rate 7409: the
+        // duration search beats the fixed 3600s/15.9M shape on
+        // EV/hour with cheaper escrow (floor scales with
+        // duration). Exact pick is EV-argmax, assert invariants.
         let plan = bare_plan(&c, 7409.0, 1.18, 60.0).expect("bare plan");
-        assert_eq!(plan.duration, 3600);
-        assert!((plan.floor - 1.1025).abs() < 0.001, "floor {}", plan.floor);
-        assert!((plan.escrow - 1.16).abs() < 1e-9);
-        assert!(plan.escrow <= BARE_ESCROW_CAP);
-        assert!((plan.settle_wait_secs - 2146.0).abs() < 2.0);
-        assert!(plan.ev_per_hour > 0.15 && plan.ev_per_hour < 0.45, "ev/h {}", plan.ev_per_hour);
-        // Fast shape rate>=12000 -> 2400s, cheaper lockup.
+        assert!(plan.duration <= 3600 && plan.escrow <= BARE_ESCROW_CAP);
+        assert!(plan.target_gn >= 4_000_000.0 && plan.target_gn <= BARE_TARGET_GN);
+        assert!(plan.turns >= 4 && plan.turns <= BARE_TURNS);
+        assert!(plan.ev_per_hour > 0.15 && plan.ev_per_hour < 7409.0 * 7.2e-5, "ev/h {}", plan.ev_per_hour);
+        // Fast miner: 900-1800 tier, safeMaxV>=0.18, cheap escrow.
         let fast = bare_plan(&c, 12_500.0, 1.18, 45.0).expect("fast plan");
-        assert_eq!(fast.duration, 2400);
+        assert!((900..=1800).contains(&fast.duration), "fast duration {}", fast.duration);
+        assert!(fast.tier_ok && fast.safe_max_v >= 0.18, "tier safeMaxV {}", fast.safe_max_v);
+        assert!(fast.escrow <= 1.05, "cheap escrow {}", fast.escrow);
         assert!(fast.cycle_secs < plan.cycle_secs);
         // Rate below floor / escrow busting cap at both durations.
         assert!(bare_plan(&c, 6_999.0, 1.18, 60.0).is_none());
-        assert!(bare_plan(&c, 20_000.0, 1.18, 30.0).is_none(), "floor busts 1.5 cap");
+        // #117: rate 20000 now fits via short duration (floor
+        // scales with duration); absurd rate still busts cap.
+        assert!(bare_plan(&c, 20_000.0, 1.18, 30.0).is_some());
+        assert!(bare_plan(&c, 60_000.0, 1.18, 30.0).is_none(), "floor busts 1.5 cap");
         // Hard gate: low reliability / settled / cap never bare.
         let mut weak = c.clone(); weak.timeout_count = 4000.0;
         assert!(!bare_gate_ok(&weak));
@@ -1656,4 +1738,32 @@ mod tests {
         assert!(candidate_gate(c, 2.5).is_err(), "offer path still gates minEscrow");
     }
 
+    #[test]
+    fn sipaling117_pure_math() {
+        // Margin: max(380, 30% duration).
+        assert_eq!(settle_margin_blocks(900), 380);
+        assert_eq!(settle_margin_blocks(1800), 540);
+        assert_eq!(settle_margin_blocks(3600), 1080);
+        // Adaptive target: cap window binds at rate 8000/1800.
+        let t = adaptive_target_gn(8000.0, 1800, 1.05, 2.05e-8, 15_900_000.0);
+        assert!((t - 8000.0 * 1260.0).abs() < 1.0, "target {t}");
+        assert!(t * VOUCHER_PER_GN >= 0.18, "safeMaxV tier");
+        // Escrow headroom binds when escrow tiny.
+        let t2 = adaptive_target_gn(8000.0, 3600, 0.3, 2.05e-8, 15_900_000.0);
+        assert!((t2 - 0.28 / 2.05e-8).abs() < 1.0);
+        // Ceiling binds.
+        assert_eq!(adaptive_target_gn(50_000.0, 3600, 27.0, 0.0, 15_900_000.0), 15_900_000.0);
+        // Cheap escrow: min+0.01, floor 0.5, ceil 1.05, binding min kept.
+        assert_eq!(cheap_escrow(0.5, true, 0.34), 0.51);
+        assert_eq!(cheap_escrow(0.2, true, 0.34), 0.5);
+        assert_eq!(cheap_escrow(0.9, true, 0.34), 0.91);
+        assert_eq!(cheap_escrow(2.5, true, 0.34), 2.51);
+        assert_eq!(cheap_escrow(9.0, false, 0.34), 0.5);
+        // Anti-rollover: 1.75x payable, refill floor exempt.
+        assert!(anti_rollover_ok(0.5, 15_000_000.0));
+        assert!(!anti_rollover_ok(1.05, 15_000_000.0));
+        assert!(anti_rollover_ok(1.05, 40_000_000.0));
+        // A/B arms alternate in pairs (factorial vs close-early).
+        assert_eq!([0,1,2,3,4].map(max_tokens_ab), [256,256,8,8,256]);
+    }
 }

@@ -1951,6 +1951,9 @@ impl Engine {
             &format!("https://testnet.flopscan.io/api/miners/{}", miner),
             15,
         );
+        if let Some(bs) = crate::guards::backlog_stats(miner_json.as_ref(), now * 1000) {
+            st.log("INFO", &format!("spend: {} miner {} backlog117 fresh_open={} settled={}/{} settled15={} pass={}", label, miner, bs.fresh_open, bs.settled, bs.total, bs.settled15, bs.pass), now);
+        }
         match miner_gate(&self.cfg.guards, miner_json.as_ref(), now * 1000) {
             MinerGate::Ok => true,
             MinerGate::HardSkip => {
@@ -1972,6 +1975,34 @@ impl Engine {
                 false
             }
         }
+    }
+    /// #117 backlog/recency verdict from the same 30s-cached
+    /// flopscan miner read gate_ok_cool uses (no extra fetch
+    /// for gated candidates). None = API down/thin = unknown.
+    fn backlog_tier_of(&self, miner: &str, now: i64) -> i8 {
+        if self.cfg.staging { return 1; }
+        let miner_json = self.cached_json(
+            &format!("flopscan-miner:{}", miner),
+            30,
+            &format!("https://testnet.flopscan.io/api/miners/{}", miner),
+            15,
+        );
+        crate::guards::backlog_tier(crate::guards::backlog_stats(miner_json.as_ref(), now * 1000))
+    }
+    fn backlog_prefetch(&self, miners: &[String]) {
+        if self.cfg.staging || miners.is_empty() { return; }
+        std::thread::scope(|sc| {
+            for chunk in miners.chunks(8) {
+                let chunk: Vec<String> = chunk.to_vec();
+                sc.spawn(move || {
+                    for m in &chunk {
+                        self.cached_json(
+                            &format!("flopscan-miner:{}", m), 30,
+                            &format!("https://testnet.flopscan.io/api/miners/{}", m), 15);
+                    }
+                });
+            }
+        });
     }
     fn probe_ok_cool(&self, st: &AgentState, endpoint: &str, model: &str, miner: &str, now: i64, label: &str) -> bool {
         if self.probe(endpoint, model) {
@@ -2029,8 +2060,17 @@ impl Engine {
         None
     }
     fn plan_duration_turns(&self, ctx: &SpendCtx, g: &crate::config::Guards, live_dur: i64, offer_max_turns: i64) -> (u32, usize) {
+        self.plan_duration_turns_rate(ctx, g, live_dur, offer_max_turns, 0.0)
+    }
+    fn plan_duration_turns_rate(&self, ctx: &SpendCtx, g: &crate::config::Guards, live_dur: i64, offer_max_turns: i64, eff_rate: f64) -> (u32, usize) {
         if ctx.auto_rung.is_some() {
-            let duration = live_dur.min(ctx.duration_wanted).max(1200) as u32; // #109
+            // #117 duration tier: known effRate>=8000 with
+            // safeMaxV>=0.18 inside 1800s -> 1800s channel
+            // (shorter allowance wait, same dossier shape);
+            // unknown/low rate keeps the rung duration.
+            let tier1800 = ctx.full_context && eff_rate >= 8_000.0 && live_dur >= 1800
+                && crate::candidates::adaptive_target_gn(eff_rate, 1800, 1.05, 2.05e-8, ctx.target_gn) * 2e-8 >= 0.18;
+            let duration = if tier1800 { 1800 } else { live_dur.min(ctx.duration_wanted).max(1200) as u32 }; // #109
             let eff = escalation::turns_eff(ctx.turns, offer_max_turns, None, duration as i64, ctx.ema_latency_secs);
             (duration, eff)
         } else if ctx.turns > 8 {
@@ -2116,7 +2156,26 @@ impl Engine {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(b.1.ev_per_flop.partial_cmp(&a.1.ev_per_flop)
                 .unwrap_or(std::cmp::Ordering::Equal)));
-        ranked
+        // #117 tier + backlog ranking, soft fallback: drop
+        // non-tier/backlog-fail only when >=3 clean candidates
+        // remain (thin supply never stalls earning); otherwise
+        // stable-rank clean first inside EV order.
+        let miners: Vec<String> = ranked.iter().map(|(c, _, _)| c.miner.clone()).collect();
+        self.backlog_prefetch(&miners);
+        let tiers: Vec<i8> = ranked.iter().map(|(c, _, _)| self.backlog_tier_of(&c.miner, ctx.now)).collect();
+        let clean_n = ranked.iter().zip(&tiers).filter(|((_, plan, _), t)| plan.tier_ok && **t == 0).count();
+        let pass_n = tiers.iter().filter(|t| **t == 0).count();
+        st.log("INFO", &format!("spend: bare117 ranked={} tier_clean={} backlog_pass={} backlog_unknown={} backlog_fail={}", ranked.len(), clean_n, pass_n, tiers.iter().filter(|t| **t == 1).count(), tiers.iter().filter(|t| **t == 2).count()), ctx.now);
+        let mut paired: Vec<_> = ranked.into_iter().zip(tiers).collect();
+        if clean_n >= 3 {
+            paired.retain(|((_, plan, _), t)| plan.tier_ok && *t == 0);
+        } else if pass_n >= 3 {
+            paired.retain(|(_, t)| *t != 2);
+            paired.sort_by_key(|((_, plan, _), t)| (!plan.tier_ok, *t));
+        } else {
+            paired.sort_by_key(|((_, plan, _), t)| (!plan.tier_ok, *t));
+        }
+        paired.into_iter().map(|(r, _)| r).collect()
     }
     /// #116 bare candidate path: EV-ranked, distinct
     /// miner/provider vs siblings (excluded sets), fleet
@@ -2144,7 +2203,7 @@ impl Engine {
             // close at turn-end, odd keep allowance-first.
             let close_early = ctx.attempts % 2 == 0;
             let prompts = prompt_pool::full_context_prompts(
-                ctx.prompt_idx, crate::candidates::BARE_TURNS, st.cfg.num as usize, ctx.attempts as usize);
+                ctx.prompt_idx, plan.turns, st.cfg.num as usize, ctx.attempts as usize);
             let req = SessionRequest {
                 label: "bare-open".into(),
                 miner: cand.miner.clone(),
@@ -2157,28 +2216,31 @@ impl Engine {
                 rpc: crate::rpc_pool::current(&self.cfg.rpc_url),
                 prompt: prompts[0].clone(),
                 prompts,
-                turns: crate::candidates::BARE_TURNS,
-                wanted_turns: crate::candidates::BARE_TURNS,
+                turns: plan.turns,
+                wanted_turns: plan.turns,
                 single_fallback_reason: String::new(),
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: true,
                 sizing_reason: format!(
-                    "bare116[rate={:.0} floor={:.4} escrow={:.2} duration={} allowance_gn={:.0} settle_wait={:.0}s cycle_est={:.0}s ev_h={:.4} ev_flop={:.4} rel={:.3} ready24h={} min_escrow_offer={:.2} offers={:.0} close_early={}]",
-                    rate, plan.floor, plan.escrow, plan.duration, plan.allowance_gn,
+                    "bare117[rate={:.0} floor={:.4} escrow={:.2} duration={} turns={} target_gn={:.0} safe_max_v={:.3} tier_ok={} backlog_tier={} allowance_gn={:.0} settle_wait={:.0}s cycle_est={:.0}s ev_h={:.4} ev_flop={:.4} rel={:.3} ready24h={} min_escrow_offer={:.2} offers={:.0} close_early={} max_tokens={}]",
+                    rate, plan.floor, plan.escrow, plan.duration, plan.turns, plan.target_gn, plan.safe_max_v, plan.tier_ok as u8, self.backlog_tier_of(&cand.miner, ctx.now), plan.allowance_gn,
                     plan.settle_wait_secs, plan.cycle_secs, plan.ev_per_hour, plan.ev_per_flop,
                     cand.reliability_score().unwrap_or(0.0),
                     cand.ready24h.map(|r| format!("{:.3}", r)).unwrap_or_else(|| "-".into()),
-                    cand.min_escrow, cand.offer_count, close_early as u8),
+                    cand.min_escrow, cand.offer_count, close_early as u8, crate::candidates::max_tokens_ab(ctx.attempts)),
                 context_tokens: 40_000,
                 cap_gflops: cand.cap_gflops,
-                target_gn: crate::candidates::BARE_TARGET_GN,
+                target_gn: plan.target_gn,
                 rung: ctx.auto_rung,
                 reliability_score: cand.reliability_score(),
                 full_context: true,
-                max_tokens: 256,
+                max_tokens: crate::candidates::max_tokens_ab(ctx.attempts),
                 model_hash: cand.model_hash.clone(),
                 live_duration: plan.duration as i64,
                 close_early,
+                backlog_tier: self.backlog_tier_of(&cand.miner, ctx.now),
+                eff_rate: rate,
+                safe_max_v: plan.safe_max_v,
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
@@ -2381,10 +2443,13 @@ impl Engine {
                 rung: ctx.auto_rung,
                 reliability_score: None,
                 full_context: ctx.full_context,
-                max_tokens: if ctx.full_context { 256 } else { 1536 },
+                max_tokens: if ctx.full_context { crate::candidates::max_tokens_ab(ctx.attempts) } else { 1536 },
                 model_hash: choice.model_hash.clone(),
                 live_duration: live_dur,
                 close_early: false,
+                backlog_tier: self.backlog_tier_of(miner, ctx.now),
+                eff_rate: self.capacity_peek(miner).and_then(|o| o).map(|mc| mc.rate as f64).unwrap_or(0.0),
+                safe_max_v: ctx.target_gn * 2e-8,
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
@@ -2511,6 +2576,9 @@ impl Engine {
             model_hash: String::new(),
             live_duration: 0,
                 close_early: false,
+            backlog_tier: 1,
+            eff_rate: 0.0,
+            safe_max_v: 0.0,
         };
         let d = self.prepare_session(st, ctx, req);
         if d.is_none() {
@@ -2579,6 +2647,22 @@ impl Engine {
                     });
                 }
             });
+        }
+        // #117 backlog/recency ranking (big rung/full-context):
+        // prefetch verdicts for top 24, stable-rank pass <
+        // unknown < fail inside existing quality order. Fail
+        // rows stay reachable later in the scan (soft fallback
+        // when supply is thin); counts logged for backtest.
+        if ctx.full_context || ctx.auto_rung.map(|r| r >= 2).unwrap_or(false) {
+            let miners: Vec<String> = sorted.iter().take(24).map(|c| c.miner.clone()).collect();
+            self.backlog_prefetch(&miners);
+            let tiers: std::collections::BTreeMap<String, i8> = miners.iter()
+                .map(|m| (m.clone(), self.backlog_tier_of(m, ctx.now))).collect();
+            st.log("INFO", &format!("spend: backlog117 offer top24 pass={} unknown={} fail={}",
+                tiers.values().filter(|t| **t == 0).count(),
+                tiers.values().filter(|t| **t == 1).count(),
+                tiers.values().filter(|t| **t == 2).count()), ctx.now);
+            sorted.sort_by_key(|c| tiers.get(&c.miner).copied().unwrap_or(1));
         }
         // #114 soft fallback: big-rung evidence gate only binds
         // when >=3 candidates pass it; thin pool -> #111 tier.
@@ -2759,7 +2843,8 @@ impl Engine {
                     release(self); continue;
                 }
             }
-            let (duration, turns_eff) = self.plan_duration_turns(ctx, g, live_dur, offer_max_turns);
+            let eff_rate = self.capacity_peek(&cand.miner).and_then(|o| o).map(|mc| mc.rate as f64).unwrap_or(0.0);
+            let (duration, turns_eff) = self.plan_duration_turns_rate(ctx, g, live_dur, offer_max_turns, eff_rate);
             if ctx.auto_rung.is_some() && turns_eff < 4 { // #109 min proven shape
                 st.log("INFO", &format!("spend: offer miner {} auto turns_eff={} <2 (ema={:.0}s duration={}) — skip, no counted downgrade", cand.miner, turns_eff, ctx.ema_latency_secs, duration), ctx.now);
                 release(self); continue;
@@ -2799,10 +2884,13 @@ impl Engine {
                 rung: ctx.auto_rung,
                 reliability_score: cand.reliability_score(),
                 full_context: ctx.full_context,
-                max_tokens: if ctx.full_context { 256 } else { 1536 },
+                max_tokens: if ctx.full_context { crate::candidates::max_tokens_ab(ctx.attempts) } else { 1536 },
                 model_hash: hash.clone(),
                 live_duration: live_dur,
                 close_early: false,
+                backlog_tier: self.backlog_tier_of(&cand.miner, ctx.now),
+                eff_rate,
+                safe_max_v: crate::candidates::adaptive_target_gn(eff_rate, duration as i64, escrow, 2.05e-8, ctx.target_gn) * 2e-8,
             };
             if let Some(d) = self.prepare_session(st, ctx, req) {
                 return Some(d);
@@ -3484,6 +3572,15 @@ impl Engine {
                     st.log("WARN", &format!("spend: miner {} verified {:.0} turns unsettled ({}) — cooling miner+provider {} 24h", req.miner, verified_eff, ec, provider_domain(&req.endpoint)), now2);
                     st.cool_miner(&req.miner, 1440.0, now2);
                     st.cool_domain(&provider_domain(&req.endpoint), 1440.0, now2);
+                } else if let Some(ban) = crate::guards::granular_ban_mins(ec) {
+                    // #117 granular persisted ban (unclosed60/
+                    // brokenDA120/signer30); verified>=4 24h
+                    // above still wins for big evidence losses.
+                    st.log("WARN", &format!("spend: miner {} granular ban {} {:.0}m (verified {:.0})", req.miner, ec, ban, verified_eff), now2);
+                    st.cool_miner(&req.miner, ban, now2);
+                    if stage == "settle" {
+                        st.cool_domain(&endpoint_domain(&req.endpoint), 360.0, now2);
+                    }
                 } else if ec == "gpu_busy" {
                     // #112 provider capacity: cool miner 60m +
                     // provider fleet 45m fleet-wide; siblings on
@@ -3558,6 +3655,15 @@ impl Engine {
                     st.log("WARN", &format!("spend: miner {} verified {:.0} turns unsettled ({}) — cooling miner+provider {} 24h", req.miner, verified_eff, ec, provider_domain(&req.endpoint)), now2);
                     st.cool_miner(&req.miner, 1440.0, now2);
                     st.cool_domain(&provider_domain(&req.endpoint), 1440.0, now2);
+                } else if let Some(ban) = crate::guards::granular_ban_mins(ec) {
+                    // #117 granular persisted ban (unclosed60/
+                    // brokenDA120/signer30); verified>=4 24h
+                    // above still wins for big evidence losses.
+                    st.log("WARN", &format!("spend: miner {} granular ban {} {:.0}m (verified {:.0})", req.miner, ec, ban, verified_eff), now2);
+                    st.cool_miner(&req.miner, ban, now2);
+                    if stage == "settle" {
+                        st.cool_domain(&endpoint_domain(&req.endpoint), 360.0, now2);
+                    }
                 } else if ec == "gpu_busy" {
                     // #112 provider capacity: cool miner 60m +
                     // provider fleet 45m fleet-wide; siblings on
@@ -3685,6 +3791,14 @@ impl Engine {
             // record dropped them, so MAX_TOKENS could not be
             // judged from records (keep 1536 until measured).
             "max_tokens": req.max_tokens,
+            "backlog_tier": req.backlog_tier,
+            "eff_rate": req.eff_rate,
+            "safe_max_v": req.safe_max_v,
+            "adaptive_target_gn": last.get("adaptive_target_gn").cloned().unwrap_or(json!(null)),
+            "chars_per_token": last.get("chars_per_token").cloned().unwrap_or(json!(null)),
+            "precision_turn": last.get("precision_turn").cloned().unwrap_or(json!(null)),
+            "paced_ms": last.get("paced_ms").cloned().unwrap_or(json!(null)),
+            "settle_margin_blocks": last.get("settle_margin_blocks").cloned().unwrap_or(json!(null)),
             "full_context": req.full_context,
             "prompt_tokens_est": req.prompts.iter().map(|p| p.len() / 4).collect::<Vec<_>>(),
             "per_turn_completion_tokens": last.get("per_turn_completion_tokens").cloned().unwrap_or(json!(null)),
