@@ -432,9 +432,23 @@ impl AgentState {
     /// Server-neighbour cooldowns (Kriptolia, #93): endpoint
     /// domain -> until epoch, same shape as cooled_miners.json.
     pub fn cooled_domains(&self) -> BTreeMap<String, f64> {
-        self.get_json("cooled_domains.json")
+        // #112 fleet-wide domain cooling merged like miners:
+        // gpu_busy provider signal from one agent must stop the
+        // other funded agent herding the same busy fleet.
+        let mut d: BTreeMap<String, f64> = self.get_json("cooled_domains.json")
             .map(|v| crate::guards::parse_cooled(&v))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(fp) = self.cfg.base_dir.parent().map(|r| r.join("flop-fleet-cooled-domains.json")) {
+            if let Ok(text) = std::fs::read_to_string(&fp) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    for (k, until) in crate::guards::parse_cooled(&v) {
+                        let e = d.entry(k).or_insert(0.0);
+                        if until > *e { *e = until; }
+                    }
+                }
+            }
+        }
+        d
     }
     pub fn cool_domain(&self, domain: &str, mins: f64, now: i64) {
         if domain.is_empty() {
@@ -452,15 +466,25 @@ impl AgentState {
             *e = until;
         }
         self.put_json("cooled_domains.json", &json!(d));
+        if let Some(fp) = self.cfg.base_dir.parent().map(|r| r.join("flop-fleet-cooled-domains.json")) {
+            let lock_path = PathBuf::from(format!("{}.lock", fp.display()));
+            let _flock = FileLock::acquire(&lock_path, Duration::from_secs(10), 120);
+            let mut fd: BTreeMap<String, f64> = std::fs::read_to_string(&fp).ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .map(|v| crate::guards::parse_cooled(&v)).unwrap_or_default()
+                .into_iter().filter(|(_, u)| *u > now as f64).collect();
+            let e = fd.entry(domain.to_string()).or_insert(0.0);
+            if until > *e { *e = until; }
+            let _ = crate::util::atomic_write_str(&fp, &json!(fd).to_string());
+        }
     }
     pub fn domain_cooled(&self, endpoint: &str, now: i64) -> bool {
-        let domain = crate::guards::endpoint_domain(endpoint);
-        !domain.is_empty()
-            && self
-                .cooled_domains()
-                .get(&domain)
-                .map(|until| *until > now as f64)
-                .unwrap_or(false)
+        // #112: host key OR provider-fleet key (gpu_busy).
+        let cooled = self.cooled_domains();
+        [crate::guards::endpoint_domain(endpoint), crate::guards::provider_domain(endpoint)]
+            .iter()
+            .any(|domain| !domain.is_empty()
+                && cooled.get(domain).map(|until| *until > now as f64).unwrap_or(false))
     }
     pub fn known_channels(&self) -> Vec<Value> {
         self.get_json("known_channels.json")
