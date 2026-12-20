@@ -194,9 +194,23 @@ let rpcReconnectHook = null;
 async function retry429(fn, label, tries = 8) {
   let last;
   for (let i = 0; i < tries; i++) {
-    try { return await fn(); } catch (e) {
+    try {
+      // #113 hang guard: a dead-but-open socket never throws, so
+      // retry429 never fired and the settle window burned in a
+      // silent close/snapshot hang (agent-06 8/8 loss 20 Dec,
+      // evidence poll never ran). Race every call; timeout is
+      // classified ws-down -> reconnect + retry, except close
+      // where a timed-out submit may have landed: throw to the
+      // evidence poll instead of resubmitting blind.
+      const timeoutMs = label === 'close' ? 120_000 : 90_000;
+      return await Promise.race([
+        fn(),
+        sleepMs(timeoutMs).then(() => { throw new Error(`websocket timeout on ${label} after ${timeoutMs}ms`); }),
+      ]);
+    } catch (e) {
       last = e;
       const msg = e?.message || e;
+      if (label === 'close' && /websocket timeout/.test(String(msg))) throw e;
       if ((!is429(msg) && !isWsDown(msg)) || i === tries - 1) throw e;
       const wait = ([2000, 5000, 10000, 20000, 30000, 30000, 30000][i] || 30000) + Math.floor(Math.random() * 1500);
       console.error(`rpc ${isWsDown(msg) ? 'ws-down' : '429'} on ${label}: backoff ${wait}ms (try ${i + 1}/${tries})`);
@@ -619,7 +633,7 @@ try {
     if (!ackedCheckpoint) throw new Error('no acked checkpoint to settle');
     // Refresh session-auth challenge before cooperative close
     // too (ack-401 at settle stage, live 18 Dec) (#96).
-    try { await rt.info(channelId, key); } catch (e) { console.error(`sdk multi bridge: pre-close challenge refresh failed: ${e?.message || e}`); }
+    try { await Promise.race([rt.info(channelId, key), sleepMs(30_000).then(() => { throw new Error('pre-close info timeout 30s'); })]); } catch (e) { console.error(`sdk multi bridge: pre-close challenge refresh failed: ${e?.message || e}`); }
     const scanFrom = await waitForSettlement();
     try {
       const result = await retry429(() => rt.close(coopClaim(), key, scanFrom), 'close');
