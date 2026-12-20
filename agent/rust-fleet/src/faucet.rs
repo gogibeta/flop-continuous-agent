@@ -798,6 +798,22 @@ pub fn grant_cooldown_remaining(last_grant: i64, now: i64) -> Option<i64> {
     }
 }
 
+/// Spend-missing park (#120): agent_spend_missing means no settled
+/// miner-paid spend >=0.425 since the last grant, so NO claim can
+/// grant until a session settles. Settling clears
+/// state/faucet_needs_spend (state.rs save_fail_tracker), so park
+/// shots while the flag is fresh instead of hammering faucet_busy
+/// every ~35s (agent-10: 965 busy shots 20 Dec). Bounded 6h
+/// recheck so an externally-settled spend is still discovered.
+pub const NEEDS_SPEND_PARK_SECS: i64 = 21_600;
+pub fn needs_spend_park_remaining(needs_spend_at: i64, now: i64) -> Option<i64> {
+    if needs_spend_at > 0 && needs_spend_at <= now && now - needs_spend_at < NEEDS_SPEND_PARK_SECS {
+        Some(NEEDS_SPEND_PARK_SECS - (now - needs_spend_at))
+    } else {
+        None
+    }
+}
+
 /// Grant verification: strict ok+200 already checked; require balance delta
 /// evidence (amount>=half present, or +0.1 delta, or unknown pre + positive).
 pub fn grant_verified(pre_balance: Option<f64>, free_now: Option<f64>, amount: Option<f64>) -> bool {
@@ -852,6 +868,14 @@ mod tests {
     use super::*;
     fn outcome(status: i64, body: Value) -> Outcome {
         parse_outcome(status, &body, 0, false, None)
+    }
+    #[test]
+    fn needs_spend_park_bounds() {
+        assert_eq!(needs_spend_park_remaining(0, 1000), None);
+        assert_eq!(needs_spend_park_remaining(1000, 1000), Some(21_600));
+        assert_eq!(needs_spend_park_remaining(1000, 1000 + 21_599), Some(1));
+        assert_eq!(needs_spend_park_remaining(1000, 1000 + 21_600), None, "6h recheck shot allowed");
+        assert_eq!(needs_spend_park_remaining(2000, 1000), None, "future ts ignored");
     }
     #[test]
     fn mode_flag_resolution() {
