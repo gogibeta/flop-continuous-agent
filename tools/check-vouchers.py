@@ -5,7 +5,7 @@ scripts/check_vouchers.py; reports flop-labs/network#3888, #3898).
 Shows recent voucher mints for an agent address side by side with the
 exact regime-B expectation. No key, no transaction, GET only.
 
-Regime B (runtime 1014057, 16 Dec 2026): agent voucher mint is
+Regime B (since 16 Dec 2026, current runtime 1014058): agent voucher mint is
     raw = aggregateGn * 20_000_000_000 + verified_turns * 1   (units 1e-18)
 i.e. voucher = Gn * 2e-8 + turns * 1e-18; miner mints 85% of agent.
 Escrow size does not change the mint. 1 voucher = 50,000,000 Gn.
