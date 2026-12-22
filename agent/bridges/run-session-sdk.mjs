@@ -3,10 +3,10 @@
 // (15 Dec 2026, xiaoye6888/kvzuobai upgrade; ceiling raised to
 // 110x + fee gate 1.38 for funded SDK agents only, user 20 Dec #118).
 //
-// Why: @flop-labs/cli 0.12.2 calls SDK runDirectSession WITHOUT
+// Why: @flop-labs/cli 0.13.0 calls SDK runDirectSession WITHOUT
 // maxFeeMultiplierRaw, so the SDK default 50x ceiling refuses every
 // open above 50x and there is no CLI flag to raise it. This bridge
-// calls the same official @flop-labs/sdk 0.17.2 runDirectSession
+// calls the same official @flop-labs/sdk 0.18.0 runDirectSession
 // with the identical session object the CLI builds (miner, model,
 // prompt, maxFlop, maxTokens, maxDurationSeconds, via, endpoint,
 // indexerUrl, genesis-pinned FlopClient from the same keystore),
@@ -35,8 +35,8 @@
 //   SDK_MAX_MULT (optional, default 85, hard-capped at 110)
 //   FLOP_INDEXER_URL (default https://mailbox.testnet.flop.network)
 //   FLOP_CLI_NODE_MODULES (override for staging; default
-//     <script dir>/cli/node_modules, where @flop-labs/cli 0.12.2 and
-//     its @flop-labs/sdk 0.17.2 dependency already live)
+//     <script dir>/cli/node_modules, where @flop-labs/cli 0.13.0 and
+//     its @flop-labs/sdk 0.18.0 dependency already live)
 // Dry run: --dry-run (or DRY_RUN=1) prints the constructed session
 // options as JSON and exits 0 — no network, no password read, no
 // keystore read, nothing spent. Used by staging/tests.
@@ -142,7 +142,7 @@ if (DRY) {
   process.exit(0);
 }
 
-// ---- live path: identical construction to CLI 0.12.2 session run ----
+// ---- live path: identical construction to CLI 0.13.0 session run ----
 const keystorePath = env.KEYSTORE || '';
 if (!keystorePath || !fs.existsSync(keystorePath)) fail(`keystore not found at ${keystorePath}`);
 const password = env.FLOP_SESSION_PW;
@@ -157,13 +157,13 @@ try {
 } catch (e) {
   fail(`SDK import failed from ${nm}: ${e.message}`);
 }
-if (typeof sdk.runDirectSession !== 'function') fail('SDK runDirectSession not exported (need @flop-labs/sdk 0.17.2)');
-// Runtime 1014057 (live 16 Dec) is only admitted by CLI 0.12.2 /
-// SDK 0.17.2; older SDK refuses/misreads it. Pin-check pre-open
+if (typeof sdk.runDirectSession !== 'function') fail('SDK runDirectSession not exported (need @flop-labs/sdk 0.18.0)');
+// Runtime 1014058 (live by 22 Dec) is only admitted by CLI 0.13.0 /
+// SDK 0.18.0; older SDK refuses/misreads it. Pin-check pre-open
 // (exit 75, proven no tx) instead of discovering mid-session.
 try {
   const sdkVer = JSON.parse(fs.readFileSync(path.join(nm, '@flop-labs', 'sdk', 'package.json'), 'utf8')).version;
-  if (sdkVer !== '0.17.2') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.17.2 (runtime 1014057) — upgrade CLI to 0.12.2`, 75);
+  if (sdkVer !== '0.18.0') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.18.0 (runtime 1014058) — upgrade CLI to 0.13.0`, 75);
 } catch (e) {
   if (String(e.message).includes('RUNTIME_INCOMPATIBLE')) throw e;
   fail(`RUNTIME_INCOMPATIBLE: cannot read SDK version (${e.message})`, 75);
@@ -191,7 +191,7 @@ try {
   // retry 2s/5s; genesis/runtime incompatibility fails fast
   // (retrying cannot fix a wrong chain or old SDK), exit 75 =
   // proven pre-open, daemon refunds the attempt. Text turn can run
-  // 255s in SDK 0.17.2 — outer wrapper timeout stays 1800s (>=300s).
+  // 255s in SDK 0.18.0 — outer wrapper timeout stays 1800s (>=300s).
   const fatal = /genesis|runtime.*incompat|incompat.*runtime|spec.?version/i;
   let lastErr;
   for (const rpcTry of rpcList(rpc)) {

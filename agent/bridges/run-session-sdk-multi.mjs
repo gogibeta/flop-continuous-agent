@@ -8,7 +8,7 @@
 // under CLI guards (daemon/wrapper pass escrow<=2.5, fee<=1.0,
 // SDK_MAX_MULT=48, FUNDED_SDK=0 — bridge grants no funded caps).
 //
-// Why a separate bridge: @flop-labs/sdk 0.17.2 runDirectSession
+// Why a separate bridge: @flop-labs/sdk 0.18.0 runDirectSession
 // (and the CLI) run exactly ONE chat turn. The protocol itself
 // is multi-turn native: signed offers grant maxTurns (98/100
 // live offers grant 1024), ChannelSession.chatTurn() verifies +
@@ -335,7 +335,7 @@ let STRUCTURED, encodeChatTurnEnvelope, u8aEq, decodeTextTurnOutput;
 let channelIdV1, forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob;
 try {
   const sdkVer = JSON.parse(fs.readFileSync(path.join(nm, '@flop-labs', 'sdk', 'package.json'), 'utf8')).version;
-  if (sdkVer !== '0.17.2') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.17.2 (runtime 1014057) — upgrade CLI to 0.12.2`, 75);
+  if (sdkVer !== '0.18.0') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.18.0 (runtime 1014058) — upgrade CLI to 0.13.0`, 75);
   sdk = await import(path.join(nm, '@flop-labs', 'sdk', 'dist', 'index.js'));
   ({ Keyring } = await import(path.join(nm, '@polkadot', 'keyring', 'index.js')));
   ({ cryptoWaitReady, decodeAddress, randomAsU8a } = await import(path.join(nm, '@polkadot', 'util-crypto', 'index.js')));
@@ -362,7 +362,7 @@ for (const [name, fn] of Object.entries({
   encodeChatTurnEnvelope, u8aEq, decodeTextTurnOutput, channelIdV1, fetchSessionInfoProof, verifySessionInfoProof, modelIdentityHash,
   forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob,
 })) {
-  if (typeof fn !== 'function') fail(`RUNTIME_INCOMPATIBLE: SDK deep export ${name} missing (need 0.17.2)`, 75);
+  if (typeof fn !== 'function') fail(`RUNTIME_INCOMPATIBLE: SDK deep export ${name} missing (need 0.18.0)`, 75);
 }
 try { process.env[sdk.RPC_TIMEOUT_ENV] = '60000'; } catch { /* best effort */ }
 
