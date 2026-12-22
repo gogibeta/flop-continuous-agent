@@ -95,14 +95,17 @@ fi
 [ -x "$BIN" ] && "$BIN" self-test --root "$FLEET_ROOT" --staging >/dev/null 2>&1 || true
 
 # ---------- 2. Official FLOP CLI (session-open bridge) ----------
-say "Official @flop-labs/cli 0.12.2 (SDK 0.17.2, runtime 1014057)"
+say "Official @flop-labs/cli 0.13.0 (SDK 0.18.0, runtime 1014058)"
 A1="$(agent_dir 1)"; mkdir -p "$A1/cli"
 CLI="$A1/cli/node_modules/.bin/flop"
-# Runtime 1014057 is only admitted by CLI 0.12.2 / SDK 0.17.2
-# (16 Dec release); upgrade in place when the pin differs — agent
+# Runtime 1014058 is only admitted by CLI 0.13.0 / SDK 0.18.0
+# (21 Dec release; older pins refuse RUNTIME_INCOMPATIBLE and
+# silently zero earning, #121); upgrade in place when the pin
+# differs — NEVER downgrade a newer install to an older pin.
+# Agent
 # dirs symlink cli/ + claim-deps/ from agent-01, so one install
 # covers the fleet. Read-only canary after install: flop --version.
-CLI_PIN="0.12.2"; SDK_PIN="0.17.2"
+CLI_PIN="0.13.0"; SDK_PIN="0.18.0"
 cli_installed_ver() { python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['version'])" "$A1/cli/node_modules/@flop-labs/cli/package.json" 2>/dev/null || echo none; }
 sdk_installed_ver() { python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['version'])" "$A1/cli/node_modules/@flop-labs/sdk/package.json" 2>/dev/null || echo none; }
 if [ -n "$DRY" ]; then
@@ -173,7 +176,7 @@ for N in $(seq 1 "$AGENT_COUNT"); do
     || die "AGENT_${NN}_MAX_SPENDS_PER_DAY must be 1-$ATT_MAX, got $AGENT_ATTEMPTS"
   eval "PAR_IN=\${AGENT_${NN}_MAX_PARALLEL_SESSIONS:-}"
   AGENT_PAR="${PAR_IN:-1}"
-  case "$AGENT_PAR" in 1|2|3) ;; *) die "AGENT_${NN}_MAX_PARALLEL_SESSIONS must be 1-3, got $AGENT_PAR";; esac
+  case "$AGENT_PAR" in 1|2|3|4|5|6) ;; *) die "AGENT_${NN}_MAX_PARALLEL_SESSIONS must be 1-6 (funded<=6, friends auto<=3 in daemon), got $AGENT_PAR";; esac
   eval "KS_IN=\${AGENT_${NN}_KEYSTORE_FILE:-}"
   eval "PW_IN=\${AGENT_${NN}_PASSWORD:-}"
 

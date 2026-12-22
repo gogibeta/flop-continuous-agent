@@ -54,14 +54,18 @@ impl SurgeState {
     }
     /// One 30s poll. Returns true when the tier changed.
     pub fn poll(&mut self, mult: Option<f64>, now: i64) -> bool {
-        self.last_poll_ts = now;
         let Some(m) = mult.filter(|m| m.is_finite() && *m > 0.0) else {
-            // Unknown mult: hold tier, reset streaks (never enter
-            // or exit on missing data).
+            // Unknown mult (#123): do NOT refresh last_poll_ts —
+            // refreshing held the tier forever on missing data,
+            // contradicting the header (unknown/stale = tier 0).
+            // fresh_tier() now ages out to 0 within 300s; streaks
+            // reset so re-entry needs fresh confirming polls.
             self.enter_streak = 0;
             self.exit_streak = 0;
+            self.last_mult = None;
             return false;
         };
+        self.last_poll_ts = now;
         self.last_mult = Some(m);
         // Deepest tier this mult qualifies for (0 = none).
         let qualifies = TIER_THRESHOLDS.iter().filter(|t| m <= **t).count() as u8;
@@ -90,9 +94,14 @@ impl SurgeState {
         }
         false
     }
-    /// Tier usable by spend: stale state (>300s) = tier 0.
+    /// Tier usable by spend: stale state (>300s) or unknown
+    /// multiplier = tier 0 (fail closed to normal shape).
     pub fn fresh_tier(&self, now: i64) -> u8 {
-        if now - self.last_poll_ts <= 300 { self.tier } else { 0 }
+        if self.last_mult.is_some() && now - self.last_poll_ts <= 300 {
+            self.tier
+        } else {
+            0
+        }
     }
 }
 
@@ -195,10 +204,16 @@ mod tests {
         // hysteresis: 35x is above 32 but below 32*1.15=36.8, holds T2
         for i in 0..6 { s.poll(Some(35.0), 3000 + i * 30); }
         assert_eq!(s.tier, 2);
-        // unknown mult holds, stale state reads tier 0
+        // unknown mult (#123): tier reads 0 immediately and the
+        // poll timestamp is NOT refreshed (no forever-hold)
+        let ts_before = s.last_poll_ts;
         s.poll(None, 4000);
-        assert_eq!(s.tier, 2);
+        assert_eq!(s.last_poll_ts, ts_before);
+        assert_eq!(s.fresh_tier(4000), 0);
         assert_eq!(s.fresh_tier(4000 + 301), 0);
+        // fresh known polls re-confirm before tier is usable again
+        s.poll(Some(30.0), 4100);
+        assert_eq!(s.fresh_tier(4100), 2);
         // full exit above 57.5 after dwell
         for i in 0..4 { s.poll(Some(80.0), 5000 + i * 30); }
         assert_eq!(s.tier, 0);

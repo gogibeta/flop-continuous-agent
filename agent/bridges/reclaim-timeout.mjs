@@ -75,6 +75,7 @@ if (!pair.address) { console.log('ERROR: keystore address empty'); process.exit(
 
 let freeBal = null; // fresh chain read after connect; unknown refuses submit
 let feesSpent = 0;
+let recoveredEscrow = 0; // #123 partial-reclaim aggregate escrow submitted this run
 let dispatchErrors = 0;
 const submittedThisRun = [];
 function atomicWrite(path, value) {
@@ -198,16 +199,22 @@ async function feeOk(tx, escrowFlop) {
     // low-free wallet can pay to recover escrow >> fee (old
     // 0.85*free deadlocked it) but never >50% of recovered.
     // Unknown parked keeps the base budget.
-    // Per-channel economics (19 Dec 2026 fix): cumulative fees
-    // <= min(0.99*free, 0.5*THIS channel's chain escrow). The
-    // old aggregate-parked denominator (and the stale copy with
-    // no parked rule at all) let a 1.356 fee reclaim 1.15 escrow
-    // at 100x, net -0.206. Unknown escrow fails closed.
+    // Per-channel economics (19 Dec 2026 fix): fee <= 50% of
+    // THIS channel's chain escrow (old aggregate denominator let
+    // a 1.356 fee reclaim 1.15 escrow at 100x, net -0.206).
+    // Partial reclaim (#123): cumulative fees <= 50% of escrow
+    // recovered so far this run + this channel, and <= balance
+    // cap. The old cumulative-vs-single-escrow rule blocked a
+    // second channel that itself passed the per-channel cap
+    // (0.4+0.4 fees vs 0.5 cap on 1.0 escrows). Passing channels
+    // submit; failing channels skip. Unknown escrow fails closed.
     if (!Number.isFinite(escrowFlop) || escrowFlop <= 0) return null;
+    if (feeFlop > escrowFlop * 0.5) return null;
     const multNum = Number(mult);
-    const budget = freeBal >= 3
-      ? Math.min(freeBal * 0.85, Math.max(1.2, 0.015016 * (Number.isFinite(multNum) ? multNum : 0)), escrowFlop * 0.5)
-      : Math.min(freeBal * 0.99, escrowFlop * 0.5);
+    const balanceCap = freeBal >= 3
+      ? Math.min(freeBal * 0.85, Math.max(1.2, 0.015016 * (Number.isFinite(multNum) ? multNum : 0)))
+      : freeBal * 0.99;
+    const budget = Math.min(balanceCap, 0.5 * (recoveredEscrow + escrowFlop));
     if (feesSpent + feeFlop > budget) return null;
     return feeFlop;
   } catch { return null; }
@@ -242,7 +249,7 @@ async function submitAndWait(tx) {
     });
   });
 }
-async function submitReclaim(tx, id, via, feeFlop, stateLabel) {
+async function submitReclaim(tx, id, via, feeFlop, stateLabel, escrowFlop) {
   const result = await submitAndWait(tx);
   if (result.status === 'dispatch_error') {
     // A dispatch error still burns the weight fee on-chain, so it
@@ -258,6 +265,7 @@ async function submitReclaim(tx, id, via, feeFlop, stateLabel) {
     return false; // keep tracking; do not record reclaimed
   }
   feesSpent += feeFlop;
+  if (Number.isFinite(escrowFlop) && escrowFlop > 0) recoveredEscrow += escrowFlop;
   submitted++;
   const entry = { id, txHash: result.hash, at_utc: new Date().toISOString(), head, via, feeFlop, status: result.status };
   reclaimed.push(entry);
@@ -333,7 +341,7 @@ for (const entry of known) {
       const tx = api.tx.computeChannel.expireForceOpen(id);
       const feeFlop = await feeOk(tx, escrowFlop);
       if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: expireForceOpen fee outside relief budget (min(0.99xfree, 0.5xparked))' }); kept.push(entry); continue; }
-      if (!await submitReclaim(tx, id, 'expireForceOpen', feeFlop, stateLabel)) kept.push(entry);
+      if (!await submitReclaim(tx, id, 'expireForceOpen', feeFlop, stateLabel, escrowFlop)) kept.push(entry);
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'expireForceOpen failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
     continue;
   }
@@ -345,7 +353,7 @@ for (const entry of known) {
       const tx = api.tx.computeChannel.finalize(id);
       const feeFlop = await feeOk(tx, escrowFlop);
       if (feeFlop === null) { logLine({ channel: id, action: 'skip', reason: 'waiting for fee dip: finalize fee outside relief budget (min(0.99xfree, 0.5xparked))' }); kept.push(entry); continue; }
-      if (!await submitReclaim(tx, id, 'finalize', feeFlop, stateLabel)) kept.push(entry);
+      if (!await submitReclaim(tx, id, 'finalize', feeFlop, stateLabel, escrowFlop)) kept.push(entry);
     } catch (e) { logLine({ channel: id, action: 'error', reason: 'finalize failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
     continue;
   }
@@ -361,7 +369,7 @@ for (const entry of known) {
       logLine({ channel: id, action: 'skip', reason: `waiting for fee dip or balance unknown: cumulative reclaim fee budget (relief min(0.99xfree,0.5xparked) when parked known; base budget otherwise) free=${freeBal ?? 'unknown'} multiplier=${mult}x` });
       kept.push(entry); continue;
     }
-    if (!await submitReclaim(tx, id, 'timeout', feeFlop, stateLabel)) kept.push(entry);
+    if (!await submitReclaim(tx, id, 'timeout', feeFlop, stateLabel, escrowFlop)) kept.push(entry);
   } catch (e) { logLine({ channel: id, action: 'error', reason: 'submit failed: ' + String(e).slice(0, 200) }); kept.push(entry); }
 }
 

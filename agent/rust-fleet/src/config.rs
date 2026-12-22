@@ -21,7 +21,7 @@ pub struct Guards {
     pub funded_floor: f64,         // 0.6
     pub low_balance_floor: f64,    // 0.5 (miner_paid 0.425 exactly)
     pub low_balance_prefer: f64,   // 0.6 whenever affordable
-    pub consec_fail_pause_secs: i64, // 3 consecutive non-settles (incl Unknown) -> 3600s regime breaker (16 Dec opt)
+    pub consec_fail_pause_secs: i64, // 3 consecutive non-settles (incl Unknown) -> 600s breaker pause + single probe (#108/#122)
     pub consec_fail_limit: u32,    // 3
     pub blacklist_min_fails: u32,  // >=3 fails, 0 settled, last fail <24h
     pub blacklist_window_secs: i64, // 86400
@@ -29,7 +29,7 @@ pub struct Guards {
     pub probe_cool_mins: f64,      // 45 after probe failure
     pub preopen_cool_mins: f64,    // 10 for no_live_offer/nonce_used
     pub capacity_free_min_gn: f64, // >=6000 G_n/s headroom, fail-open no data
-    pub fleet_max_concurrent: usize, // 8 concurrent sessions fleet-wide (2 funded x3 parallel + friends share rest)
+    pub fleet_max_concurrent: usize, // 16 concurrent sessions fleet-wide (#108: funded <=6 each, friends <=3 each)
     pub fleet_claim_ttl_secs: i64, // 1900
     pub mailbox_limit: usize,      // 300 offers (3 pages x 100)
     pub max_tokens: u32,           // 1536 hard
@@ -208,8 +208,8 @@ pub struct AgentConfig {
     /// Process env can never set it (anti-leak, like the caps).
     pub funded_sdk_approved: bool,
     /// MAX_PARALLEL_SESSIONS in own run-loop.sh only (1..=6, #108
-    /// default 1). Effective >1 ONLY on funded-sdk path with
-    /// funded_sdk_approved; friends/bootstrap/CLI always 1.
+    /// default 1). Funded-sdk approved <=6; friends auto <=3;
+    /// low/starter/canary/probe always 1; fleet cap 16.
     pub max_parallel: usize,
     /// MAX_SPENDS_PER_DAY in own run-loop.sh only. Default 24;
     /// live fleet set 200 all agents (17 Dec 2026 user override:

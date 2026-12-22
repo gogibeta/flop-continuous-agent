@@ -20,13 +20,13 @@ nonces. Written for a human or an AI agent following step by step.
 | Processes | 25 tmux (10 loops + 10 faucet + sniper + watchdog + 2 dash + tailscale) | 5 tmux (`flop-rust`, `flop-dash`, `flop-dash-pub`, `flop-watchdog`, tailscaled) |
 | Faucet signing | Node script per shot | native Rust (Node fallback kept) |
 | CPU / RAM (10 agents) | ~1.23 vCPU, ~1.7 GB | ~0.3-0.5 vCPU, ~200 MB |
-| Guards | 24/day, per-agent escrow cap 2.5 default (<=27 funded SDK only), reserve 1.2, fee cap 1.0 | **identical, hard-bounded in code** |
+| Guards | 24/day default (live override 200), per-agent escrow cap 2.5 default (<=27 funded SDK only), reserve 1.2, fee cap 1.0 CLI / <=1.38 funded SDK, ceiling 49x CLI / <=110x funded SDK, breaker 3 fails/600s | **hard-bounded in code** |
 
 ## Step 0 — Prerequisites
 
 Linux x86_64 box where the shell fleet runs, with `tmux`, `node` 22
 + `npm`, `python3`, `curl`, and the official CLI already installed
-at `/opt/flop-agent/cli` (`@flop-labs/cli@0.12.2`). Rust is
+at `/opt/flop-agent/cli` (`@flop-labs/cli@0.13.0`, SDK 0.18.0, runtime 1014058). Rust is
 installed by setup via rustup if cargo is missing.
 
 ## Step 1 — Backup everything first (all means all)
@@ -152,8 +152,8 @@ restore the step-1 backup archive. Re-migrate anytime with
   submit stays `shadow` until a fee dip proves it — flip
   `state/reclaim_native_mode` to `native` per agent when ready,
   or write `node` to any mode flag for instant per-agent rollback.
-- Guards are identical and hard-bounded: attempts >24, escrow
-  per-agent cap >5, CLI fee cap >1.0, SDK fee cap >1.38 or SDK
+- Guards are hard-bounded: attempts >200 (default 24, live
+  override 200), escrow per-agent cap >27, CLI fee cap >1.0, SDK fee cap >1.38 or SDK
   ceiling >110x are refused by the daemon. Automatic reclaim:
   funded budget is the timeout-scaled reserve cap; below-1
   agents queue and auto-submit at their affordable dip.

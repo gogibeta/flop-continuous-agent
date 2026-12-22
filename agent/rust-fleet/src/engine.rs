@@ -527,7 +527,7 @@ impl Engine {
                 let ver_line = ver.stdout.lines().next().unwrap_or("unknown").trim();
                 st.log(
                     "INFO",
-                    &format!("identity: CLI version={} (want 0.12.2, SDK 0.17.2, runtime 1014057)", ver_line),
+                    &format!("identity: CLI version={} (want 0.13.0, SDK 0.18.0, runtime 1014058)", ver_line),
                     now,
                 );
                 let insp = session::run_with_timeout(
@@ -3939,35 +3939,29 @@ impl Engine {
                 },
             )
         });
-        // Recovery state first-class (report §2.3/§5.2): exactly
-        // why recovery is waiting, in operator language.
-        let recovery_state = if parked_count == 0 {
-            "no parked escrow".to_string()
-        } else if let (Some(b), Some(f)) = (bal, fee_est) {
-            if f <= 0.99 * b {
-                format!(
-                    "reclaim affordable: fee_est {:.6} <= 0.99*free {:.6}; auto-submit per cycle/hourly",
-                    f, b
-                )
-            } else {
-                format!(
-                    "reclaim blocked: fee_est {:.6} > free {:.6} (needs mult <= {:.2}x); parked {:.6} FLOP in {} channel(s){}",
-                    f,
-                    b,
-                    crate::guards::reclaim_mult_needed(bal).unwrap_or(0.0),
-                    parked_total,
-                    parked_count,
-                    earliest_deadline
-                        .map(|d| format!("; earliest channel deadline {}", crate::util::iso_utc(d)))
-                        .unwrap_or_default()
-                )
-            }
-        } else {
-            format!(
-                "parked {:.6} FLOP in {} channel(s); balance/fee unknown — waiting for fresh reads",
-                parked_total, parked_count
-            )
-        };
+        // Recovery state first-class (#123): state the REAL
+        // blocker. Per-channel 50% cap is the binding rule at
+        // high mult — fee <= 0.99*free alone does NOT make reclaim
+        // affordable (old text lied while submitted=0).
+        let escrows: Vec<f64> = known
+            .iter()
+            .filter(|e| crate::balance_mode::is_parked(e))
+            .filter_map(|e| {
+                ["escrowFlop", "escrow_flop", "escrow", "locked_flop"]
+                    .iter()
+                    .find_map(|k| e.get(k).and_then(crate::util::json_f64))
+            })
+            .collect();
+        let largest_escrow = escrows.iter().copied().fold(0.0f64, f64::max);
+        let recovery_state = reclaim_native::recovery_state_text(
+            parked_count,
+            parked_total,
+            &escrows,
+            bal,
+            fee_est,
+            mult,
+            earliest_deadline.map(crate::util::iso_utc),
+        );
         let q = json!({
             "agent": st.cfg.label(),
             "agent_name": st.cfg.display_name(),
@@ -3999,7 +3993,10 @@ impl Engine {
             "mult_needed": crate::guards::reclaim_mult_needed(bal),
             "dip_threshold_mult": bal.filter(|b| *b < 1.0).map(fee::reclaim_threshold),
             "recovery_state": recovery_state,
-            "auto_submit": "per-cycle known-channel reclaim + hourly scan (every discovered agent); relief budget fee <= 0.99*free when parked >> fee, cumulative fees <= 50% of parked; below-3 extreme-mult deferral",
+            "largest_escrow_flop": if largest_escrow > 0.0 { json!(largest_escrow) } else { json!(null) },
+            "per_channel_cap_flop": if largest_escrow > 0.0 { json!(0.5 * largest_escrow) } else { json!(null) },
+            "dip_first_mult": if largest_escrow > 0.0 { json!(0.5 * largest_escrow / crate::guards::TIMEOUT_FEE_COEFF) } else { json!(null) },
+            "auto_submit": "per-cycle known-channel reclaim + hourly scan (every discovered agent); per-channel fee <= 50% of that channel escrow, cumulative fees <= 50% of recovered + balance cap (partial reclaim of passing channels); below-3 extreme-mult deferral",
             "updated_utc": iso_utc(now),
         });
         let _ = crate::util::atomic_write_str_fast_if_changed(
@@ -4694,6 +4691,21 @@ impl Engine {
         }
         if post.needs_spend {
             st.put("faucet_needs_spend", &now.to_string());
+        }
+        // #123 faucet_busy exponential backoff: consecutive busy
+        // outcomes double the wait (45s base, 600s cap) instead of
+        // retrying every ~35-42s forever; any different outcome
+        // (grant/queued/other refusal) resets the streak.
+        if faucet::is_faucet_busy(&outcome) {
+            let streak: u32 = st.get("faucet_busy_streak").parse().unwrap_or(0) + 1;
+            st.put("faucet_busy_streak", &streak.to_string());
+            let backoff = faucet::faucet_busy_backoff_secs(streak, outcome.retry_after_secs);
+            if backoff > post.wait_secs {
+                post.wait_secs = backoff;
+            }
+            note = format!("{} faucet_busy streak={} backoff={}s", note, streak, post.wait_secs);
+        } else {
+            st.put("faucet_busy_streak", "0");
         }
         post.wait_secs = faucet::pace_secs(post.wait_secs, crate::util::rand_below(11) as i64);
         st.put("faucet_loop_active", &now.to_string());

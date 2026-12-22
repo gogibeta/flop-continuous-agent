@@ -618,16 +618,37 @@ impl AgentState {
     /// known_total, has_unknown_amount, earliest_deadline_at).
     pub fn parked_summary(&self) -> (usize, f64, bool, Option<i64>) {
         let known = self.known_channels();
+        // #123: closed entries are not parked (count/total/deadline
+        // all exclude them; known_channels() stays unfiltered).
+        let parked: Vec<&Value> = known
+            .iter()
+            .filter(|e| crate::balance_mode::is_parked(e))
+            .collect();
         let (total, unknown) = crate::balance_mode::locked_escrow(&known);
-        let deadline = known
+        let deadline = parked
             .iter()
             .filter_map(|e| e.get("deadline_at").and_then(crate::util::json_f64))
             .map(|v| v as i64)
             .min();
-        (known.len(), total, unknown, deadline)
+        (parked.len(), total, unknown, deadline)
     }
     /// dashboard/status.json — same keys dashboard.py + /api/fleet read.
-    pub fn write_status(&self, now: i64, dry_run: bool, cheapest: &Value) {
+    pub fn write_status(&self, now: i64, dry_run: bool, cheapest_in: &Value) {
+        // #123: cheapest snapshot may be the last scan's (refusing
+        // agents skip offer_scan); stamp age + stale flag so it is
+        // never read as current offers.
+        let cheapest_owned;
+        let cheapest = {
+            let mut c = cheapest_in.clone();
+            if let Some(obj) = c.as_object_mut() {
+                let gen = obj.get("generated_at").and_then(crate::util::json_f64).map(|v| v as i64);
+                let age = gen.map(|g| (now - g).max(0));
+                obj.insert("stale".into(), json!(age.map(|a| a > 300).unwrap_or(true)));
+                obj.insert("stale_age_secs".into(), json!(age));
+            }
+            cheapest_owned = c;
+            &cheapest_owned
+        };
         let or_unknown = |name: &str| {
             let v = self.get(name);
             if v.is_empty() { "unknown".to_string() } else { v }

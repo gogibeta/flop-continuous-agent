@@ -852,12 +852,32 @@ pub fn choose_proxy(
 pub fn proxy_key(proxy: &str) -> &str {
     proxy.rsplit('@').next().unwrap_or(proxy)
 }
+/// Exponential backoff on repeated faucet_busy (#123: agent-08
+/// retried 503 faucet_busy every 35-42s forever). Streak is the
+/// count of consecutive busy outcomes incl. this one; wait doubles
+/// from the server retry hint (floor 45s) capped at 600s. Caller
+/// resets the streak on success / any different outcome.
+pub fn faucet_busy_backoff_secs(streak: u32, retry_hint_secs: i64) -> i64 {
+    if streak == 0 {
+        return retry_hint_secs.clamp(30, 600);
+    }
+    let base = retry_hint_secs.max(45);
+    let shift = (streak - 1).min(10);
+    base.saturating_mul(1i64 << shift).clamp(30, 600)
+}
+pub fn is_faucet_busy(o: &Outcome) -> bool {
+    o.http_status == 503 || o.reason_code == "faucet_busy"
+}
+
 /// Pace: never faster than 30s, jitter only lengthens.
 /// Thread sleep between faucet shots: honour the computed wait
 /// (backoff/retry-after) with the 30s pace floor, capped at 300s so
 /// heartbeat/state re-decision stays fresh on long caps.
 pub fn sleep_secs(wait_secs: i64) -> u64 {
-    wait_secs.clamp(30, 300) as u64
+    // Cap 600s (#123) so faucet_busy exponential backoff can
+    // actually reach its 10-min ceiling; refill-unlock wake in
+    // main.rs still interrupts long sleeps.
+    wait_secs.clamp(30, 600) as u64
 }
 pub fn pace_secs(requested: i64, jitter: i64) -> i64 {
     requested.max(30) + jitter.clamp(0, 10)
@@ -868,6 +888,22 @@ mod tests {
     use super::*;
     fn outcome(status: i64, body: Value) -> Outcome {
         parse_outcome(status, &body, 0, false, None)
+    }
+    #[test]
+    fn faucet_busy_exponential_backoff() {
+        // #123: 45 -> 90 -> 180 -> 360 -> 600 cap, never 35s forever
+        assert_eq!(faucet_busy_backoff_secs(1, 45), 45);
+        assert_eq!(faucet_busy_backoff_secs(2, 45), 90);
+        assert_eq!(faucet_busy_backoff_secs(3, 45), 180);
+        assert_eq!(faucet_busy_backoff_secs(4, 45), 360);
+        assert_eq!(faucet_busy_backoff_secs(5, 45), 600);
+        assert_eq!(faucet_busy_backoff_secs(99, 45), 600);
+        assert_eq!(faucet_busy_backoff_secs(1, 0), 45, "floor when hint missing");
+        assert_eq!(faucet_busy_backoff_secs(2, 120), 240, "server hint honoured as base");
+        let busy = outcome(503, json!({"reason":"faucet_busy","queue":"busy","retryAfterSeconds":45}));
+        assert!(is_faucet_busy(&busy));
+        let ok = outcome(200, json!({"success":true}));
+        assert!(!is_faucet_busy(&ok));
     }
     #[test]
     fn needs_spend_park_bounds() {
@@ -1036,7 +1072,7 @@ mod tests {
         assert_eq!(pace_secs(5, 0), 30);
         assert_eq!(sleep_secs(5), 30);
         assert_eq!(sleep_secs(120), 120);
-        assert_eq!(sleep_secs(86_400), 300);
+        assert_eq!(sleep_secs(86_400), 600);
         assert_eq!(pace_secs(45, 10), 55);
         assert_eq!(next_nonce(100, Some(100)), 101);
         assert_eq!(next_nonce(200, Some(100)), 200);

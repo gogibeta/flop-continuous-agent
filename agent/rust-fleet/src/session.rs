@@ -575,7 +575,7 @@ mod tests {
         assert_eq!(classify_error("ACK_TIMEOUT channel 0xabc", "0xabc"), "ack_timeout");
         assert_eq!(classify_error("FORCE_OPEN_EXPIRED", "0xabc"), "force_open_expired");
         assert_eq!(classify_error("PendingAck timeout", "0xabc"), "ack_timeout");
-        assert_eq!(classify_error("RUNTIME_INCOMPATIBLE spec 1014057", ""), "runtime_incompatible");
+        assert_eq!(classify_error("RUNTIME_INCOMPATIBLE spec 1014058", ""), "runtime_incompatible");
         assert_eq!(classify_error("GENESIS_MISMATCH", ""), "genesis_mismatch");
     }
     #[test]

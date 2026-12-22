@@ -27,15 +27,16 @@ bash setup.sh
 | `AGENT_NN_KEYSTORE_FILE` + `AGENT_NN_PASSWORD` | Import an existing wallet per agent, or leave empty to generate a fresh ed25519 wallet (random password, mode 600). |
 | `PROXIES` / `PROXIES_FILE` | Optional, faucet-claim only, `user:pass@host:port` per line, no scheme. |
 | `FLOP_RPC_URL` | Default PublicNode testnet RPC. |
-| Guards | `MAX_SPENDS_PER_DAY=24`, `SPEND_MAX_ESCROW_FLOP=2.5` default, `AGENT_NN_ESCROW_CAP_FLOP` per-agent override (<=5, effective only on funded SDK path), `MIN_FREE_RESERVE_FLOP=1.2`, `FEE_MAX_FLOP=1.0` (CLI), optional per-agent `AGENT_NN_SDK_FEE_MAX_FLOP` (<=1.38) + `AGENT_NN_SDK_MAX_MULT` (<=110, #118) for funded SDK agents — defaults conservative 1.0/85, hard-bounded in code. Escrow sizing is adaptive: identified compute value (catalog paid-rate x token Gn) +2.5%, bounded by cap/affordability/live-min buffer; a regime detector from own settled voucher deltas collapses sizing to measured value if vouchers stop equalling escrow. Chosen escrow + reason logged per session (`sizing=adaptive[...]`). |
+| Guards | `MAX_SPENDS_PER_DAY=24`, `SPEND_MAX_ESCROW_FLOP=2.5` default, `AGENT_NN_ESCROW_CAP_FLOP` per-agent override (<=27 ceiling, effective only on funded SDK path; adaptive sizing normally far below), `MIN_FREE_RESERVE_FLOP=1.2`, `FEE_MAX_FLOP=1.0` (CLI), optional per-agent `AGENT_NN_SDK_FEE_MAX_FLOP` (<=1.38) + `AGENT_NN_SDK_MAX_MULT` (<=110, #118) for funded SDK agents — defaults conservative 1.0/85, hard-bounded in code. Escrow sizing is adaptive: identified compute value (catalog paid-rate x token Gn) +2.5%, bounded by cap/affordability/live-min buffer; a regime detector from own settled voucher deltas collapses sizing to measured value if vouchers stop equalling escrow. Chosen escrow + reason logged per session (`sizing=adaptive[...]`). |
 
 `.env` is gitignored. Never commit it.
 
 ## What setup does
 
 1. Builds `flop-fleetd` (musl static) to `$FLEET_ROOT/flop-rust/`.
-2. Installs/upgrades official `@flop-labs/cli@0.12.2` (SDK 0.17.2,
-   required for runtime 1014057) + polkadot claim-deps into
+2. Installs/upgrades official `@flop-labs/cli@0.13.0` (SDK 0.18.0,
+   required for runtime 1014058; older pins refuse
+   RUNTIME_INCOMPATIBLE, #121) + polkadot claim-deps into
    agent-01, symlinked to the other agents. Pin-checked after
    install; a version mismatch aborts setup.
 3. Creates each agent dir: `keys/` (700; keystore/password/identity
@@ -65,8 +66,10 @@ Dry test without touching a live system:
 - Auto-escalation ladder (default, 18 Dec 2026 #95):
   `echo auto > <agent>/state/multi_turn_mode` (setup default;
   missing/`on`/invalid also mean auto). Rung state lives in
-  `state/escalation.json` (default rung 0: 8 turns/2400s/2.5M
-  Gn target, up to rung 6: 48 turns/3600s/40M Gn); clean
+  `state/escalation.json` (rungs turns/duration/targetGn:
+  0:4/2400s/7.5M, 1:5/2400s/9.375M, 2:8/3600s/10M,
+  3:12/3600s/15M, 4:16/3600s/20M full-context ~40k;
+  5:24/3600s/25M, 6:30/3600s/40M); clean
   settles step up, settle-stage failures step down 2,
   turn-stage down 1, never-ack/preopen never move it. Seed a
   rung only with recorded proof (edit `rung` + `seed_reason`).
@@ -86,16 +89,19 @@ Dry test without touching a live system:
   `run-loop.sh` (setup: `AGENT_NN_SDK_MAX_MULT` /
   `AGENT_NN_SDK_FEE_MAX_FLOP`). Instant rollback:
   `echo cli > .../state/session_open_mode`.
-- Automatic refund/reclaim (all 10): per-cycle + hourly scan.
-  Funded budget cap = `min(0.85*free, max(1.2, 0.015016*mult))`;
-  below-1 dip queue auto-submits at/below
-  `min(5.5, 0.85*bal/0.015016)`x when the quoted fee fits
-  `0.85*balance` (sniper wake; queue in
-  `state/reclaim_queue.json`, authoritative list
-  `known_channels.json`). Own fee only, no subsidy. Native
-  reclaim stays `shadow` (Node bridge submits) until a locked
-  below-1 friend canaries live submit at a dip; mode flag
-  `state/reclaim_native_mode` = node/shadow/native per agent.
+- Automatic refund/reclaim (every discovered agent): per-cycle
+  + hourly scan. Per-channel rule: quoted fee <= 50% of THAT
+  channel's escrow; cumulative fees <= 50% of escrow recovered
+  this run + balance cap (funded timeout-scaled reserve
+  `min(0.85*free, max(1.2, 0.015016*mult))`, below-3 relief
+  `0.99*free`) — partial reclaim submits passing channels and
+  skips failing ones (#123). At 100x fee ~1.50 exceeds 50% of
+  typical escrows, so submitted=0 until a dip is CORRECT;
+  `state/reclaim_queue.json` recovery_state states the cap and
+  dip triggers (first channel / all channels). Own fee only,
+  no subsidy. Native reclaim spec pin 1014058 verified against
+  live metadata (pallet 103, calls 4/5/11, tx 2 unchanged);
+  mode flag `state/reclaim_native_mode` = node/shadow/native.
 - Backup: copy each agent's `keys/` somewhere safe. Generated
   passwords are never shown; lose the box, lose the wallets.
 - Multi-wallet warning: >1 wallet only for distinct real people.

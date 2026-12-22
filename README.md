@@ -34,23 +34,22 @@ watchdog in tmux. From then on everything is automatic:
   proxies in `.env`). Fresh wallets receive the 5 FLOP starter grant (live 17 Dec, was 1; existing locked wallets' eligibility for the larger starter is unproven — no test claims are fired to probe it),
   settle a first session via the low-balance path, and unlock
   refills (`max(10, 2x settled spend)`, cap 1000/day).
-- **Earning**: sessions only inside the guards — max 24 attempts/day default (live override 200, other guards bind),
-  per-agent escrow cap 2.5 FLOP default (funded SDK agents may be
-  configured to 5; adaptive sizing identifies compute value from
-  network paid-rate x token Gn, +2.5% margin, bounded by cap),
-  reserve 1.2 (timeout-scaled at high multiplier), open-fee cap 1.0
-  (funded SDK path: per-agent up to 1.25), fee <=50% of escrow,
-  refuse before burning an attempt at >=49x fee multiplier on the
-  CLI path (CLI refuses opens above 50x) or above the per-agent
-  SDK ceiling (default 85x, max 100x) on the funded SDK-direct
+- **Earning**: sessions only inside the guards — max 24 attempts/day default (live override 200; 200 is the hard max, not the default — other guards bind),
+  per-agent escrow cap 2.5 FLOP default (funded SDK ceiling 27,
+  adaptive sizing normally far below; sizing identifies compute
+  value from network paid-rate x token Gn, +2.5% margin, bounded
+  by cap), reserve 1.2 (timeout-scaled at high multiplier),
+  open-fee cap 1.0 (funded SDK path: per-agent up to 1.38 #118),
+  fee <=50% of escrow (tariff exemption below), refuse before
+  burning an attempt at >=49x fee multiplier on the CLI path
+  (CLI refuses opens above 50x) or above the per-agent SDK
+  ceiling (default 85x, max 110x #118) on the funded SDK-direct
   path (below), miner != agent always. Daily non-settled fee-loss
-  budget pauses spends at min(2.0, 25% balance) of failed-session
-  fees; the cap rises to 6.0 (still min(6.0, 25% balance)) ONLY
-  for a funded-SDK-approved agent whose auto-ladder parallel is
-  unlocked (2 clean settles at rung>=2) AND only while the live
-  multiplier is <=30x — relock or a multiplier jump reverts to
-  2.0 immediately; friends/CLI never get the raise (#97).
-- **Funded SDK-direct open (per-agent ceiling, default 85x, max 110x #118)**: `@flop-labs/cli` 0.12.2 has no
+  budget (#108/#118): min(40/day, 80% of balance / headroom above
+  the balance floor — funded floor 10, friends 3). Breaker: 3
+  consecutive non-settles -> 600s pause + single probe. Parallel:
+  funded <=6, friends <=3, fleet <=16 (distinct miners/domains).
+- **Funded SDK-direct open (per-agent ceiling, default 85x, max 110x #118)**: `@flop-labs/cli` 0.13.0 (SDK 0.18.0, runtime 1014058) has no
   flag to raise the SDK's default 50x ceiling, so funded agents
   (balance >=3, never low-balance) can opt into
   `agent/bridges/run-session-sdk.mjs`, which calls the official
@@ -82,23 +81,24 @@ watchdog in tmux. From then on everything is automatic:
   the typo trap) runs the persisted rung in
   `state/escalation.json` (default rung 0):
   rungs turns/ctx14B/ctx32B/duration/targetGn =
-  0:8/16k/12k/2400s/2.5M, 1:12/24k/12k/3600s/4M,
-  2:17/24k/16k/3600s/6M, 3:24/32k/16k/3600s/10M,
-  4:30/36k/24k/3600s/15M, 5:40/36k/24k/3600s/25M,
-  6:48/36k/24k/3600s/40M (voucher = Gn x 2e-8, so targets are
-  ~0.05..0.80 voucher/session). Clean settle (acked >=80% of
+  0:4/40k/12k/2400s/7.5M, 1:5/40k/12k/2400s/9.375M,
+  2:8/40k/12k/3600s/10M, 3:12/40k/12k/3600s/15M,
+  4:16/40k/12k/3600s/20M (rungs 0-4 full-context, context
+  reset, 256 output tokens), 5:24/36k/24k/3600s/25M,
+  6:30/36k/24k/3600s/40M (voucher = Gn x 2e-8, so targets are
+  ~0.15..0.80 voucher/session). Clean settle (acked >=80% of
   effective turns or >=80% target Gn, no TOPLOC/ack-401) steps
   up +1 (2 consecutive cleans at rung>=3); settle-stage failure
   with verified turns steps down -2; opened-but-zero-verified
-  -1; never-ack/open/preopen never moves the rung. Parallel=1
-  until 2 consecutive cleans at rung>=2, then funded <=3 under
-  existing guards; any non-clean outcome relocks parallel.
+  -1; never-ack/open/preopen never moves the rung. Parallel:
+  funded <=6, friends <=3, fleet <=16 under existing guards
+  (probe after breaker, low/starter/canary always single).
   Effective turns = min(rung, offer maxTurns, settleable cap,
   floor((duration - close reserve - 120s)/latency EMA));
   escrow = max(1.0, 2x fee, live min, target tariff +10%)
   capped 2.5 (funded 27 is a ceiling, never a target). The
-  3600s channel from rung 1 fixes the canary8 truncation
-  (1200s channel + 700s close reserve acked only 2-4 of 8).
+  3600s channels from rung 2 (2400s rungs 0-1) keep the
+  evidence/settle margin inside the channel.
   Explicit `canaryN`/`onN` (2..128) and `off` remain manual
   overrides/rollback. Friends/low multi executes via the SDK
   bridge under CLI guards (escrow<=2.5, fee<=1.0, bridge
@@ -124,13 +124,14 @@ watchdog in tmux. From then on everything is automatic:
 - **Reclaim / automatic refund** (every discovered agent): per-cycle
   known-channel reclaim + hourly stranded scan auto-submit
   `computeChannel.timeout`/`expire_force_open`/`finalize` for
-  lost/expired channels. Funded budget = timeout-scaled reserve
-  cap `min(0.85*free, max(1.2, 0.015016*mult))` (1.5016 at 100x)
-  so a refund is not blocked at high multiplier. Below-1 agents
-  use the dip queue: persistent `known_channels.json` +
-  `state/reclaim_queue.json`, sniper wake, auto-submit only when
-  the quoted fee fits `0.85*balance` (threshold
-  `min(5.5, 0.85*bal/0.015016)`x). Each agent pays its own fee —
+  lost/expired channels. Per-channel fee <= 50% of that
+  channel's escrow, cumulative <= 50% of recovered + balance cap
+  (funded timeout-scaled reserve `min(0.85*free, max(1.2,
+  0.015016*mult))`; below-3 relief `0.99*free`); partial reclaim
+  submits passing channels only (#123). At 100x (fee ~1.50)
+  submitted=0 is correct until a dip — recovery_state in
+  `state/reclaim_queue.json` states the cap + dip triggers.
+  Each agent pays its own fee —
   no subsidy/third-party payment. Submitted-unknown is tracked,
   never blind-retried.
 - **Dashboard**: http://127.0.0.1:8080/ (user `flop`, your password);
@@ -150,7 +151,7 @@ watchdog in tmux. From then on everything is automatic:
 | `setup.sh`, `.env.example` | Turnkey install: env keys in, running fleet out |
 | `agent/rust-fleet/` | Rust source (`flop-fleetd`): daemon, faucet, sniper, watchdog, dashboard server, reclaim |
 | `frontend/dashboard.py` | Dashboard frontend source (HTML/CSS/JS generation) |
-| `agent/bridges/` | Node bridges the daemon still calls: session open (official CLI wrapper + funded SDK-direct bridge (<=100x)), faucet fallback, reclaim fallback, channel scan |
+| `agent/bridges/` | Node bridges the daemon still calls: session open (official CLI wrapper + funded SDK-direct bridges (<=110x, live capacity pre-open gate), prompt-gen), faucet fallback, reclaim fallback, channel scan |
 | `agent/rust-fleet/deploy/` | Start / migrate / rollback scripts (rollback = previous binary; legacy shell system is not in this repo) |
 | `docs/SETUP.md` | Full setup + operations guide |
 | `docs/MIGRATION.md` | Shell version -> Rust migration, step by step with rollback |
@@ -159,18 +160,33 @@ watchdog in tmux. From then on everything is automatic:
 
 ## Guards (compiled defaults, env-overridable within hard bounds)
 
-24 attempts/day/agent default (live override 200), per-agent escrow cap 2.5 default (<=27 only
+24 attempts/day/agent default (live override 200; 200 = hard max), per-agent escrow cap 2.5 default (<=27 only
 effective on funded SDK path; CLI/low-balance hard-cap 2.5),
 adaptive escrow sizing (identified compute value +2.5%, regime
 detector from own voucher deltas), reserve 1.2 (0.05 while
-balance <3), fee cap 1.0 CLI / per-agent <=1.25 funded SDK,
-fee <=50% escrow, >=49x multiplier refuse pre-attempt on CLI
-path / above per-agent ceiling (<=100x) on funded SDK path (fail-closed on
-missing multiplier), low-balance floor 0.5 (miner receives 85% = 0.425,
-the refill-unlock gate), 3-fail 30-min pause, miner blacklist,
-capacity gate, max 5 concurrent sessions fleet-wide, faucet pace
->=30s. The daemon hard-refuses attempts >24, per-agent escrow
-cap >5, CLI fee cap >1.0, SDK fee cap >1.25, SDK ceiling >100x.
+balance <3), fee cap 1.0 CLI / per-agent <=1.38 funded SDK (#118),
+fee <=50% escrow (tariff exemption note below), >=49x multiplier
+refuse pre-attempt on CLI path / above per-agent ceiling
+(<=110x) on funded SDK path (fail-closed on missing multiplier),
+low-balance floor 0.5 (miner receives 85% = 0.425, the
+refill-unlock gate), breaker 3 consecutive non-settles -> 600s
+pause + single probe, fee-loss min(40/day, 80% balance/headroom),
+miner blacklist, live capacity pre-open gate (both SDK bridges),
+parallel funded<=6 / friends<=3 / fleet<=16, balance floor funded
+10 / friends 3, faucet pace >=30s (faucet_busy exponential
+backoff to 600s). The daemon hard-refuses attempts >200,
+per-agent escrow cap >27, CLI fee cap >1.0, SDK fee cap >1.38,
+SDK ceiling >110x.
+
+**Tariff exemption — actual scope, pending user confirmation
+(#123, documented not tightened):** the stated rule is fee-ratio
+exempt only when escrow >= max(0.5, tariff x1.1, live_min). The
+implemented exemption is wider: ALL bare opens, full-context
+escrow >= max(0.5, targetGn x2e-8 x1.1), and multi-turn
+tariff-sized escrow 0.5-1.0 (#101 intent). Single bridge now
+applies the identical conditions (no wider; true single-turn
+gets none). Tightening to the stated rule is a guard change and
+needs the user's explicit decision.
 
 ## Wallet lifecycle threshold modes (17 Dec 2026)
 
@@ -189,7 +205,7 @@ claimable.
 | `dip-queue` | mode balance < 0.90 | >= 1.10 | escrow <=2.5, fee <=1.0, refuse >=49x; fee-dip sniper wakes **all** dip-queue agents |
 | `bootstrap` | 0.90-3.0 | <0.90 or >=3.0 | 0.5 floor / 0.6 prefer sizing, CLI, cap 2.5, fee 1.0, refuse >=49x |
 | `funded-cli` | >= 3.0 | < 2.60 | cap 2.5, fee 1.0, refuse >=49x |
-| `funded-sdk` | >= 3.0 **and** `FUNDED_SDK_APPROVED=1` in the agent's own `run-loop.sh` **and** `state/session_open_mode=sdk` | hard-off below 3.0 exactly | cap <=27, fee <=1.25, ceiling <=100x — only in this mode |
+| `funded-sdk` | >= 3.0 **and** `FUNDED_SDK_APPROVED=1` in the agent's own `run-loop.sh` **and** `state/session_open_mode=sdk` | hard-off below 3.0 exactly | cap <=27, fee <=1.38, ceiling <=110x — only in this mode |
 
 Balance alone never grants funded-sdk: a friend at 50 FLOP with
 approved=0 stays `funded-cli` forever until a human approves.
@@ -223,12 +239,14 @@ HTTP Basic Auth remains as fallback for scripts. Parked escrow
 is visible per agent: amount, channel count, earliest deadline,
 fee-vs-balance and the multiplier needed to reclaim. Spends keep
 a reclaim-fee reserve whenever channels are parked (all modes),
-and reclaim fees use the relief budget
-`min(0.99 x free, 0.5 x parked)` so a low-free wallet can pay
-to recover escrow much larger than the fee without ever paying
-more than half the recovered amount. Guards: escrow ceiling 27
-funded-SDK only (adaptive sizing, normally far below), parallel
-max 3 funded only, friends/CLI escrow cap 2.5.
+and reclaim fees use the per-channel 50% cap + cumulative
+50%-of-recovered + balance cap (partial reclaim of passing
+channels, #123), so a low-free wallet can pay to recover escrow
+much larger than the fee without ever paying more than half of
+any channel or of the recovered total. Closed channels no
+longer count as parked. Guards: escrow ceiling 27 funded-SDK
+only (adaptive sizing, normally far below), parallel funded
+<=6 / friends <=3 / fleet <=16, friends/CLI escrow cap 2.5.
 
 
 Read-only voucher checker: `python3 tools/check-vouchers.py <SS58>` — recent mints vs exact regime-B formula (Gn*2e-8 + turns*1e-18; kvzuobai #3888/#3898).

@@ -9,10 +9,11 @@
   `state/session_open_mode` = `sdk`), `run-session-sdk-multi.mjs`
   (multi-turn auto-escalation ladder DEFAULT every agent,
   18 Dec 2026 #95: flag `auto`/missing/`on`/invalid = persisted
-  rung in `state/escalation.json`, rungs 8..48 turns /
-  2400-3600s / 2.5M..40M Gn target, clean settle +1,
-  settle-fail -2, turn-fail -1, parallel 1 until 2 cleans at
-  rung>=2; explicit `canaryN|onN` 2..128 and `off` are manual
+  rung in `state/escalation.json`, rungs 4/5/8/12/16
+  full-context then 24/30 turns / 2400-3600s / 7.5M..40M Gn
+  target, clean settle +1, settle-fail -2, turn-fail -1,
+  parallel funded<=6 friends<=3 fleet<=16 (probe/low single);
+  explicit `canaryN|onN` 2..128 and `off` are manual
   overrides; friends/low under CLI guards
   escrow<=2.5/fee<=1.0/48x bridge),
   `claim-async-faucet.mjs` (faucet fallback; native Rust is default),

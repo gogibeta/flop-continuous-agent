@@ -92,7 +92,20 @@ const escrowFlop = Number(env.MAX_FLOP);
 if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
   fail(`escrow ${env.MAX_FLOP} outside 0.5-${escrowCap} (cap <= 27 hard guard, funded SDK only)`);
 }
-if (feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
+// Tariff-escrow exemption parity with multi bridge (#123, same
+// conditions, no wider): bare (multi-only shape; single rejects
+// via=bare above), full-context escrow >= max(0.5, targetGn
+// tariff x1.1), or multi-turn tariff-sized escrow 0.5-1.0.
+// A true single-turn session (turns=1, no context reset) gets NO
+// exemption — exactly as multi would judge that shape. Wider
+//-than-stated-rule scope is documented pending user confirmation
+// (README/MISTAKES #123), not tightened here (guard change).
+const turnsEnv = Number(env.TURNS || '1');
+const targetGnEnv = Number(env.TARGET_GN || '0');
+const tariffExempt = via === 'bare'
+  || (env.CONTEXT_RESET === '1' && escrowFlop >= Math.max(0.5, targetGnEnv * 2e-8 * 1.1))
+  || (env.CONTEXT_RESET !== '1' && turnsEnv >= 2 && escrowFlop >= 0.5 && escrowFlop <= 1.0);
+if (!tariffExempt && feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
 
 
 // RPC 429 failover (17 Dec live: GetBlock RPS 429 killed 8/11
@@ -149,15 +162,17 @@ const password = env.FLOP_SESSION_PW;
 if (!password) fail('keystore password environment variable is unset: FLOP_SESSION_PW');
 
 const nm = env.FLOP_CLI_NODE_MODULES || path.join(BASE, 'cli', 'node_modules');
-let sdk, Keyring, cryptoWaitReady;
+let sdk, Keyring, cryptoWaitReady, readMinerCapacityState, minerCapacity;
 try {
   sdk = await import(path.join(nm, '@flop-labs', 'sdk', 'dist', 'index.js'));
+  ({ readMinerCapacityState, minerCapacity } = await import(path.join(nm, '@flop-labs', 'sdk', 'dist', 'compute-channel', 'capacity-reservation.js'))); // #122/#123
   ({ Keyring } = await import(path.join(nm, '@polkadot', 'keyring', 'index.js')));
   ({ cryptoWaitReady } = await import(path.join(nm, '@polkadot', 'util-crypto', 'index.js')));
 } catch (e) {
   fail(`SDK import failed from ${nm}: ${e.message}`);
 }
 if (typeof sdk.runDirectSession !== 'function') fail('SDK runDirectSession not exported (need @flop-labs/sdk 0.18.0)');
+if (typeof readMinerCapacityState !== 'function' || typeof minerCapacity !== 'function') fail('RUNTIME_INCOMPATIBLE: SDK capacity-reservation exports missing (need 0.18.0)', 75);
 // Runtime 1014058 (live by 22 Dec) is only admitted by CLI 0.13.0 /
 // SDK 0.18.0; older SDK refuses/misreads it. Pin-check pre-open
 // (exit 75, proven no tx) instead of discovering mid-session.
@@ -225,6 +240,26 @@ try {
     fail(`direct session open refused: chain fee multiplier ${shown.toFixed(2)}x exceeds ceiling ${sdkMaxMult}x`, 75);
   }
   console.error(`sdk bridge: chain fee multiplier ${(Number(multRaw) / 1e18).toFixed(2)}x within ${sdkMaxMult}x ceiling; opening via=${via} escrow=${env.MAX_FLOP}`);
+  // #123 live capacity pre-open gate (parity with multi #122):
+  // MinerCapacityFullyReserved burned fee+escrow when reservations
+  // filled between daemon scan and open. SDK read at finalized
+  // head, fail pre-open exit 75 (attempt refunded, zero burn).
+  // SDK 0.18.0 runDirectSession internal routing verified in
+  // dist/compute-channel/direct-session.js: /session/info is
+  // routed by opened.enclaveKey (rt.info(channelId, key,
+  // opened.enclaveKey)) and enclave/miner/model are verified —
+  // no info-routing fix needed on the single path.
+  try {
+    const capState = await retry429(() => readMinerCapacityState(client.api, miner), 'capacityState');
+    if (capState) {
+      const capFit = minerCapacity(capState);
+      console.error(`sdk bridge: capacity123 cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate} fits=${capFit.fits}${capFit.reason ? ' reason=' + capFit.reason : ''}`);
+      if (!capFit.fits) fail(`capacity pre-open: miner capacity ${capFit.reason || 'does not fit'} cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate}; no channel submitted`, 75);
+    }
+  } catch (e) {
+    if (String(e.message).includes('capacity pre-open')) throw e;
+    fail(`capacity pre-open: capacity state unreadable (${String(e?.message || e).slice(0, 160)}); refusing, no channel submitted`, 75);
+  }
 
   const result = await sdk.runDirectSession({
     api: client.api,

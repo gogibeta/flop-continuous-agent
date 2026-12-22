@@ -116,13 +116,27 @@ pub struct ModeResolution {
     pub reason: String,
 }
 
+/// A known_channels entry still parks escrow unless chain state
+/// proved it closed (#123: closed entries overstated parked /
+/// locked totals on dashboard + mode balance until the next
+/// reclaim scan dropped them). Missing/unknown state = parked
+/// (fail-safe: never hide possibly-locked escrow).
+pub fn is_parked(e: &Value) -> bool {
+    !matches!(
+        e.get("channel_state").and_then(|v| v.as_str()),
+        Some(s) if s.eq_ignore_ascii_case("closed")
+    )
+}
+
 /// Sum known locked escrow from known_channels.json entries.
 /// Returns (known_total, has_unknown_amount). An empty list is a
 /// known zero. Entries may carry escrowFlop / escrow_flop / escrow.
+/// Closed entries are excluded (is_parked); known_channels()
+/// itself is NOT filtered (reclaim scan still sees/drops them).
 pub fn locked_escrow(channels: &[Value]) -> (f64, bool) {
     let mut total = 0.0;
     let mut unknown = false;
-    for e in channels {
+    for e in channels.iter().filter(|e| is_parked(e)) {
         let amt = ["escrowFlop", "escrow_flop", "escrow", "locked_flop"]
             .iter()
             .find_map(|k| e.get(k).and_then(crate::util::json_f64));
@@ -354,5 +368,18 @@ mod tests {
         assert_eq!(t, 0.8);
         assert!(u);
         assert_eq!(locked_escrow(&[]), (0.0, false));
+        // #123: closed entries do not park escrow (dashboard/mode
+        // overstatement); open/unknown/missing state still counts.
+        let (t, u) = locked_escrow(&[
+            json!({"id":"0xa","escrowFlop":1.6,"channel_state":"closed"}),
+            json!({"id":"0xb","escrowFlop":0.5,"channel_state":"open"}),
+            json!({"id":"0xc","escrowFlop":0.25}),
+            json!({"id":"0xd","channel_state":"Closed"}),
+        ]);
+        assert_eq!(t, 0.75);
+        assert!(!u, "closed unknown-amount must not freeze downgrades");
+        assert!(!is_parked(&json!({"channel_state":"closed"})));
+        assert!(is_parked(&json!({"channel_state":"settling"})));
+        assert!(is_parked(&json!({})));
     }
 }

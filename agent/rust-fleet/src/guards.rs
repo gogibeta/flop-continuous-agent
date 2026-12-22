@@ -71,7 +71,7 @@ pub fn miner_model_two_strikes(e: Option<&MinerOutcome>, now: i64) -> bool {
 /// Ceiling gate, FAIL-CLOSED (15 Dec 2026 race fix): a missing/stale
 /// multiplier refuses pre-attempt instead of proceeding blind into a
 /// CLI/SDK ceiling refusal that burns a counted attempt. CLI path
-/// (default, all low-balance agents): refuse at >=49x (CLI 0.12.2 has
+/// (default, all low-balance agents): refuse at >=49x (CLI 0.13.0 has
 /// no override for the SDK 50x default). SDK-direct path (funded
 /// agents only, state/session_open_mode=sdk): refuse above the user
 /// per-agent cap (default 85x; live funded agent-01/06 110x, user
@@ -461,7 +461,7 @@ pub const PENDING_ACK_STALE_SECS: i64 = 15 * 60;
 pub fn is_never_ack_error(error_class: &str) -> bool {
     matches!(error_class, "ack_timeout" | "force_open_expired")
 }
-/// Slow-reply blacklist exemption (17 Dec, SDK 0.17.2 text turn up to
+/// Slow-reply blacklist exemption (17 Dec, SDK 0.18.0 text turn up to
 /// 255s): a miner that engaged for >60s is not counted as a blacklist/
 /// demotion failure for slowness alone. Never-ack still counts (and
 /// cools 6h); fast failures still count. Regime breaker unchanged.
@@ -588,7 +588,7 @@ pub fn high_mult_spacing_wait(mult: Option<f64>, last_counted_at: i64, now: i64)
         _ => None,
     }
 }
-/// Daily non-settled fee-loss budget: pause spends once today's
+/// Daily non-settled fee-loss budget (#108/#118: cap 40/day, 80% of balance/headroom above floor): pause spends once today's
 /// summed fees of non-settled counted attempts reach the budget.
 /// Settled attempts' fees do not count (they bought vouchers).
 /// Unknown balance: budget unknown, the balance gate refuses

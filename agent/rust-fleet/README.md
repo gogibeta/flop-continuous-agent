@@ -12,7 +12,7 @@ Rust sessions only — shell-mode watchdog would revive shell daemons
 against Rust flocks, never run it against the Rust fleet), plus
 tailscaled = 5 tmux. Binary + `start-rust.sh` / `migrate-to-rust.sh` /
 `rollback-to-shell.sh` in `/opt/flop-rust/` on the box. Guards unchanged
-(24/day, per-agent cap 2.5 default / 5 funded SDK, adaptive sizing, reserve 1.2/0.05, fee 1.0, ratio 50%, 49x ceiling,
+(24/day default, live override 200 hard max, per-agent cap 2.5 default / 27 ceiling funded SDK, adaptive sizing, reserve 1.2/0.05, fee 1.0 CLI / <=1.38 funded SDK, ratio 50% + tariff exemption, 49x CLI / <=110x funded SDK ceiling, breaker 3/600s, parallel funded<=6 friends<=3 fleet<=16, CLI 0.13.0/SDK 0.18.0/runtime 1014058,
 low 0.5/0.6 + #58). Settle proof pending: migration happened at fee
 ~92x, all cycles correctly refused with zero attempts burned; first
 settled session under Rust still to be observed when fee <49x.
@@ -98,11 +98,11 @@ shell and Rust can read each other's state during A/B.
 
 ## Architecture
 
-- `src/guards.rs` — pure guard math: 24 attempts/day, per-agent escrow cap, adaptive sizing,
-  reserve 1.2 timeout-scaled (effective 0.05 while balance <3), fee gate 1.0 CLI / per-agent ≤1.25 funded SDK, fee ≤50%
-  escrow, ≥49x ceiling refuse pre-attempt, funded target
+- `src/guards.rs` — pure guard math: 24 attempts/day default (live 200, hard max 200), per-agent escrow cap, adaptive sizing,
+  reserve 1.2 timeout-scaled (effective 0.05 while balance <3), fee gate 1.0 CLI / per-agent ≤1.38 funded SDK, fee ≤50%
+  escrow (+ tariff exemption), ≥49x CLI / ≤110x funded SDK ceiling refuse pre-attempt, funded target
   `min(cap, balance−fee−reserve)`, low floor 0.5/prefer 0.6/#58 variable
-  escrow, 3-fail 30-min pause, blacklist ≥3 fails/0 settled/<24h,
+  escrow, breaker 3 fails/600s + probe, fee-loss min(40/day, 80%), blacklist ≥3 fails/0 settled/<24h,
   capacity ≥6000 G_n/s fail-open, probe validation, prompt pool.
 - `src/fee.rs` — live fee (live-pick → MintFleet multiplier, 0.0118×mult
   ×1.02, stale fails closed), fresh recheck ≤60s, multiplier ≤90s,
@@ -173,12 +173,12 @@ Status: **R** = implemented in Rust, **B** = bridged to existing Node/shell,
 
 | Shell feature | Status | Notes |
 |---|---|---|
-| Guards (24/day, per-agent cap 2.5 default / 5 funded SDK, adaptive sizing, reserve, fee, ratio, 49x ceiling) | R | exact values, unit-tested |
+| Guards (24/day default live 200, cap 2.5 default / 27 funded SDK, adaptive sizing, reserve, fee 1.0/1.38, ratio, 49x/110x ceilings, breaker 3/600s) | R | exact values, unit-tested |
 | Funded partial-affordability target (#56) | R | min(cap, bal−fee−reserve) |
 | Low-balance floor/prefer + #58 variable escrow, no 0.25 cap | R | rebased 07:35 UTC master |
 | Attempt counting pre-wrapper, UTC rollover | R | same state files |
 | Proven-outcome classification, preopen classes | R | settle proof window, voucher/refill delta |
-| 3-fail pause, blacklist, cooldowns (120/45/10m) | R | |
+| Breaker 3 fails/600s + probe, blacklist, cooldowns | R | |
 | Live fee + fresh recheck + multiplier | R | shared cache instead of per-agent files |
 | Mailbox 300 offers, merge/sort/gates | R | flopmesh offers+miners + catalog miners endpoint discovery, onChainFacts, master sorts/top-30, cheapest.json shape |
 | Catalog 14B pick path | R/B | pick+fallbacks fetch/parse, ≤5 choices/≤3 gated, mailbox-presence, gate/probe/hash/live-offer, via offer bridge |
@@ -405,7 +405,7 @@ shell rollback unchanged.
 
 ## Funded SDK-direct session open, 85x (15 Dec 2026)
 
-`@flop-labs/cli` 0.12.2 calls SDK `runDirectSession` without
+`@flop-labs/cli` 0.13.0 (SDK 0.18.0, runtime 1014058) calls SDK `runDirectSession` without
 `maxFeeMultiplierRaw`, so the SDK default 50x ceiling refuses opens
 above 50x with no CLI override. Funded agents (balance >=3, never
 low-balance/below-2) can instead use `run-session-sdk.mjs`, which

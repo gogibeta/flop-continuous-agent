@@ -364,7 +364,7 @@ fn self_test(cfg: &FleetConfig) -> i32 {
         reclaim_native::SPEC_VERSION
     );
     println!(
-        "  opt17dec: cli=0.12.2 sdk=0.17.2 runtime={} text_turn=255s wrapper={}s ip_budget={}/day range={}/day cooldown={}s never_ack_cool={}m pending_ack_stale={}s force<={}x starter=5",
+        "  opt22dec: cli=0.13.0 sdk=0.18.0 runtime={} text_turn=255s wrapper={}s ip_budget={}/day range={}/day cooldown={}s never_ack_cool={}m pending_ack_stale={}s force<={}x starter=5",
         reclaim_native::SPEC_VERSION, g.wrapper_timeout_secs,
         faucet::IP_GRANTS_PER_DAY, faucet::IP_RANGE_GRANTS_PER_DAY,
         faucet::IP_GRANT_COOLDOWN_SECS, guards::NEVER_ACK_COOLDOWN_MINS,
@@ -383,11 +383,11 @@ fn self_test(cfg: &FleetConfig) -> i32 {
     assert_eq!(balance_mode::resolve(Some(balance_mode::BalanceMode::FundedSdk), Some(2.999999), 0.0, false, true, true).mode, balance_mode::BalanceMode::Bootstrap, "sdk hard-off below 3.0");
     assert_eq!(balance_mode::resolve(Some(balance_mode::BalanceMode::DipQueue), Some(1.10), 0.0, false, false, false).mode, balance_mode::BalanceMode::Bootstrap);
     println!("  lifecycle17dec: dip-queue <0.90 enter / >=1.10 exit, bootstrap 0.90-3.0, funded-cli >=3.0 exit <2.60, funded-sdk >=3.0+approved(own run-loop)+session sdk hard-off <3.0; caps sdk-only escrow<=27 ceiling (adaptive sizing) fee<=1.38 ceil<=110x #118 else 2.5/1.0/49x; sniper wakes all dip-queue; starter onboarding bootstrap-sized until first settle; stuck wallets kept (no replacement)");
-    println!("  escalation18dec: auto ladder rungs 0:4t/full40k/2400s/7.5MGn 1:5t/full40k/2400s/9.375M 2:17t/24k/3600s/10M 3:24t/32k/3600s/15M 4:30t/36k/3600s/25M 5:40t/36k/3600s/32M 6:48t/36k/3600s/40M; full-context tariff escrow ratio-exempt user-approved; clean +1 settle-fail -2 turn-fail -1; parallel1 until 2 cleans rung>=2");
+    println!("  escalation: auto ladder rungs 0:4t/full40k/2400s/7.5MGn 1:5t/full40k/2400s/9.375M 2:8t/full40k/3600s/10M 3:12t/full40k/3600s/15M 4:16t/full40k/3600s/20M 5:24t/36k/3600s/25M 6:30t/36k/3600s/40M; full-context tariff escrow ratio-exempt (see README tariff note); clean +1 settle-fail -2 turn-fail -1; parallel funded<=6 friends<=3 fleet<=16");
     assert_eq!(escalation::parse_flag("garbage"), escalation::FlagMode::Auto);
     assert_eq!(escalation::turns_eff(8, 1024, None, 1200, 103.0), 3, "old canary truncation reproduced");
     assert_eq!(escalation::turns_eff(12, 1024, None, 3600, 103.0), 12);
-    println!("  max108/#118: cap110x funded fee<=1.38 (above skip zero-burn), high-mult budget 200/day spacing 0, fee-loss funded max(min(40,80% bal),ledger+80%(bal-10)) cap40/day friends min(40,80% bal), breaker 6/600s, parallel funded<=6 friends<=3, rung floor funded2/friends1, balance floor funded10/friends3");
+    println!("  max108/#118: cap110x funded fee<=1.38 (above skip zero-burn), high-mult budget 200/day spacing 0, fee-loss funded max(min(40,80% bal),ledger+80%(bal-10)) cap40/day friends min(40,80% bal), breaker 3/600s, parallel funded<=6 friends<=3, rung floor funded2/friends1, balance floor funded10/friends3");
     println!("  guard math spot checks: ok");
     println!("  reliability98: composite mailbox score settled/(settled+timeout+voided+force-expired+0.25*offer-open-failed) ranks all sorts, recent-paid<30m tier in ladder sort, fraud-upheld hard gate, fleet-shared miner outcomes + 2h turn/settle hard-fail cooldown, reserve covers up to 3 parked reclaims at 125x clamp");
     println!("self-test {}", if ok { "PASS" } else { "FAIL" });

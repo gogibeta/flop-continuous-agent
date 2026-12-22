@@ -13,10 +13,14 @@
 //!
 //! Chain facts pinned from live metadata 14 Dec 2026 (Phase 3
 //! prototype, byte-parity vs @polkadot/api, 5 vectors): pallet
-//! ComputeChannel=103, spec 1014057 (pin updated 16 Dec 2026: live
-//! state_getRuntimeVersion specVersion=1014057, transactionVersion=2
-//! unchanged, genesis unchanged; shadow constructions re-prove the
-//! extrinsic/storage layout before any native submit canary), tx_version 2, genesis below,
+//! ComputeChannel=103, spec 1014058 (pin updated 22 Dec 2026 #123:
+//! live chain metadata via @polkadot/api on wowo — spec 1014058,
+//! tx 2, genesis unchanged, ComputeChannel pallet 103, calls
+//! finalize=4/timeout=5/expire_force_open=11, signed extensions
+//! CheckNonZeroSender..CheckMetadataHash unchanged; SDK 0.18.0
+//! runtime-compatibility.js: "1014058 ... existing call encodings
+//! and transaction version 2 are unchanged. Signed extension
+//! layout and transaction version 2 are unchanged"), tx_version 2, genesis below,
 //! signed extensions CheckNonZeroSender..CheckMetadataHash(mode
 //! Disabled), mortal era period 512 anchored at finalized head, tip 0,
 //! nonce = system_accountNextIndex (Node bridge defaults, matched).
@@ -69,7 +73,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const SPEC_VERSION: u32 = 1014057;
+pub const SPEC_VERSION: u32 = 1014058;
 pub const TX_VERSION: u32 = 2;
 pub const GENESIS_HEX: &str =
     "918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
@@ -621,6 +625,97 @@ pub fn budget_ok_parked(
             fees_spent + fee_flop <= budget_cap_parked(free, mult, parked)
         }
         _ => false,
+    }
+}
+
+/// Partial-reclaim budget (#123): the old cumulative rule
+/// fees_spent+fee <= 0.5*THIS channel's escrow blocked a second
+/// channel that itself passed the per-channel 50% cap (fee 0.4 +
+/// fee 0.4 vs cap 0.5 on escrow 1.0 each) — all-or-nothing per
+/// run beyond the cap's intent. Correct rule, same 50% economics:
+/// (a) per-channel fee <= 50% of THIS escrow (never net-negative
+/// on a channel), (b) cumulative fees <= 50% of escrow recovered
+/// so far this run + this channel, (c) cumulative fees <= balance
+/// cap (funded timeout-scaled reserve; below-3 relief 0.99*free).
+/// Channels failing (a) are skipped; passing channels still submit.
+pub fn budget_ok_partial(
+    fees_spent: f64,
+    fee_flop: f64,
+    free_flop: Option<f64>,
+    mult: Option<f64>,
+    escrow_flop: f64,
+    recovered_escrow: f64,
+) -> bool {
+    let Some(free) = free_flop.filter(|f| f.is_finite() && *f >= 0.0) else {
+        return false;
+    };
+    if !(fee_flop > 0.0 && fee_flop.is_finite() && escrow_flop > 0.0 && escrow_flop.is_finite()) {
+        return false;
+    }
+    if fee_flop > 0.5 * escrow_flop {
+        return false; // per-channel cap: never pay >50% of this escrow
+    }
+    let balance_cap = if free >= 3.0 {
+        budget_cap(free, mult)
+    } else {
+        0.99 * free
+    };
+    fees_spent + fee_flop <= balance_cap
+        && fees_spent + fee_flop <= 0.5 * (recovered_escrow.max(0.0) + escrow_flop)
+}
+
+/// Operator recovery-state text (#123): state the REAL blocker.
+/// The old text claimed "reclaim affordable ... auto-submit"
+/// whenever fee <= 0.99*free, while the per-channel 50% cap
+/// correctly blocked every submit (fee ~1.50 > 50% of each escrow
+/// at 100x) — submitted=0 looked like a stuck system. Cap itself
+/// is unchanged; only the explanation is fixed.
+pub fn recovery_state_text(
+    parked_count: usize,
+    parked_total: f64,
+    escrows: &[f64],
+    free: Option<f64>,
+    fee_est: Option<f64>,
+    mult: Option<f64>,
+    earliest_deadline_utc: Option<String>,
+) -> String {
+    if parked_count == 0 {
+        return "no parked escrow".to_string();
+    }
+    let (Some(b), Some(f)) = (free, fee_est) else {
+        return format!(
+            "parked {parked_total:.6} FLOP in {parked_count} channel(s); balance/fee unknown — waiting for fresh reads"
+        );
+    };
+    let known: Vec<f64> = escrows.iter().copied().filter(|e| *e > 0.0 && e.is_finite()).collect();
+    let deadline = earliest_deadline_utc
+        .map(|d| format!("; earliest channel deadline {d}"))
+        .unwrap_or_default();
+    if known.is_empty() {
+        return format!(
+            "parked {parked_total:.6} FLOP in {parked_count} channel(s); per-channel escrow unknown — reclaim scan enriches amounts before any submit{deadline}"
+        );
+    }
+    let largest = known.iter().copied().fold(0.0f64, f64::max);
+    let smallest = known.iter().copied().fold(f64::INFINITY, f64::min);
+    let cap_largest = 0.5 * largest;
+    // Dip triggers from fee coeff: fee(mult) ~= 0.015016*mult.
+    let dip_first = cap_largest / 0.015016;
+    let dip_all = (0.5 * smallest) / 0.015016;
+    let passing = known.iter().filter(|e| f <= 0.5 * **e).count();
+    let mult_s = mult.map(|m| format!("{m:.0}x")).unwrap_or_else(|| "unknown".into());
+    if passing > 0 && f <= 0.99 * b {
+        format!(
+            "reclaim affordable for {passing}/{parked_count} channel(s): fee_est {f:.6} <= 50% cap of passing escrow(s) (largest {largest:.6}, cap {cap_largest:.6}) at {mult_s}; auto-submit passing channels per cycle/hourly (partial reclaim; rest wait for dip <= {dip_all:.0}x){deadline}"
+        )
+    } else if passing == 0 {
+        format!(
+            "reclaim blocked by per-channel 50% cap (correct, not stuck): fee_est {f:.6} at {mult_s} > 50% of every parked escrow (largest {largest:.6}, cap {cap_largest:.6}; parked {parked_total:.6} in {parked_count} channel(s), free {b:.6}); submitted=0 expected until fee dip: first channel <= {dip_first:.0}x, all channels <= {dip_all:.0}x{deadline}"
+        )
+    } else {
+        format!(
+            "reclaim blocked: fee_est {f:.6} > free {b:.6} at {mult_s} ({passing}/{parked_count} channel(s) pass per-channel 50% cap, largest cap {cap_largest:.6}); needs balance/refill or dip (first <= {dip_first:.0}x, all <= {dip_all:.0}x){deadline}"
+        )
     }
 }
 /// Enrich a known_channels entry from the on-chain channel
@@ -1357,6 +1452,7 @@ pub fn run_reclaim_native(
     let mut new_reclaimed: Vec<Value> = Vec::new();
     let mut remove_unknown_ids: BTreeSet<String> = BTreeSet::new();
     let mut fees_spent = 0.0f64;
+    let mut recovered_escrow = 0.0f64; // #123 partial-reclaim aggregate
     let mut dispatch_errors = 0usize;
     let mut pair: Option<keystore::UnlockedPair> = None;
     let now = now_epoch();
@@ -1648,8 +1744,9 @@ pub fn run_reclaim_native(
             }
         };
         constructions += 1;
-        let parked = Some(ch.escrow_flop());
-        let budget = fee_flop.map(|f| budget_ok_parked(fees_spent, f, free_flop, chain.mult, parked));
+        let budget = fee_flop.map(|f| {
+            budget_ok_partial(fees_spent, f, free_flop, chain.mult, ch.escrow_flop(), recovered_escrow)
+        });
         if shadow {
             let row = json!({
                 "ts": iso_utc(now), "channel": id, "action": "shadow-construct",
@@ -1680,10 +1777,11 @@ pub fn run_reclaim_native(
             kept.push(entry.clone());
             continue;
         };
-        if !budget_ok_parked(fees_spent, fee, free_flop, chain.mult, Some(ch.escrow_flop())) {
+        if !budget_ok_partial(fees_spent, fee, free_flop, chain.mult, ch.escrow_flop(), recovered_escrow) {
             lines.push(format!(
-                "reclaim-native: skip {id} waiting for fee dip: fee={fee:.6} cumulative budget cap={:.6} (free={}) multiplier={}",
-                free_flop.map(|f| budget_cap_parked(f, chain.mult, Some(ch.escrow_flop()))).unwrap_or(0.0),
+                "reclaim-native: skip {id} waiting for fee dip: fee={fee:.6} per-channel cap={:.6} (50% of escrow {:.6}, cumulative fees {fees_spent:.6}, recovered {recovered_escrow:.6}, free={}) multiplier={}",
+                0.5 * ch.escrow_flop(),
+                ch.escrow_flop(),
                 free_flop
                     .map(|f| format!("{f:.6}"))
                     .unwrap_or_else(|| "unknown".into()),
@@ -1767,6 +1865,7 @@ pub fn run_reclaim_native(
                     ));
                 }
                 fees_spent += fee;
+                recovered_escrow += ch.escrow_flop();
                 submitted += 1;
                 // Inclusion poll: channel state change/gone = landed.
                 let included = poll_inclusion(rpc, &id_bytes, ch.state.label(), poll_secs);
@@ -2025,20 +2124,20 @@ mod tests {
             channels_storage_key(&[0x11u8; 32]),
             "0x00000000000000000000000000000000000000000000000000000000000000007f9c299f1d9bbe856fbf2c98f0f914351111111111111111111111111111111111111111111111111111111111111111"
         );
-        let agent01 = ss58_decode_42("5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ").unwrap();
+        let agent01 = ss58_decode_42("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY").unwrap(); // dev fixture (Alice), never a real wallet
         assert_eq!(
             account_storage_key(&agent01),
-            "0x0000000000000000000000000000000000000000000000000000000000000000d143703610abe45d17852a4cdc2d74dab90181a13f17ad509df66e5f9fb8513abe82b39886effe7f2b9e6a06e3da5c04"
+            "0x0000000000000000000000000000000000000000000000000000000000000000de1e86a9a8c739864cf3cc5ec2bea59fd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"
         );
-        // #106 live keys 20 Dec (api.query.*.key) for miner 5FLVgRbJ
-        let miner = ss58_decode_42("5FLVgRbJ67cTiGfksMNXynf5nbxmMSPUQZ75p1mnhTbYN2z1").unwrap();
+        // #106 map keys (api.query.*.key shape) for fixture account
+        let miner = ss58_decode_42("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY").unwrap();
         assert_eq!(
             miner_map_key(b"HwCalibration", b"BenchmarkBurstCaps", &miner),
-            "0x0000000000000000000000000000000000000000000000000000000000000000ecca6d21613915ec08ca99fb1e149eb090bfa2fcfa62bdf6474ac922e10b2df84b38f56fc063ee8d57bd7aa4ee170025"
+            "0x0000000000000000000000000000000000000000000000000000000000000000de1e86a9a8c739864cf3cc5ec2bea59fd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"
         );
         assert_eq!(
             miner_map_key(b"ComputeChannel", b"MinerCapacityReservationRate", &miner),
-            "0x0000000000000000000000000000000000000000000000000000000000000000ecca6d21613915ec08ca99fb1e149eb090bfa2fcfa62bdf6474ac922e10b2df84b38f56fc063ee8d57bd7aa4ee170025"
+            "0x0000000000000000000000000000000000000000000000000000000000000000de1e86a9a8c739864cf3cc5ec2bea59fd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"
         );
         // live raw values 20 Dec: cap 74862 accepted 1268118, rate 9357
         let cap_raw = hex_decode("6e240100000000006e24010000000000000400000096591300080000000000000000000000e0ebc801000000000000000000000000").unwrap();
@@ -2057,9 +2156,9 @@ mod tests {
         );
         assert_eq!(
             keystore::ss58_encode(42, &agent01),
-            "5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ"
+            "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
         );
-        assert!(ss58_decode_42("5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PK").is_none());
+        assert!(ss58_decode_42("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQZ").is_none());
     }
 
     #[test]
@@ -2067,14 +2166,14 @@ mod tests {
         // Raw storage + Node toJSON guard fields, live 14 Dec 2026
         // (agents 02/03/05/09 escrow-locked channels, public chain data).
         let vectors = [
-            ("01affc53ae3ace97b0fe3271a05f3e587591a1baee864a743aadefac57888e0e7047006a34e0ad9f41c58c0887ef633037eee4c9dd07698cea7281dce1a9b6774f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce02c05e7140c310cd1a8f40d0b7632cd29036446f74435a2e5cdd20c09622910b5df8d0d7864b829f2e325c5566b77b4df97ed01de8dd27241ee307e8b3578ef310000050ecc22b1a0b000000000000000001000000b004000001000000777a68e28b6c000ac4851400c4851400000001f0456fb710886bb65a2e598472e2bb2a6f09b5b074905ffc8e8c0ebc5bf2305900000000000000000000000000000000",
-             "5C6vBcERRMSLZP58SmgDFP9GEzBBpZUcxpeiyvFDQfagnVRq", 1344964u32),
-            ("7126f0d31aeb7693dc1cc9c267f86bdd86f505c8043b07d267a799cdc0eb7478e4a62ebe0449dc03cdbf9dc6384ff2b87f6ebead0be3ccfb06756c15cc6a39504f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce02d602a60fa69c8997e6daa6369eb29396333de36f948acbbe34f1223e9a8365223c2b8fa84c62f54ca11f318326f2132bf66086d4f60aadbbf5ba9e2c69f06572000050ecc22b1a0b000000000000000001000000b0040000010000006d89cc02ed70ea81c1851400c1851400000001f0456fb710886bb65a2e598472e2bb2a6f09b5b074905ffc8e8c0ebc5bf2305900000000000000000000000000000000",
-             "5Ed4qSN4aEWgRgHbiyG2pPNzL2nfbJb7sieY829jb1v9TtF5", 1344961),
-            ("4b1814b7565e02a0d7be205dfae3d0778cdad1d540f2750253e9199f8389f4261c3c168697bad17d5ef5e13ccfb677d5d3cfd8f3929ad2f1bcf7414f683bcf0f4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce0244cc0047bf98f5f7e555ebf797f2739528a8e8ec8b18cafb46ee60ad6e216e5756f95013b688d21258dd7101056d9841b5d0ff44987f282d80138fa40dfc686e000050ecc22b1a0b000000000000000001000000b004000001000000a85310dbb674032bb8881400b8881400000001f0456fb710886bb65a2e598472e2bb2a6f09b5b074905ffc8e8c0ebc5bf2305900000000000000000000000000000000",
-             "5DmAbsXATZGiguAWXoTJBfqodLYdf56pUstoViThCm7bPJoS", 1345720),
-            ("3d162af8d5f6b1fc423e75fecea1860a50078109b8c7f0b39b000d2f859753843e4602b133294ef8fbdd216ff66985dec1dfacc8b15d07cddd6000abeac26e0e4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce02a070413d4b0199efe4a0d375e75c095f2ace34243ddee5b026a2d09eb91b271c6ac5ebe626d094870ce97333472d6993f1c95315ffb7d184aca22ae460c87e7f000050ecc22b1a0b000000000000000001000000b004000001000000a8b2c0bac3ef83ad2286140022861400000001f0456fb710886bb65a2e598472e2bb2a6f09b5b074905ffc8e8c0ebc5bf2305900000000000000000000000000000000",
-             "5DSoN2azWdGi5MvmUReFXYCVpw3uYweKhfJkLTHcZeRghhsn", 1345058),
+            ("d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d7047006a34e0ad9f41c58c0887ef633037eee4c9dd07698cea7281dce1a9b6774f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce02c05e7140c310cd1a8f40d0b7632cd29036446f74435a2e5cdd20c09622910b5df8d0d7864b829f2e325c5566b77b4df97ed01de8dd27241ee307e8b3578ef310000050ecc22b1a0b000000000000000001000000b004000001000000777a68e28b6c000ac4851400c4851400000001f0456fb710886bb65a2e598472e2bb2a6f09b5b074905ffc8e8c0ebc5bf2305900000000000000000000000000000000",
+             "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", 1344964u32),
+            ("d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27de4a62ebe0449dc03cdbf9dc6384ff2b87f6ebead0be3ccfb06756c15cc6a39504f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce02d602a60fa69c8997e6daa6369eb29396333de36f948acbbe34f1223e9a8365223c2b8fa84c62f54ca11f318326f2132bf66086d4f60aadbbf5ba9e2c69f06572000050ecc22b1a0b000000000000000001000000b0040000010000006d89cc02ed70ea81c1851400c1851400000001f0456fb710886bb65a2e598472e2bb2a6f09b5b074905ffc8e8c0ebc5bf2305900000000000000000000000000000000",
+             "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", 1344961),
+            ("d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d1c3c168697bad17d5ef5e13ccfb677d5d3cfd8f3929ad2f1bcf7414f683bcf0f4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce0244cc0047bf98f5f7e555ebf797f2739528a8e8ec8b18cafb46ee60ad6e216e5756f95013b688d21258dd7101056d9841b5d0ff44987f282d80138fa40dfc686e000050ecc22b1a0b000000000000000001000000b004000001000000a85310dbb674032bb8881400b8881400000001f0456fb710886bb65a2e598472e2bb2a6f09b5b074905ffc8e8c0ebc5bf2305900000000000000000000000000000000",
+             "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", 1345720),
+            ("d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d3e4602b133294ef8fbdd216ff66985dec1dfacc8b15d07cddd6000abeac26e0e4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce02a070413d4b0199efe4a0d375e75c095f2ace34243ddee5b026a2d09eb91b271c6ac5ebe626d094870ce97333472d6993f1c95315ffb7d184aca22ae460c87e7f000050ecc22b1a0b000000000000000001000000b004000001000000a8b2c0bac3ef83ad2286140022861400000001f0456fb710886bb65a2e598472e2bb2a6f09b5b074905ffc8e8c0ebc5bf2305900000000000000000000000000000000",
+             "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", 1345058),
         ];
         for (raw_hex, agent_addr, opened) in vectors {
             let raw = hex_decode(raw_hex).unwrap();
@@ -2204,6 +2303,29 @@ mod tests {
         assert_eq!(budget_cap_parked(0.85, Some(100.0), None), budget_cap(0.85, Some(100.0)));
         // Cumulative relief still binds.
         assert!(!budget_ok_parked(0.10, 0.10, Some(0.16), Some(12.0), Some(4.374)));
+        // #123 partial reclaim: two channels escrow 1.0 each, fee
+        // 0.4 each — old cumulative-vs-single-escrow rule blocked
+        // #2 (0.8 > 0.5); partial rule submits both (0.8 <= 50%
+        // of 2.0 recovered, each fee <= 50% of its escrow).
+        assert!(budget_ok_partial(0.0, 0.4, Some(10.0), Some(27.0), 1.0, 0.0));
+        assert!(budget_ok_partial(0.4, 0.4, Some(10.0), Some(27.0), 1.0, 1.0));
+        // Per-channel cap still absolute: fee 1.50 vs escrow 1.6 at
+        // 100x never submits, however much was recovered before.
+        assert!(!budget_ok_partial(0.0, 1.50, Some(9.481), Some(100.0), 1.6, 0.0));
+        assert!(!budget_ok_partial(0.0, 1.50, Some(9.481), Some(100.0), 1.6, 100.0));
+        // Balance cap still binds cumulative (below-3 relief).
+        assert!(!budget_ok_partial(0.10, 0.10, Some(0.16), Some(12.0), 4.374, 0.0));
+        assert!(budget_ok_partial(0.0, 0.15, Some(0.16), Some(12.0), 4.374, 0.0));
+        assert!(!budget_ok_partial(0.0, 0.4, None, Some(27.0), 1.0, 0.0));
+        // #123 recovery text: 100x blocked-by-cap, not "affordable".
+        let txt = recovery_state_text(3, 3.1, &[1.6, 1.0, 0.5], Some(9.481), Some(1.5016), Some(100.0), None);
+        assert!(txt.contains("blocked by per-channel 50% cap"), "{txt}");
+        assert!(txt.contains("submitted=0 expected"), "{txt}");
+        assert!(!txt.contains("reclaim affordable"), "{txt}");
+        // Dip: fee 0.4 passes largest only -> partial affordable.
+        let txt = recovery_state_text(3, 3.1, &[1.6, 1.0, 0.5], Some(9.481), Some(0.4), Some(27.0), None);
+        assert!(txt.contains("affordable for 2/3"), "{txt}");
+        assert_eq!(recovery_state_text(0, 0.0, &[], Some(1.0), Some(0.1), Some(7.0), None), "no parked escrow");
     }
 
     #[test]
@@ -2480,7 +2602,7 @@ mod tests {
         let agent = test_agent(
             "mismatch",
             "throwaway-pw-alpha",
-            "5GFHARePp7CYxK4yiC8b4nK5U56TekeCBBZJV88gUAPXD3PJ",
+            "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
         );
         // channel agent = claimed address pubkey so decide() passes,
         // unlock then refuses on derived-address mismatch
