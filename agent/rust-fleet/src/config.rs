@@ -63,7 +63,7 @@ impl Default for Guards {
             low_balance_floor: 0.5,
             low_balance_prefer: 0.6,
             consec_fail_pause_secs: 600, // #108 max throughput: 10m breaker pause
-            consec_fail_limit: 6, // #108
+            consec_fail_limit: 3, // #122 burn fix: 3 non-settles -> pause+single probe (was 6 #108; parallel batch burned ~13 FLOP before breaker)
             blacklist_min_fails: 3,
             blacklist_window_secs: 86_400,
             miner_cool_mins: 120.0,

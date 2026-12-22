@@ -1545,8 +1545,7 @@ mod tests {
         assert_eq!(t.consec, 2);
         assert!(!t.note(&g(), Outcome::Preopen, 1000), "preopen never counts");
         assert_eq!(t.consec, 2);
-        // #108 breaker: 6 consecutive, 600s pause.
-        for _ in 0..3 { assert!(!t.note(&g(), Outcome::Unknown, 1000)); }
+        // #122 breaker: 3 consecutive, 600s pause, single probe.
         assert!(t.note(&g(), Outcome::Unknown, 1000));
         assert!(t.paused(1000 + 599));
         assert!(!t.paused(1000 + 600));

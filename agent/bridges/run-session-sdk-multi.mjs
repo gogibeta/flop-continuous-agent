@@ -331,6 +331,7 @@ const cc = (...p) => path.join(nm, '@flop-labs', 'sdk', 'dist', 'compute-channel
 let sdk, Keyring, cryptoWaitReady, decodeAddress, randomAsU8a, u8aToHex;
 let createDirectSessionRuntime, ChannelSession, signOfferAcceptance, offerFromRow, cappedOfferText;
 let fetchSessionInfoProof, verifySessionInfoProof, modelIdentityHash;
+let readMinerCapacityState, minerCapacity;
 let STRUCTURED, encodeChatTurnEnvelope, u8aEq, decodeTextTurnOutput;
 let channelIdV1, forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob;
 try {
@@ -352,6 +353,7 @@ try {
   ({ buildVerifiedTurns } = await import(cc('dispute.js')));
   ({ TranscriptBlob } = await import(cc('da.js')));
   ({ fetchSessionInfoProof, verifySessionInfoProof, modelIdentityHash } = await import(path.join(nm, '@flop-labs', 'sdk', 'dist', 'miner-admission.js')));
+  ({ readMinerCapacityState, minerCapacity } = await import(cc('capacity-reservation.js'))); // #122
 } catch (e) {
   if (String(e.message).includes('RUNTIME_INCOMPATIBLE')) throw e;
   fail(`RUNTIME_INCOMPATIBLE: multi-turn SDK deep import failed from ${nm}: ${e.message}`, 75);
@@ -361,6 +363,7 @@ for (const [name, fn] of Object.entries({
   createDirectSessionRuntime, ChannelSession, signOfferAcceptance, offerFromRow, cappedOfferText,
   encodeChatTurnEnvelope, u8aEq, decodeTextTurnOutput, channelIdV1, fetchSessionInfoProof, verifySessionInfoProof, modelIdentityHash,
   forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob,
+  readMinerCapacityState, minerCapacity,
 })) {
   if (typeof fn !== 'function') fail(`RUNTIME_INCOMPATIBLE: SDK deep export ${name} missing (need 0.18.0)`, 75);
 }
@@ -428,6 +431,21 @@ try {
     fail(`fee ceiling: live fee ~${liveFee.toFixed(4)} exceeds fee_max ${feeMax} or 50% of escrow ${escrowFlop} at ${(Number(multRaw) / 1e18).toFixed(2)}x — refusing pre-open`, 75);
   }
   console.error(`sdk multi bridge: chain fee multiplier ${(Number(multRaw) / 1e18).toFixed(2)}x within ${sdkMaxMult}x ceiling; opening via=offer turns=${turns} escrow=${env.MAX_FLOP}`);
+  // #122 live capacity pre-open gate: daemon fits cache is 60s
+  // and bridge bare check read rate/cap but not reservations;
+  // MinerCapacityFullyReserved (D-0542) burned fee+escrow x3 on
+  // 22 Dec. SDK read at finalized head, fail pre-open (refunded).
+  try {
+    const capState = await retry429(() => readMinerCapacityState(client.api, miner), 'capacityState');
+    if (capState) {
+      const capFit = minerCapacity(capState);
+      console.error(`sdk multi bridge: capacity122 cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate} fits=${capFit.fits}${capFit.reason ? ' reason=' + capFit.reason : ''}`);
+      if (!capFit.fits) fail(`capacity pre-open: miner capacity ${capFit.reason || 'does not fit'} cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate}; no channel submitted`, 75);
+    }
+  } catch (e) {
+    if (String(e.message).includes('capacity pre-open')) throw e;
+    fail(`capacity pre-open: capacity state unreadable (${String(e?.message || e).slice(0, 160)}); refusing, no channel submitted`, 75);
+  }
 
   const options = {
     api: client.api, signer: client.signer, miner, model,
@@ -773,7 +791,7 @@ try {
     if (!ackedCheckpoint) throw new Error('no acked checkpoint to settle');
     // Refresh session-auth challenge before cooperative close
     // too (ack-401 at settle stage, live 18 Dec) (#96).
-    try { await Promise.race([rt.info(channelId, key), sleepMs(30_000).then(() => { throw new Error('pre-close info timeout 30s'); })]); } catch (e) { console.error(`sdk multi bridge: pre-close challenge refresh failed: ${e?.message || e}`); }
+    try { await Promise.race([rt.info(channelId, key, chosenOffer.enclaveKey), sleepMs(30_000).then(() => { throw new Error('pre-close info timeout 30s'); })]); } catch (e) { console.error(`sdk multi bridge: pre-close challenge refresh failed: ${e?.message || e}`); }
     // #116 close-early: fire the coop close NOW (turn-end),
     // then wait for allowance maturity concurrently. rt.close
     // scans finalized events until channel expiry, so a miner
@@ -860,7 +878,10 @@ try {
       || !u8aEq(opened.decodePolicyHash, identity.decodePolicyHash) || opened.precision !== identity.precision
       || opened.escrow !== maxFlopRaw) throw new Error('finalized channel identity mismatch');
     if (!u8aEq(chosenOffer.enclaveKey, opened.enclaveKey)) throw new Error('offer enclave key mismatch');
-    const info = await rt.info(channelId, key);
+    // #122 SDK 0.18 info(id,key,enclaveKey): missing key sends
+    // x-flop-session-key: 0x and gateway miners misroute (burn).
+    if (!chosenOffer.enclaveKey || chosenOffer.enclaveKey.length === 0) throw new Error('enclave key missing: refusing info() without session routing key (#122)');
+    const info = await rt.info(channelId, key, chosenOffer.enclaveKey);
     const advertised = info.modelIdentity;
     if (!sameAccount(info.minerAddress, miner) || !u8aEq(info.enclaveKey, opened.enclaveKey)) {
       throw new Error('miner /session/info enclave key or miner mismatch');
@@ -984,7 +1005,7 @@ try {
       if (t > 0 && (t % 3 === 0 || Date.now() - lastInfoRefreshMs > 240_000)) { // ack-401 cadence (#96)
         let refreshed = false;
         for (let attempt = 0; attempt < 2 && !refreshed; attempt++) {
-          try { await rt.info(channelId, key); lastInfoRefreshMs = Date.now(); refreshed = true; console.error(`sdk multi bridge: session challenge refreshed before turn ${t + 1}`); }
+          try { await rt.info(channelId, key, chosenOffer.enclaveKey); lastInfoRefreshMs = Date.now(); refreshed = true; console.error(`sdk multi bridge: session challenge refreshed before turn ${t + 1}`); }
           catch (e) { console.error(`sdk multi bridge: challenge refresh attempt ${attempt + 1} failed: ${e?.message || e}`); if (attempt === 0) await sleepMs(3000); }
         }
         if (!refreshed && ackedCheckpoint) { stoppedReason = outerStopped = 'challenge_refresh_failed: settling acked prefix, no unackable turn served'; break; }
