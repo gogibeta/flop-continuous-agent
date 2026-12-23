@@ -861,11 +861,11 @@ pub fn proxy_key(proxy: &str) -> &str {
 /// 90s: hint honoured, >=30s cadence floor kept, no hammering.
 pub fn faucet_busy_backoff_secs(streak: u32, retry_hint_secs: i64) -> i64 {
     if streak == 0 {
-        return retry_hint_secs.clamp(30, 90);
+        return retry_hint_secs.clamp(30, 60);
     }
     let base = retry_hint_secs.max(45);
     let shift = (streak - 1).min(10);
-    base.saturating_mul(1i64 << shift).clamp(30, 90)
+    base.saturating_mul(1i64 << shift).clamp(30, 60)
 }
 pub fn is_faucet_busy(o: &Outcome) -> bool {
     o.http_status == 503 || o.reason_code == "faucet_busy"
@@ -895,9 +895,9 @@ mod tests {
     fn faucet_busy_exponential_backoff() {
         // #127: 45 -> 90 cap (was 600: lost queue slots vs hint)
         assert_eq!(faucet_busy_backoff_secs(1, 45), 45);
-        assert_eq!(faucet_busy_backoff_secs(2, 45), 90);
-        assert_eq!(faucet_busy_backoff_secs(3, 45), 90);
-        assert_eq!(faucet_busy_backoff_secs(99, 45), 90);
+        assert_eq!(faucet_busy_backoff_secs(2, 45), 60);
+        assert_eq!(faucet_busy_backoff_secs(3, 45), 60);
+        assert_eq!(faucet_busy_backoff_secs(99, 45), 60);
         assert_eq!(faucet_busy_backoff_secs(1, 0), 45, "floor when hint missing");
         assert_eq!(faucet_busy_backoff_secs(1, 30), 45, "45 floor above 30 hint");
         let busy = outcome(503, json!({"reason":"faucet_busy","queue":"busy","retryAfterSeconds":45}));

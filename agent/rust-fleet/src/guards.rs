@@ -105,7 +105,7 @@ pub fn ceiling_refuse_path_canary(g: &Guards, mult: Option<f64>, sdk_path: bool,
 pub const PROBE_MAX_ATTEMPTS_DAY: u32 = 6;
 pub const PROBE_FEE_LOSS_SUBCAP: f64 = 3.54;
 pub const PROBE_HARD_FREE_MIN: f64 = 3.0;
-pub const PROBE_ESCROW_CAP: f64 = 1.6;
+pub const PROBE_ESCROW_CAP: f64 = 1.26; // #127b max auto cheap escrow observed; 1.6 blocked agent-01 probe2 at 5.748 (free 2.97<3) though actual escrow ~1.01
 pub fn probe_allowed(balance: f64, fee: f64, attempts_today: u32, nonsettled_fee_today: f64) -> bool {
     balance.is_finite()
         && fee > 0.0
@@ -1629,8 +1629,8 @@ mod tests {
         assert!(probe_allowed(8.174, 1.18, 0, 0.0));
         assert!(!probe_allowed(8.174, 1.18, 6, 0.0), "attempt cap");
         assert!(!probe_allowed(8.174, 1.18, 0, 3.54), "fee-loss sub-cap");
-        assert!(!probe_allowed(5.7, 1.18, 0, 0.0), "hard free min 3.0");
-        assert!(probe_allowed(5.79, 1.18, 0, 0.0));
+        assert!(!probe_allowed(5.43, 1.18, 0, 0.0), "hard free min 3.0 at escrow cap 1.26");
+        assert!(probe_allowed(5.748, 1.18, 1, 2.36), "agent-01 probe2 after TOPLOC miss");
         // #127 canary ceiling: 100x allowed, >110 refused, cli unchanged
         assert!(!ceiling_refuse_path_canary(&g(), Some(100.0), false, true));
         assert!(ceiling_refuse_path_canary(&g(), Some(110.01), false, true));

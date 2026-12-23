@@ -4508,7 +4508,11 @@ impl Engine {
                             s.get("faucet_needs_spend").parse().unwrap_or(0);
                         faucet::grant_cooldown_remaining(last_grant, now).is_none()
                             && blocked_until <= now
-                            && faucet::needs_spend_park_remaining(needs_spend_at, now).is_none()
+                            // #127b: spend-missing flag excludes from
+                            // priority until a settle clears it (park
+                            // expiry alone let agent-10, spend-missing
+                            // since 22 Dec, hold the rotating slot).
+                            && needs_spend_at <= 0
                     })
                     .map(|a| a.num)
                     .collect();
