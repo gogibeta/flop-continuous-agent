@@ -705,6 +705,12 @@ elif "insufficient_balance" in err_l or "insufficient balance" in err_l or "insu
     error_class = "insufficient_balance"
 elif "http 402" in err_l or "status 402" in err_l or "402 payment required" in err_l or "payment required" in err_l:
     error_class = "http_402"
+elif "priority is too low" in err_l:
+    # #128 pool rejected the open tx (same-nonce tx already
+    # pooled): never entered pool, no fee/escrow debited,
+    # predicted channel id is not a real channel. Preopen
+    # zero-burn; channel cleared below like dispatch.
+    error_class = "pool_priority"
 elif "dispatch_failed" in err_l:
     # #124 finalized dispatch failure: fee burned, escrow NOT
     # locked, channel must stay empty (never opened/Unknown).
@@ -721,8 +727,8 @@ elif channel:
     error_class = "opened"
 else:
     error_class = ""
-if error_class.startswith("dispatch_"):
-    channel = ""  # #124 dispatch failure opened no channel
+if error_class.startswith("dispatch_") or error_class == "pool_priority":
+    channel = ""  # #124/#128 no channel opened (dispatch fail / pool reject)
 row = {
     "exit": int(sys.argv[4]), "miner": sys.argv[5], "model": sys.argv[6],
     "escrow": float(sys.argv[7]), "duration": int(float(sys.argv[8])),

@@ -131,6 +131,12 @@ pub fn classify_error(stderr: &str, channel: &str) -> &'static str {
         || err.contains("402 payment required") || err.contains("payment required")
     {
         "http_402"
+    } else if err.contains("priority is too low") {
+        // #128 pool rejected the open tx (same-nonce tx already
+        // pooled): this tx never entered the pool, no fee/escrow
+        // debited, predicted channel id is not a real channel.
+        // Proven pre-open zero-burn; wrapper clears the channel.
+        "pool_priority"
     } else if err.contains("dispatch_failed") {
         // #124 finalized dispatch failure: fee burned, escrow
         // not locked, no channel — never "opened"/Unknown and
@@ -203,12 +209,12 @@ pub fn last_session_stale(snapshot: &Value, last_session: &Value) -> bool {
 /// ack_timeout/force_open_expired only qualify with an EMPTY
 /// channel (with a channel the miner stranded escrow: never-ack
 /// handling in the engine still applies).
-pub const PREOPEN_ERROR_CLASSES: [&str; 13] = [
+pub const PREOPEN_ERROR_CLASSES: [&str; 14] = [
     "fee_ceiling", "discovery_503", "no_live_offer", "nonce_used",
     "runtime_incompatible", "genesis_mismatch",
     "ack_timeout", "force_open_expired",
     "min_escrow", "insufficient_balance", "http_402",
-    "rpc_429", "rpc_failed",
+    "rpc_429", "rpc_failed", "pool_priority",
 ];
 pub fn is_preopen_error(error_class: &str, channel: &str) -> bool {
     // Wrapper preflight failures (preflight_*: balance unknown /
@@ -591,6 +597,10 @@ mod tests {
         assert_eq!(classify_error("dispatch_failed computeChannel.OfferNonceUsed: already accepted; no channel opened", ""), "dispatch_nonce_used");
         assert_eq!(classify_error("dispatch_failed computeChannel.MinerCapacityFullyReserved", ""), "dispatch_failed");
         assert!(!is_preopen_error("dispatch_nonce_used", ""));
+        // #128 pool priority rejection: proven not-submitted.
+        assert_eq!(classify_error("1014: Priority is too low: (321 vs 321): The transaction has too low priority to replace another transaction already in the pool.", "0xabc"), "pool_priority");
+        assert!(is_preopen_error("pool_priority", ""));
+        assert!(!is_preopen_error("pool_priority", "0x1"));
     }
     #[test]
     fn channel_extraction_near_word_only() {
