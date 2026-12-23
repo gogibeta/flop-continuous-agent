@@ -251,11 +251,11 @@ try {
   // no info-routing fix needed on the single path.
   try {
     const capState = await retry429(() => readMinerCapacityState(client.api, miner), 'capacityState');
-    if (capState) {
-      const capFit = minerCapacity(capState);
-      console.error(`sdk bridge: capacity123 cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate} fits=${capFit.fits}${capFit.reason ? ' reason=' + capFit.reason : ''}`);
-      if (!capFit.fits) fail(`capacity pre-open: miner capacity ${capFit.reason || 'does not fit'} cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate}; no channel submitted`, 75);
-    }
+    // #124 fail-closed on missing capacity state (parity multi).
+    if (!capState) fail('capacity pre-open: capacity state missing; refusing, no channel submitted', 75);
+    const capFit = minerCapacity(capState);
+    console.error(`sdk bridge: capacity123 cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate} fits=${capFit.fits}${capFit.reason ? ' reason=' + capFit.reason : ''}`);
+    if (!capFit.fits) fail(`capacity pre-open: miner capacity ${capFit.reason || 'does not fit'} cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate}; no channel submitted`, 75);
   } catch (e) {
     if (String(e.message).includes('capacity pre-open')) throw e;
     fail(`capacity pre-open: capacity state unreadable (${String(e?.message || e).slice(0, 160)}); refusing, no channel submitted`, 75);
@@ -290,11 +290,16 @@ try {
     max_fee_multiplier: `${sdkMaxMult}x`,
   }));
 } catch (error) {
-  const channelId = error && typeof error === 'object' && 'channelId' in error && error.channelId instanceof Uint8Array
+  // #124 finalized dispatch failure (code contract; SDK error
+  // .name is plain 'Error'): no channel opened, escrow not
+  // locked — report empty channel + dispatch_failed prefix.
+  const dispatchFailed = error?.code === 'TRANSACTION_FINALIZED_FAILED' || error?.outcome === 'finalized_failed';
+  const channelId = !dispatchFailed && error && typeof error === 'object' && 'channelId' in error && error.channelId instanceof Uint8Array
     ? `0x${Buffer.from(error.channelId).toString('hex')}` : null;
   let diagnostics;
   try { diagnostics = sdk.getDirectSessionDiagnostics?.(error); } catch { /* optional */ }
-  const message = error instanceof Error ? error.message : String(error);
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const message = dispatchFailed ? `dispatch_failed ${rawMessage}; no channel opened, escrow not locked` : rawMessage;
   console.log(JSON.stringify({
     code: 'SESSION_FAILED',
     message,

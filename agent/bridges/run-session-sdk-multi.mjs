@@ -437,15 +437,53 @@ try {
   // 22 Dec. SDK read at finalized head, fail pre-open (refunded).
   try {
     const capState = await retry429(() => readMinerCapacityState(client.api, miner), 'capacityState');
-    if (capState) {
-      const capFit = minerCapacity(capState);
-      console.error(`sdk multi bridge: capacity122 cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate} fits=${capFit.fits}${capFit.reason ? ' reason=' + capFit.reason : ''}`);
-      if (!capFit.fits) fail(`capacity pre-open: miner capacity ${capFit.reason || 'does not fit'} cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate}; no channel submitted`, 75);
-    }
+    // #124 fail-closed: missing capacity state (undefined on a
+    // runtime without reservations) must not pass silently.
+    if (!capState) fail('capacity pre-open: capacity state missing; refusing, no channel submitted', 75);
+    const capFit = minerCapacity(capState);
+    console.error(`sdk multi bridge: capacity122 cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate} fits=${capFit.fits}${capFit.reason ? ' reason=' + capFit.reason : ''}`);
+    if (!capFit.fits) fail(`capacity pre-open: miner capacity ${capFit.reason || 'does not fit'} cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate}; no channel submitted`, 75);
   } catch (e) {
     if (String(e.message).includes('capacity pre-open')) throw e;
     fail(`capacity pre-open: capacity state unreadable (${String(e?.message || e).slice(0, 160)}); refusing, no channel submitted`, 75);
   }
+
+  // #124 pre-open recheck at BEST head, right before submitting:
+  // offers() checks used-nonce at finalized head, then offer
+  // fetch/POST/prompt work races the dip pile-in — 22 Dec 23:09
+  // UTC all 6 dip opens landed computeChannel.OfferNonceUsed
+  // (fee burned, escrow not locked) though capacity fit and
+  // expiry was ~350-700 blocks out. Re-read capacity + expiry +
+  // used-nonce at best head immediately before open; a used/
+  // expired/full offer is skipped zero-burn, unreadable state
+  // fails closed. Returns {ok} or {ok:false, reason}.
+  const recheckBeforeOpen = async (offer) => {
+    try {
+      const header = await retry429(() => client.api.rpc.chain.getHeader(), 'recheckHead');
+      const bestHash = header.hash;
+      const bestBlock = BigInt(header.number.toString());
+      const capState = await retry429(() => readMinerCapacityState(client.api, miner, bestHash), 'recheckCapacity');
+      if (!capState) return { ok: false, reason: 'capacity state missing at best head' };
+      const capFit = minerCapacity(capState);
+      if (!capFit.fits) return { ok: false, reason: `capacity ${capFit.reason || 'does not fit'} cap=${capFit.cap} reserved=${capFit.reserved} rate=${capFit.rate}` };
+      if (offer) {
+        if (BigInt(offer.expiry ?? 0) <= bestBlock + 60n) return { ok: false, reason: `offer expiry ${offer.expiry} <= best ${bestBlock}+60` };
+        const at = await client.api.at(bestHash);
+        const used = await retry429(() => at.query.computeChannel.usedOfferNonces(miner, offer.nonce), 'recheckNonce');
+        if (used?.isSome) return { ok: false, reason: `nonce_used offer nonce already accepted at best ${bestBlock}` };
+      }
+      console.error(`sdk multi bridge: recheck124 ok best=${bestBlock} cap=${capFit.cap} reserved=${capFit.reserved}${offer ? ` expiry=${offer.expiry}` : ''}`);
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, reason: `recheck unreadable (${String(e?.message || e).slice(0, 160)})` };
+    }
+  };
+  // #124 SDK FinalizedTransactionError never sets .name (it is
+  // 'Error'), so name checks never fire; code/outcome are the
+  // contract. A finalized dispatch failure opened no channel:
+  // escrow not locked, only the open fee burned.
+  const isFinalizedDispatch = (cause) => cause?.code === 'TRANSACTION_FINALIZED_FAILED'
+    || cause?.outcome === 'finalized_failed' || cause?.name === 'FinalizedTransactionError';
 
   const options = {
     api: client.api, signer: client.signer, miner, model,
@@ -611,6 +649,8 @@ try {
     const feeRaw = BigInt(Math.ceil(feeEstimate * 1e18));
     if (freeRaw - maxFlopRaw - feeRaw < BigInt(Math.floor(balFloor * 1e18))) throw new Error(`bare open refused: balance ${(Number(freeRaw)/1e18).toFixed(3)} - escrow ${escrowFlop} - fee ${feeEstimate} below floor ${balFloor}; no channel submitted`);
     console.error(`sdk multi bridge: bare open rate=${rate} cap=${cap} duration=${rt.maxDuration} floor=${(Number(floorRaw)/1e18).toFixed(4)} escrow=${escrowFlop} allowance_gn=${rate * rt.maxDuration} maxTurns=${turns}`);
+    const recheck = await recheckBeforeOpen(null);
+    if (!recheck.ok) fail(`capacity pre-open recheck124: ${recheck.reason}; no channel submitted`, 75);
     const nonce = BigInt(u8aToHex(randomAsU8a(8)));
     const expectedId = channelIdV1(rt.genesisHash, decodeAddress(rt.agentAddress), decodeAddress(miner), nonce);
     let openedTx;
@@ -622,7 +662,7 @@ try {
         maxDuration: rt.maxDuration, reattestEvery: 1, escrow: maxFlopRaw, nonce,
       });
     } catch (cause) {
-      if (cause && cause.name === 'FinalizedTransactionError') throw cause;
+      if (isFinalizedDispatch(cause)) { channelId = null; throw new Error(`dispatch_failed ${String(cause?.message || cause).slice(0, 240)}; no channel opened, escrow not locked`, { cause }); }
       channelId = expectedId;
       throw new Error(`bare open outcome unknown; reconcile this channel at finality before retrying (channel ${u8aToHex(expectedId)}) cause=${String(cause?.message || cause).slice(0,240)}`, { cause });
     }
@@ -647,6 +687,14 @@ try {
     const open = { ...accepted, minerSignature: cand.minerSignature,
       agentSignature: signOfferAcceptance(rt.genesisHash, accepted, key) };
     const expectedId = channelIdV1(rt.genesisHash, decodeAddress(rt.agentAddress), decodeAddress(miner), cand.offer.nonce);
+    // #124 best-head recheck immediately before submit; a
+    // nonce used in the pile-in is skipped zero-burn.
+    const recheck = await recheckBeforeOpen(cand.offer);
+    if (!recheck.ok) {
+      console.error(`sdk multi bridge: recheck124 skip offer nonce=${cand.offer.nonce}: ${recheck.reason}`);
+      lastCause = new Error(`recheck124 ${recheck.reason}`);
+      continue;
+    }
     try { openedTx = await rt.chain.openChannelWithOffer(open); chosenOffer = cand.offer; break; }
     catch (cause) {
       lastCause = cause;
@@ -655,12 +703,16 @@ try {
         console.error(`sdk multi bridge: offer nonce=${cand.offer.nonce} invalid-tx (${msg.slice(0,120)}), trying next offer`);
         continue;
       }
-      if (cause && cause.name === 'FinalizedTransactionError') throw cause;
+      if (isFinalizedDispatch(cause)) { channelId = null; throw new Error(`dispatch_failed ${msg.slice(0,240)}; no channel opened, escrow not locked`, { cause }); }
       channelId = expectedId;
       throw new Error(`offer open outcome unknown; reconcile this channel at finality before retrying (channel ${u8aToHex(expectedId)}) cause=${msg.slice(0,240)}`, { cause });
     }
   }
-  if (!openedTx) throw new Error(`all ${Math.min(3, signedList.length)} offers invalid-tx (ancient birth); no channel submitted`, { cause: lastCause });
+  if (!openedTx) {
+    const msg = String(lastCause?.message || lastCause || '');
+    if (msg.startsWith('recheck124')) fail(`${msg.includes('nonce_used') ? 'nonce_used' : 'capacity'} pre-open ${msg}; no channel submitted`, 75);
+    throw new Error(`all ${Math.min(3, signedList.length)} offers invalid-tx (ancient birth); no channel submitted`, { cause: lastCause });
+  }
   channelId = openedTx.channelId;
   const channelHex = u8aToHex(channelId);
   // Wallet-lock release proof for the daemon (#96): nonce is

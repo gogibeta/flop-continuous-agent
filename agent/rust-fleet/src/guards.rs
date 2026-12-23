@@ -483,6 +483,10 @@ pub fn granular_ban_mins(error_class: &str) -> Option<f64> {
         "broken_da" => Some(120.0),
         "coop_close_stalled" | "toploc_evidence_missing" | "unclosed" => Some(60.0),
         "signer" | "ack_401" => Some(30.0),
+        // #124 finalized dispatch failure (e.g. OfferNonceUsed
+        // race): miner cool 10m, not generic 120m — the offer
+        // was consumed by the pile-in, miner may serve next.
+        "dispatch_nonce_used" | "dispatch_failed" => Some(10.0),
         _ => None,
     }
 }

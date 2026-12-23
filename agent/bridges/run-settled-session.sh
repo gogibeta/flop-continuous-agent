@@ -703,6 +703,10 @@ elif "insufficient_balance" in err_l or "insufficient balance" in err_l or "insu
     error_class = "insufficient_balance"
 elif "http 402" in err_l or "status 402" in err_l or "402 payment required" in err_l or "payment required" in err_l:
     error_class = "http_402"
+elif "dispatch_failed" in err_l:
+    # #124 finalized dispatch failure: fee burned, escrow NOT
+    # locked, channel must stay empty (never opened/Unknown).
+    error_class = "dispatch_nonce_used" if "offernonceused" in err_l.replace(" ", "") else "dispatch_failed"
 elif "offer discovery http 503" in err_l or "session offer discovery" in err_l:
     error_class = "discovery_503"
 elif "offernonceused" in err_l.replace(" ", "") or "nonce" in err_l and "used" in err_l:
@@ -715,6 +719,8 @@ elif channel:
     error_class = "opened"
 else:
     error_class = ""
+if error_class.startswith("dispatch_"):
+    channel = ""  # #124 dispatch failure opened no channel
 row = {
     "exit": int(sys.argv[4]), "miner": sys.argv[5], "model": sys.argv[6],
     "escrow": float(sys.argv[7]), "duration": int(float(sys.argv[8])),

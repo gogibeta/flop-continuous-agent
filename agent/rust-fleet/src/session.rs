@@ -130,6 +130,15 @@ pub fn classify_error(stderr: &str, channel: &str) -> &'static str {
         || err.contains("402 payment required") || err.contains("payment required")
     {
         "http_402"
+    } else if err.contains("dispatch_failed") {
+        // #124 finalized dispatch failure: fee burned, escrow
+        // not locked, no channel — never "opened"/Unknown and
+        // never preopen-refunded (the fee is real).
+        if err.replace(' ', "").contains("offernonceused") {
+            "dispatch_nonce_used"
+        } else {
+            "dispatch_failed"
+        }
     } else if err.contains("offer discovery http 503") || err.contains("session offer discovery") {
         "discovery_503"
     } else if err.replace(' ', "").contains("offernonceused")
@@ -577,6 +586,10 @@ mod tests {
         assert_eq!(classify_error("PendingAck timeout", "0xabc"), "ack_timeout");
         assert_eq!(classify_error("RUNTIME_INCOMPATIBLE spec 1014058", ""), "runtime_incompatible");
         assert_eq!(classify_error("GENESIS_MISMATCH", ""), "genesis_mismatch");
+        // #124 dispatch failure: real error name, not opened/preopen.
+        assert_eq!(classify_error("dispatch_failed computeChannel.OfferNonceUsed: already accepted; no channel opened", ""), "dispatch_nonce_used");
+        assert_eq!(classify_error("dispatch_failed computeChannel.MinerCapacityFullyReserved", ""), "dispatch_failed");
+        assert!(!is_preopen_error("dispatch_nonce_used", ""));
     }
     #[test]
     fn channel_extraction_near_word_only() {
