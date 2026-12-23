@@ -69,6 +69,11 @@ pub struct Candidate {
     /// min 5.5 vs escrow 1.45, fee sunk) — known minimum
     /// above the bare cap is NOT bare supply.
     pub min_escrow_known: bool,
+    /// #126 kiyocrypt flop-index vs_model (6h network score /
+    /// model average, top-20 14B only). Soft ranking input
+    /// only, never a gate; None = unknown/stale/API down
+    /// (fail-open neutral).
+    pub kiyo_vs_model: Option<f64>,
 }
 impl Candidate {
     /// Composite reliability: settled over all finished/failed
@@ -362,6 +367,7 @@ pub fn merge_candidates_ex(
             endpoint_latency_ms: miner_latency_ms.get(&miner).copied(),
             offer_count: miner_offer_count.get(&miner).copied().unwrap_or(1.0),
             min_escrow_known: true,
+            kiyo_vs_model: None,
         };
         // #116: signed-offer terms do not bind bare-open, so a
         // miner whose minEscrow exceeds the scan cap is still
@@ -595,6 +601,7 @@ pub fn merge_candidates_ex(
                 offer_count: c.get("offers").and_then(json_f64).unwrap_or(0.0),
                 min_escrow_known: c.get("minEscrow").and_then(flop_amount)
                     .map(|v| v > 0.0).unwrap_or(false),
+                kiyo_vs_model: None,
             });
         }
     }
@@ -809,7 +816,7 @@ pub fn bare_plan(c: &Candidate, rate: f64, fee: f64, latency_secs: f64) -> Optio
     let lat = if latency_secs > 0.0 { latency_secs } else { 60.0 };
     let rel = c.reliability_score().unwrap_or(0.55).clamp(0.0, 1.0);
     let ready = c.ready24h.unwrap_or(0.8).clamp(0.0, 1.0);
-    let p_settle = (0.55 + 0.45 * rel) * (0.7 + 0.3 * ready);
+    let p_settle = ((0.55 + 0.45 * rel) * (0.7 + 0.3 * ready) * kiyo_factor(c)).min(0.98);
     // #117 duration search (sipalingnode 900-1800 tier first in
     // effect via EV): shorter channel = lower escrow floor
     // (rate*duration*tariff) and shorter allowance wait, at a
@@ -876,7 +883,7 @@ pub fn bare_plan(c: &Candidate, rate: f64, fee: f64, latency_secs: f64) -> Optio
 pub fn offer_ev_per_hour(c: &Candidate, target_gn: f64, rate: Option<f64>, latency_secs: f64, turns: usize) -> f64 {
     let rel = c.reliability_score().unwrap_or(0.4).clamp(0.0, 1.0);
     let ready = c.ready24h.unwrap_or(0.8).clamp(0.0, 1.0);
-    let p_settle = (0.55 + 0.45 * rel) * (0.7 + 0.3 * ready);
+    let p_settle = ((0.55 + 0.45 * rel) * (0.7 + 0.3 * ready) * kiyo_factor(c)).min(0.98);
     let lat = if latency_secs > 0.0 { latency_secs } else { 60.0 };
     let wait = rate.filter(|r| *r > 0.0).map(|r| target_gn / r).unwrap_or(2280.0);
     let cycle = (turns as f64 * lat).max(wait) + 420.0;
@@ -913,6 +920,16 @@ pub fn pace_gn_per_min(rate: f64, latency_secs: f64, gn_per_turn: f64) -> f64 {
 /// discounted by that ratio so signed wins unless bare is
 /// >~2.5x better or no signed supply exists (signed_ev=0).
 pub const BARE_EV_DISCOUNT: f64 = 0.40;
+/// #126 flop-index soft factor: vs_model 1.0 neutral,
+/// 2.0 (his live top ~2.14) -> x1.20 EV, 0 -> x0.80.
+/// Unknown = 1.0. Clamped so one unofficial source can
+/// never dominate evidence gate / roomy / escrow terms.
+pub fn kiyo_factor(c: &Candidate) -> f64 {
+    match c.kiyo_vs_model {
+        Some(v) if v.is_finite() && v > 0.0 => 0.80 + 0.20 * v.clamp(0.0, 2.0),
+        _ => 1.0,
+    }
+}
 
 pub fn candidate_gate(c: &Candidate, cap: f64) -> Result<(), &'static str> {
     if !c.routable {
@@ -1160,6 +1177,9 @@ pub fn sort_long_offer_fc(cands: &mut [Candidate], _now: i64, full_context: bool
             // evidence bucket (unknown slots neutral, never gated).
             .then((b.capacity_free_slots.map(|v| v >= 3.0).unwrap_or(false))
                 .cmp(&(a.capacity_free_slots.map(|v| v >= 3.0).unwrap_or(false))))
+            // #126 flop-index 6h score inside evidence bucket
+            // (unknown neutral 1.0, never a gate).
+            .then(b.kiyo_vs_model.unwrap_or(1.0).partial_cmp(&a.kiyo_vs_model.unwrap_or(1.0)).unwrap_or(std::cmp::Ordering::Equal))
             .then(recent_fresh(b, _now).cmp(&recent_fresh(a, _now)))
             .then((b.min_escrow <= 1.6).cmp(&(a.min_escrow <= 1.6)))
             // atoms_res 19 Dec (escrow buys no vouchers): inside
@@ -1814,6 +1834,27 @@ mod tests {
         assert_eq!(pace_gn_per_min(10_000.0, 60.0, 1_310_000.0), 600_000.0);
         assert!(pace_gn_per_min(10_000.0, 180.0, 1_310_000.0) < 600_000.0);
         assert!(BARE_EV_DISCOUNT < 0.5);
+    }
+    #[test]
+    fn kiyo_factor_126_soft_only() {
+        let (mb, fm) = fixture();
+        let base = merge_candidates(&mb, &fm, None, None, 2.5, false);
+        let mut c = base.iter().find(|c| c.miner == "m14").unwrap().clone();
+        assert_eq!(kiyo_factor(&c), 1.0, "unknown neutral fail-open");
+        c.kiyo_vs_model = Some(1.0); assert!((kiyo_factor(&c)-1.0).abs()<1e-9);
+        c.kiyo_vs_model = Some(2.14); assert!((kiyo_factor(&c)-1.20).abs()<1e-9, "clamped top");
+        c.kiyo_vs_model = Some(0.0); assert_eq!(kiyo_factor(&c), 1.0, "bad data neutral");
+        // EV rises with kiyo, gate unchanged either way.
+        c.settled_count=2000.0; c.timeout_count=1200.0;
+        c.offer_open_failed=0.0; c.voided_count=0.0; c.force_expired=0.0;
+        c.cap_gflops=Some(237_107.0); c.ready24h=Some(0.95);
+        c.min_escrow=0.5; c.min_escrow_known=true;
+        c.kiyo_vs_model=None;
+        let plain = bare_plan(&c, 7409.0, 1.18, 60.0).unwrap();
+        c.kiyo_vs_model=Some(2.0);
+        let boosted = bare_plan(&c, 7409.0, 1.18, 60.0).unwrap();
+        assert!(boosted.ev_per_hour > plain.ev_per_hour);
+        assert!(bare_gate_ok(&c));
     }
 
 }

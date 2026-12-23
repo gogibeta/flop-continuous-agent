@@ -885,8 +885,33 @@ impl Engine {
                 Vec::new()
             }
         };
+        // #126 kiyocrypt flop-index: 6h network-wide miner
+        // score (success x Gn x speed), top-20 14B, recomputed
+        // 10min. Soft ranking input only. Cache 600s fleet-wide
+        // (their cadence; no point reading >1/min), generatedAt
+        // older than 30min or fetch failure = fail-open neutral.
+        // No state-file fallback: stale ranking must not persist.
+        let kiyo: std::collections::BTreeMap<String, f64> = self
+            .cached_json("kiyo-best-14b", 600, "https://flop.kiyo-tech.com/v1/route/best/qwen/qwen3-14b", 15)
+            .filter(|v| {
+                v.get("generatedAt").and_then(|g| g.as_str()).and_then(parse_iso)
+                    .map(|ts| now - ts <= 1800 && ts - now <= 600).unwrap_or(false)
+            })
+            .map(|v| {
+                v.get("candidates").and_then(|c| c.as_array()).map(|rows| {
+                    rows.iter().filter_map(|r| {
+                        let acct = r.get("account")?.as_str()?.to_string();
+                        let vs = r.get("vs_model").and_then(crate::util::json_f64)
+                            .filter(|x| x.is_finite() && *x > 0.0)?;
+                        // sanity: only rows with real 6h volume
+                        let n = r.get("n_open").and_then(crate::util::json_f64).unwrap_or(0.0);
+                        if n >= 5.0 { Some((acct, vs)) } else { None }
+                    }).collect()
+                }).unwrap_or_default()
+            })
+            .unwrap_or_default();
         // merge + sort + truncate
-        let all: Vec<_> = crate::candidates::merge_candidates_ex(
+        let mut all: Vec<_> = crate::candidates::merge_candidates_ex(
             &mailbox,
             &flopmesh,
             fm_miners.as_ref(),
@@ -898,6 +923,16 @@ impl Engine {
         .into_iter()
         .filter(|c| !self.cfg.is_fleet_address(&c.miner))
         .collect();
+        if !kiyo.is_empty() {
+            let mut hit = 0usize;
+            for c in all.iter_mut() {
+                if let Some(vs) = kiyo.get(&c.miner) {
+                    c.kiyo_vs_model = Some(*vs);
+                    hit += 1;
+                }
+            }
+            st.log("INFO", &format!("kiyo flop-index: {} top miners, {} candidates annotated (soft rank only)", kiyo.len(), hit), now);
+        }
         let n_routable = all.len();
         let mut funded_sorted = all.clone();
         sort_funded(&mut funded_sorted, now);
