@@ -883,6 +883,37 @@ pub fn offer_ev_per_hour(c: &Candidate, target_gn: f64, rate: Option<f64>, laten
     p_settle * target_gn * VOUCHER_PER_GN / (cycle / 3600.0)
 }
 
+/// #125 (KriptoliaTR 0.1.26 mechanisms, reimplemented): free
+/// places = whole extra sessions the miner capacity can still
+/// reserve, floor((cap-reserved)/rate). Roomy >=3 places means
+/// our open is not racing the last slot (ack/settle leak in the
+/// 21-23 Dec audit: 38% opens ack0 on saturated miners).
+pub fn free_places(cap: u64, reserved: u64, rate: u64) -> i64 {
+    if rate == 0 || cap <= reserved { return 0; }
+    ((cap - reserved) / rate) as i64
+}
+pub fn roomy(free: i64) -> bool { free >= 3 }
+/// #125 value tier: expected voucher per FLOP-equivalent cost,
+/// cost = escrow + fee + 1 FLOP/hour of cycle time (Kriptolia
+/// valueTier shape). p_settle already inside expected_voucher.
+pub fn value_tier(expected_voucher: f64, escrow: f64, fee: f64, cycle_secs: f64) -> f64 {
+    let cost = escrow.max(0.0) + fee.max(0.0) + (cycle_secs.max(0.0) / 3600.0);
+    if cost <= 0.0 { 0.0 } else { expected_voucher.max(0.0) / cost }
+}
+/// #125 pace: Gn/min the session can actually bank — the lower
+/// of allowance pace (rate Gn/s) and turn pace (Gn/turn over
+/// latency). Fast-miner scan ordering input, ranking only.
+pub fn pace_gn_per_min(rate: f64, latency_secs: f64, gn_per_turn: f64) -> f64 {
+    let allowance = rate.max(0.0) * 60.0;
+    let turn = if latency_secs > 0.0 { gn_per_turn.max(0.0) * 60.0 / latency_secs } else { allowance };
+    allowance.min(turn)
+}
+/// #125 bare-vs-signed evidence discount: audit 21-23 Dec bare
+/// acked settle 30% vs signed 83%; bare EV in the mix is
+/// discounted by that ratio so signed wins unless bare is
+/// >~2.5x better or no signed supply exists (signed_ev=0).
+pub const BARE_EV_DISCOUNT: f64 = 0.40;
+
 pub fn candidate_gate(c: &Candidate, cap: f64) -> Result<(), &'static str> {
     if !c.routable {
         return Err("not routable");
@@ -1125,6 +1156,10 @@ pub fn sort_long_offer_fc(cands: &mut [Candidate], _now: i64, full_context: bool
             // (losses cap 189k/204k ranked ahead of proven).
             .then(rel_bucket(a).cmp(&rel_bucket(b)))
             .then(cap_tier(a).cmp(&cap_tier(b)))
+            // #125 roomy: >=3 free slots first inside the
+            // evidence bucket (unknown slots neutral, never gated).
+            .then((b.capacity_free_slots.map(|v| v >= 3.0).unwrap_or(false))
+                .cmp(&(a.capacity_free_slots.map(|v| v >= 3.0).unwrap_or(false))))
             .then(recent_fresh(b, _now).cmp(&recent_fresh(a, _now)))
             .then((b.min_escrow <= 1.6).cmp(&(a.min_escrow <= 1.6)))
             // atoms_res 19 Dec (escrow buys no vouchers): inside
@@ -1766,4 +1801,19 @@ mod tests {
         // A/B arms alternate in pairs (factorial vs close-early).
         assert_eq!([0,1,2,3,4].map(max_tokens_ab), [256,256,8,8,256]);
     }
+    #[test]
+    fn roomy_value_pace_125() {
+        assert_eq!(free_places(100_000, 40_000, 10_000), 6);
+        assert!(roomy(6) && roomy(3) && !roomy(2));
+        assert_eq!(free_places(10_000, 10_000, 5_000), 0);
+        assert_eq!(free_places(10_000, 0, 0), 0);
+        // Kriptolia shape: 0.340 voucher, escrow .997 fee .943, 36m
+        let v = value_tier(0.340, 0.997, 0.943, 2160.0);
+        assert!(v > 0.13 && v < 0.15, "{v}");
+        assert!(value_tier(0.34, 0.5, 0.1, 2160.0) > v, "cheaper cost wins");
+        assert_eq!(pace_gn_per_min(10_000.0, 60.0, 1_310_000.0), 600_000.0);
+        assert!(pace_gn_per_min(10_000.0, 180.0, 1_310_000.0) < 600_000.0);
+        assert!(BARE_EV_DISCOUNT < 0.5);
+    }
+
 }

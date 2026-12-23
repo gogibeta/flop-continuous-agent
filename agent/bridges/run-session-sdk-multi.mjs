@@ -437,7 +437,7 @@ try {
   // 22 Dec. SDK read at finalized head, fail pre-open (refunded).
   try {
     const capState = await retry429(() => readMinerCapacityState(client.api, miner), 'capacityState');
-    // #124 fail-closed: missing capacity state (undefined on a
+    // #125 fail-closed: missing capacity state (undefined on a
     // runtime without reservations) must not pass silently.
     if (!capState) fail('capacity pre-open: capacity state missing; refusing, no channel submitted', 75);
     const capFit = minerCapacity(capState);
@@ -448,7 +448,7 @@ try {
     fail(`capacity pre-open: capacity state unreadable (${String(e?.message || e).slice(0, 160)}); refusing, no channel submitted`, 75);
   }
 
-  // #124 pre-open recheck at BEST head, right before submitting:
+  // #125 pre-open recheck at BEST head, right before submitting:
   // offers() checks used-nonce at finalized head, then offer
   // fetch/POST/prompt work races the dip pile-in — 22 Dec 23:09
   // UTC all 6 dip opens landed computeChannel.OfferNonceUsed
@@ -478,7 +478,7 @@ try {
       return { ok: false, reason: `recheck unreadable (${String(e?.message || e).slice(0, 160)})` };
     }
   };
-  // #124 SDK FinalizedTransactionError never sets .name (it is
+  // #125 SDK FinalizedTransactionError never sets .name (it is
   // 'Error'), so name checks never fire; code/outcome are the
   // contract. A finalized dispatch failure opened no channel:
   // escrow not locked, only the open fee burned.
@@ -687,7 +687,7 @@ try {
     const open = { ...accepted, minerSignature: cand.minerSignature,
       agentSignature: signOfferAcceptance(rt.genesisHash, accepted, key) };
     const expectedId = channelIdV1(rt.genesisHash, decodeAddress(rt.agentAddress), decodeAddress(miner), cand.offer.nonce);
-    // #124 best-head recheck immediately before submit; a
+    // #125 best-head recheck immediately before submit; a
     // nonce used in the pile-in is skipped zero-burn.
     const recheck = await recheckBeforeOpen(cand.offer);
     if (!recheck.ok) {
@@ -1025,6 +1025,19 @@ try {
         const avg2Ms = turnLatenciesMs.length === 2 ? (turnLatenciesMs[0] + turnLatenciesMs[1]) / 2 : 0;
         if ((turnLatenciesMs.length === 1 && firstMs > 105_000) || (turnLatenciesMs.length === 2 && avg2Ms > 100_000)) {
           stoppedReason = outerStopped = `latency119: first=${Math.round(firstMs/1000)}s avg2=${Math.round(avg2Ms/1000)}s slow miner, settling acked prefix after ${turnLatenciesMs.length} turns`;
+          console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
+          break;
+        }
+      }
+      // #125 slow-turn bank (Kriptolia): any completed turn
+      // >150s after >=2 acked turns -> close and bank the acked
+      // prefix instead of feeding a slowing miner more turns
+      // into the settle-evidence leak. First turns keep the
+      // stricter latency119 rule above.
+      if (ackedCheckpoint && turnLatenciesMs.length >= 2) {
+        const lastMs = turnLatenciesMs[turnLatenciesMs.length - 1];
+        if (lastMs > 150_000) {
+          stoppedReason = outerStopped = `slow_turn125: last=${Math.round(lastMs/1000)}s >150s, banking acked prefix after ${turnLatenciesMs.length} turns`;
           console.error(`sdk multi bridge: stopping before turn ${t + 1}: ${stoppedReason}`);
           break;
         }

@@ -211,18 +211,23 @@ impl AgentState {
     pub fn fail_tracker(&self) -> FailTracker {
         FailTracker {
             consec: self.get("consec_failures").parse().unwrap_or(0),
+            consec_costly: self.get("consec_costly_failures").parse().unwrap_or(0),
             paused_until: self.get("spend_paused_until").parse().unwrap_or(0),
             probe_pending: self.get("spend_probe_pending") == "1",
         }
     }
     pub fn note_outcome(&self, g: &crate::config::Guards, outcome: crate::guards::Outcome, now: i64, settled: bool) {
+        self.note_outcome_costly(g, outcome, now, settled, false)
+    }
+    pub fn note_outcome_costly(&self, g: &crate::config::Guards, outcome: crate::guards::Outcome, now: i64, settled: bool, costly: bool) {
         let _lock = FileLock::acquire(&self.p("fail_tracker.lock"), Duration::from_secs(10), 120);
         let mut t = self.fail_tracker();
-        t.note(g, outcome, now);
+        t.note_costly(g, outcome, costly, now);
         self.save_fail_tracker(&t, settled);
     }
     pub fn save_fail_tracker(&self, t: &FailTracker, settled: bool) {
         self.put("consec_failures", &t.consec.to_string());
+        self.put("consec_costly_failures", &t.consec_costly.to_string());
         self.put("spend_probe_pending", if t.probe_pending { "1" } else { "0" });
         if t.paused_until > 0 {
             self.put("spend_paused_until", &t.paused_until.to_string());

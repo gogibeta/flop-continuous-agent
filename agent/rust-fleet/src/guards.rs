@@ -483,7 +483,7 @@ pub fn granular_ban_mins(error_class: &str) -> Option<f64> {
         "broken_da" => Some(120.0),
         "coop_close_stalled" | "toploc_evidence_missing" | "unclosed" => Some(60.0),
         "signer" | "ack_401" => Some(30.0),
-        // #124 finalized dispatch failure (e.g. OfferNonceUsed
+        // #125 finalized dispatch failure (e.g. OfferNonceUsed
         // race): miner cool 10m, not generic 120m — the offer
         // was consumed by the pile-in, miner may serve next.
         "dispatch_nonce_used" | "dispatch_failed" => Some(10.0),
@@ -773,29 +773,43 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FailTracker {
     pub consec: u32,
+    /// #125 costly streak: non-settles that opened a channel or
+    /// debited balance. 2 costly in a row pause (Kriptolia
+    /// costly-vs-free breaker); free/preopen never count here
+    /// and the total limit (3) is unchanged.
+    pub consec_costly: u32,
     pub paused_until: i64,
     pub probe_pending: bool,
 }
 impl FailTracker {
     pub fn note(&mut self, g: &Guards, outcome: Outcome, now: i64) -> bool {
-        // returns true if this note triggered the pause
+        self.note_costly(g, outcome, false, now)
+    }
+    /// #125: costly = channel opened / balance debited without
+    /// settling. Two costly non-settles in a row pause even if
+    /// the total streak is only 2 (agent-06 22 Dec: parallel
+    /// costly Unknowns burned ~13 FLOP before the 3-streak).
+    pub fn note_costly(&mut self, g: &Guards, outcome: Outcome, costly: bool, now: i64) -> bool {
         match outcome {
             Outcome::Settled => {
                 self.consec = 0;
+                self.consec_costly = 0;
                 self.probe_pending = false;
                 false
             }
             Outcome::Failed | Outcome::Unknown => {
                 if self.probe_pending {
-                    // Probe attempt did not settle: regime unchanged.
                     self.paused_until = now + g.consec_fail_pause_secs;
                     self.consec = 0;
+                    self.consec_costly = 0;
                     return true;
                 }
                 self.consec += 1;
-                if self.consec >= g.consec_fail_limit {
+                if costly { self.consec_costly += 1; }
+                if self.consec_costly >= 2 || self.consec >= g.consec_fail_limit {
                     self.paused_until = now + g.consec_fail_pause_secs;
                     self.consec = 0;
+                    self.consec_costly = 0;
                     self.probe_pending = true;
                     return true;
                 }
@@ -819,6 +833,7 @@ impl FailTracker {
         {
             self.paused_until = 0;
             self.consec = 0;
+            self.consec_costly = 0;
             self.probe_pending = false;
             true
         } else {
@@ -1543,7 +1558,7 @@ mod tests {
         let a = Attempts::today("2026-12-14", "garbage", "2026-12-14");
         assert_eq!(a.count, 0);
         // Unknown counts toward the 60-min regime breaker (16 Dec).
-        let mut t = FailTracker { consec: 0, paused_until: 0, probe_pending: false };
+        let mut t = FailTracker { consec: 0, consec_costly: 0, paused_until: 0, probe_pending: false };
         assert!(!t.note(&g(), Outcome::Failed, 1000));
         assert!(!t.note(&g(), Outcome::Unknown, 1000));
         assert_eq!(t.consec, 2);
@@ -1590,12 +1605,12 @@ mod tests {
         assert!(!reclaim_defer_below3(Some(5.0), Some(100.0), Some(0.5)), "funded uses reclaim_defer");
         assert!(reclaim_defer_below3(Some(0.5), Some(100.0), None), "unknown parked, extreme: defer");
         // pause clears on dip only
-        let mut t = FailTracker { consec: 0, paused_until: 5000, probe_pending: true };
+        let mut t = FailTracker { consec: 0, consec_costly: 0, paused_until: 5000, probe_pending: true };
         assert!(!t.clear_pause_on_dip(Some(0.50), 1000), "no dip, pause holds");
         assert!(t.paused(1000));
         assert!(t.clear_pause_on_dip(Some(0.24), 1000), "dip clears");
         assert!(!t.paused(1000) && !t.probe_pending);
-        let mut t2 = FailTracker { consec: 0, paused_until: 5000, probe_pending: false };
+        let mut t2 = FailTracker { consec: 0, consec_costly: 0, paused_until: 5000, probe_pending: false };
         assert!(!t2.clear_pause_on_dip(None, 1000), "unknown fee never clears");
     }
     #[test]
@@ -1863,4 +1878,26 @@ mod tests {
         assert_eq!(granular_ban_mins("signer"), Some(30.0));
         assert_eq!(granular_ban_mins("gpu_busy"), None);
     }
+    #[test]
+    fn costly_breaker_125() {
+        let g = g();
+        let mut t = FailTracker { consec: 0, consec_costly: 0, paused_until: 0, probe_pending: false };
+        assert!(!t.note_costly(&g, Outcome::Failed, true, 100));
+        assert!(t.note_costly(&g, Outcome::Unknown, true, 200), "2 costly pause");
+        assert!(t.paused(300) && t.probe_pending);
+        // free failures need the full total streak (3)
+        let mut t2 = FailTracker { consec: 0, consec_costly: 0, paused_until: 0, probe_pending: false };
+        assert!(!t2.note_costly(&g, Outcome::Failed, false, 100));
+        assert!(!t2.note_costly(&g, Outcome::Failed, false, 200));
+        assert!(t2.note_costly(&g, Outcome::Failed, false, 300));
+        // settle resets costly streak
+        let mut t3 = FailTracker { consec: 0, consec_costly: 0, paused_until: 0, probe_pending: false };
+        assert!(!t3.note_costly(&g, Outcome::Failed, true, 100));
+        assert!(!t3.note_costly(&g, Outcome::Settled, false, 200));
+        assert!(!t3.note_costly(&g, Outcome::Failed, true, 300));
+        assert!(!t3.paused(300));
+        // preopen never counts
+        assert!(!t3.note_costly(&g, Outcome::Preopen, true, 400));
+    }
+
 }

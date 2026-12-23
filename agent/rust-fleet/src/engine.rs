@@ -1963,6 +1963,22 @@ impl Engine {
             c.get(miner).and_then(|(ts, v)| if now - ts <= 60 { Some(*v) } else { None })
         })
     }
+    /// #125 best-block places recheck: force a fresh on-chain
+    /// capacity read (bypasses the 60s cache) right before a
+    /// bare open, so a miner that filled since ranking is not
+    /// opened into its last place. Updates the cache.
+    fn capacity_fresh(&self, miner: &str) -> Option<reclaim_native::MinerCapacity> {
+        if self.cfg.staging { return self.capacity_peek(miner).flatten(); }
+        let rpc = reclaim_native::HttpRpc {
+            url: reclaim_native::https_rpc_url(&crate::rpc_pool::current(&self.cfg.rpc_url)),
+            transport: self.transport.as_ref(),
+        };
+        let v = reclaim_native::read_miner_capacity(&rpc, miner);
+        if let Ok(mut c) = self.capacity_cache.lock() {
+            c.insert(miner.to_string(), (now_epoch(), v));
+        }
+        v
+    }
     fn gate_ok_cool(&self, st: &AgentState, miner: &str, now: i64, label: &str, endpoint: &str) -> bool {
         // 30s shared cache: same miner is gated by several agents/
         // paths in one cycle; freshness matches the mailbox snapshot.
@@ -2127,7 +2143,7 @@ impl Engine {
     /// Capacity (rate/fits) is read on-chain, cached 60s;
     /// unknown rate or fits=false never opens bare.
     fn bare_ranked(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx)
-        -> Vec<(Candidate, crate::candidates::BarePlan, f64)>
+        -> Vec<(Candidate, crate::candidates::BarePlan, f64, i64)>
     {
         if !self.bare_eligible(st, ctx) { return Vec::new(); }
         let outcomes = st.miner_outcomes();
@@ -2170,34 +2186,52 @@ impl Engine {
                 // Balance floor 10 on the slot-adjusted balance:
                 // parallel siblings already reserved theirs.
                 if ctx.balance - plan.escrow - ctx.fee < 10.0 { continue; }
-                ranked.push((cand, plan, mc.rate as f64));
+                let free = crate::candidates::free_places(mc.cap, mc.reserved, mc.rate);
+                ranked.push((cand, plan, mc.rate as f64, free));
             }
         }
         // #119 soft provider preference (surf/thefmdev +, zero-yield
         // providers -, never a ban) applied to EV ranking.
-        ranked.sort_by(|a, b| (b.1.ev_per_hour * crate::surge::provider_preference(&provider_domain(&b.0.endpoint)))
-            .partial_cmp(&(a.1.ev_per_hour * crate::surge::provider_preference(&provider_domain(&a.0.endpoint))))
+        // #125 score: EV/hour x provider pref x roomy factor
+        // (>=3 free places 1.15, last place 0.85) x pace factor
+        // (fast rate>=12000 1.10), value_tier as tiebreak.
+        let score = |r: &(Candidate, crate::candidates::BarePlan, f64, i64)| -> f64 {
+            let roomy_f = if r.3 >= 3 { 1.15 } else if r.3 <= 1 { 0.85 } else { 1.0 };
+            let pace_f = if r.2 >= crate::candidates::BARE_FAST_RATE { 1.10 } else { 1.0 };
+            r.1.ev_per_hour * crate::surge::provider_preference(&provider_domain(&r.0.endpoint)) * roomy_f * pace_f
+        };
+        ranked.sort_by(|a, b| score(b).partial_cmp(&score(a))
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then(b.1.ev_per_flop.partial_cmp(&a.1.ev_per_flop)
+            .then(crate::candidates::value_tier(b.1.expected_voucher, b.1.escrow, ctx.fee, b.1.cycle_secs)
+                .partial_cmp(&crate::candidates::value_tier(a.1.expected_voucher, a.1.escrow, ctx.fee, a.1.cycle_secs))
                 .unwrap_or(std::cmp::Ordering::Equal)));
         // #117 tier + backlog ranking, soft fallback: drop
         // non-tier/backlog-fail only when >=3 clean candidates
         // remain (thin supply never stalls earning); otherwise
         // stable-rank clean first inside EV order.
-        let miners: Vec<String> = ranked.iter().map(|(c, _, _)| c.miner.clone()).collect();
+        let miners: Vec<String> = ranked.iter().map(|(c, _, _, _)| c.miner.clone()).collect();
         self.backlog_prefetch(&miners);
-        let tiers: Vec<i8> = ranked.iter().map(|(c, _, _)| self.backlog_tier_of(&c.miner, ctx.now)).collect();
-        let clean_n = ranked.iter().zip(&tiers).filter(|((_, plan, _), t)| plan.tier_ok && **t == 0).count();
+        let tiers: Vec<i8> = ranked.iter().map(|(c, _, _, _)| self.backlog_tier_of(&c.miner, ctx.now)).collect();
+        let clean_n = ranked.iter().zip(&tiers).filter(|((_, plan, _, _), t)| plan.tier_ok && **t == 0).count();
         let pass_n = tiers.iter().filter(|t| **t == 0).count();
         st.log("INFO", &format!("spend: bare117 ranked={} tier_clean={} backlog_pass={} backlog_unknown={} backlog_fail={}", ranked.len(), clean_n, pass_n, tiers.iter().filter(|t| **t == 1).count(), tiers.iter().filter(|t| **t == 2).count()), ctx.now);
         let mut paired: Vec<_> = ranked.into_iter().zip(tiers).collect();
         if clean_n >= 3 {
-            paired.retain(|((_, plan, _), t)| plan.tier_ok && *t == 0);
+            paired.retain(|((_, plan, _, _), t)| plan.tier_ok && *t == 0);
         } else if pass_n >= 3 {
             paired.retain(|(_, t)| *t != 2);
-            paired.sort_by_key(|((_, plan, _), t)| (!plan.tier_ok, *t));
+            paired.sort_by_key(|((_, plan, _, _), t)| (!plan.tier_ok, *t));
         } else {
-            paired.sort_by_key(|((_, plan, _), t)| (!plan.tier_ok, *t));
+            paired.sort_by_key(|((_, plan, _, _), t)| (!plan.tier_ok, *t));
+        }
+        // #125 bare stricter soft gate: when >=3 roomy-or-fast
+        // candidates remain, drop tight/slow bare supply (the
+        // ack0/settle-leak profile); thin supply keeps all.
+        let roomy_fast_n = paired.iter()
+            .filter(|((_, _, rate, free), _)| *free >= 3 || *rate >= crate::candidates::BARE_FAST_RATE)
+            .count();
+        if roomy_fast_n >= 3 {
+            paired.retain(|((_, _, rate, free), _)| *free >= 3 || *rate >= crate::candidates::BARE_FAST_RATE);
         }
         paired.into_iter().map(|(r, _)| r).collect()
     }
@@ -2211,10 +2245,24 @@ impl Engine {
             st.log("INFO", "spend: bare no candidate passed gate/rate/floor (rel>=0.55 settled>=500 cap>=100k rate>=7000 escrow<=1.5 balance-floor10)", ctx.now);
             return None;
         }
-        st.log("INFO", &format!("spend: bare ranked {} candidate(s); top miner={} rate={:.0} escrow={:.2} duration={} ev/h={:.4} cycle={:.0}m",
-            ranked.len(), ranked[0].0.miner, ranked[0].2, ranked[0].1.escrow,
+        st.log("INFO", &format!("spend: bare ranked {} candidate(s); top miner={} rate={:.0} free_places={} value_tier={:.4} pace_gn_min={:.0} escrow={:.2} duration={} ev/h={:.4} cycle={:.0}m",
+            ranked.len(), ranked[0].0.miner, ranked[0].2, ranked[0].3,
+            crate::candidates::value_tier(ranked[0].1.expected_voucher, ranked[0].1.escrow, ctx.fee, ranked[0].1.cycle_secs),
+            crate::candidates::pace_gn_per_min(ranked[0].2, ctx.ema_latency_secs, 1_310_000.0),
+            ranked[0].1.escrow,
             ranked[0].1.duration, ranked[0].1.ev_per_hour, ranked[0].1.cycle_secs / 60.0), ctx.now);
-        for (cand, plan, rate) in ranked.into_iter().take(8) {
+        for (cand, plan, rate, free) in ranked.into_iter().take(8) {
+            // #125 best-block recheck: fresh capacity must still
+            // fit with >=1 free place at open time.
+            match self.capacity_fresh(&cand.miner) {
+                Some(mc) if mc.fits && crate::candidates::free_places(mc.cap, mc.reserved, mc.rate) >= 1 => {}
+                other => {
+                    st.log("INFO", &format!("spend: bare miner {} places recheck failed (fits/free now {:?}) — next candidate, no attempt counted", cand.miner,
+                        other.map(|mc| (mc.fits, crate::candidates::free_places(mc.cap, mc.reserved, mc.rate)))), ctx.now);
+                    continue;
+                }
+            }
+            let _ = free;
             if !self.registry.claim_with_limit_ttl(&cand.miner, &st.cfg.address, ctx.now, ctx.parallel, 900) {
                 st.log("INFO", &format!("spend: bare miner {} fleet-busy/full — next candidate", cand.miner), ctx.now);
                 continue;
@@ -2286,7 +2334,7 @@ impl Engine {
                 .or_else(|| self.offer_path(st, inputs, ctx));
         }
         let bare_ev = if self.bare_eligible(st, ctx) {
-            self.bare_ranked(st, inputs, ctx).first().map(|(_, p, _)| p.ev_per_hour)
+            self.bare_ranked(st, inputs, ctx).first().map(|(_, p, _, _)| p.ev_per_hour * crate::candidates::BARE_EV_DISCOUNT)
         } else { None };
         let signed_ev = inputs.candidates.iter()
             .filter(|c| c.is_14b() && c.offer_count > 0.0 && c.min_escrow <= 1.6
@@ -2298,7 +2346,7 @@ impl Engine {
             .fold(0.0f64, f64::max);
         let bare_first = bare_ev.map(|e| e > signed_ev).unwrap_or(false);
         if bare_ev.is_some() {
-            st.log("INFO", &format!("spend: mix116 bare_ev_h={:.4} signed_ev_h={:.4} first={}",
+            st.log("INFO", &format!("spend: mix125 bare_ev_h_discounted={:.4} signed_ev_h={:.4} first={}",
                 bare_ev.unwrap_or(0.0), signed_ev, if bare_first { "bare" } else { "signed-offer" }), ctx.now);
         }
         let catalog = |eng: &Self| -> Option<SessionRequest> {
@@ -3563,6 +3611,12 @@ impl Engine {
             }
         }
         let now2 = now_epoch();
+        // #125 costly = channel opened or balance debited.
+        let costly = !last.get("channel").and_then(|v| v.as_str()).unwrap_or("").is_empty()
+            || match (balance_before, balance_after) {
+                (Some(b), Some(a)) => b - a > 0.001,
+                _ => false,
+            };
         if settlement_pending {
             st.log("INFO", "spend: settlement pending (closed/settling/force-posted, acked work) — no breaker/fee-loss/blacklist penalty", now2);
         } else { match outcome {
@@ -3589,7 +3643,7 @@ impl Engine {
                     st.record_miner_outcome_latency(&req.miner, false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                     st.record_miner_outcome_latency(&format!("{}|{}", req.model, req.miner), false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                 }
-                st.note_outcome(g, outcome, now2, false);
+                st.note_outcome_costly(g, outcome, now2, false, costly);
                 if verified_eff >= 4.0 {
                     // #114 settle-evidence loss: miner + provider
                     // cluster cooled 24h (v7k2m9x4 cluster lost
@@ -3672,7 +3726,7 @@ impl Engine {
                     st.record_miner_outcome_latency(&req.miner, false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                     st.record_miner_outcome_latency(&format!("{}|{}", req.model, req.miner), false, stage, last.get("avg_turn_latency_ms").and_then(|v| v.as_f64()), now2);
                 }
-                st.note_outcome(g, outcome, now2, false);
+                st.note_outcome_costly(g, outcome, now2, false, costly);
                 if verified_eff >= 4.0 {
                     // #114 settle-evidence loss: miner + provider
                     // cluster cooled 24h (v7k2m9x4 cluster lost
