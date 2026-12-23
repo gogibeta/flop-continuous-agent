@@ -798,7 +798,7 @@ mod tests {
             escrow_cap: 2.5,
             sdk_fee_max: 1.0,
             sdk_ceiling_mult: 85.0,
-            funded_sdk_approved: false,
+            funded_sdk_approved: false, fee_canary_approved: false,
             max_parallel: 1,
             max_attempts_per_day: 24,
             env: BTreeMap::new(),
@@ -828,7 +828,7 @@ mod tests {
             escrow_cap: 2.5,
             sdk_fee_max: 1.0,
             sdk_ceiling_mult: 85.0,
-            funded_sdk_approved: false,
+            funded_sdk_approved: false, fee_canary_approved: false,
             max_parallel: 1,
             max_attempts_per_day: 24,
             env: BTreeMap::new(),
@@ -886,7 +886,7 @@ mod tests {
             num: 1, base_dir: root.clone(), address: String::new(), did: String::new(),
             keystore: PathBuf::new(), password_file: PathBuf::new(),
             low_balance_enabled: false, escrow_cap: 2.5, sdk_fee_max: 1.0,
-            sdk_ceiling_mult: 85.0, funded_sdk_approved: false,
+            sdk_ceiling_mult: 85.0, funded_sdk_approved: false, fee_canary_approved: false,
             max_parallel: 3, max_attempts_per_day: 200, env: BTreeMap::new(),
         };
         let st = AgentState::new(cfg.clone());

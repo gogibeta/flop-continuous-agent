@@ -203,15 +203,17 @@ if [ "$VIA" = "bare" ] && [ "${FUNDED_SDK:-0}" != "1" ]; then fail "bare-open is
 # long (TURNS 17-30) at escrow exactly 1.0 may use duration
 # 3600 — duration only, no funded caps by copy-paste/bridge.
 FUNDED_SDK="${FUNDED_SDK:-0}"
-python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-48}" "$FUNDED_SDK" "$TURNS" "$VIA" "${CONTEXT_RESET:-0}" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-48}, funded_sdk $FUNDED_SDK, turns $TURNS)"
+FEE_CANARY="${FEE_CANARY:-0}"
+python3 - "$MAX_FLOP" "$FEE_ESTIMATE" "$FEE_MAX" "$ESCROW_CAP_FLOP" "$MAX_DURATION" "$SESSION_OPEN_MODE" "${SDK_MAX_MULT:-48}" "$FUNDED_SDK" "$TURNS" "$VIA" "${CONTEXT_RESET:-0}" "$FEE_CANARY" <<'PY'   || fail "invalid escrow/fee/duration/mult (escrow 0.5-$ESCROW_CAP_FLOP, fee 0-$FEE_MAX, mode $SESSION_OPEN_MODE, sdk_mult ${SDK_MAX_MULT:-48}, funded_sdk $FUNDED_SDK, turns $TURNS)"
 import sys
 esc, fee, fee_max, cap, duration = map(float, sys.argv[1:6])
 sdk = sys.argv[6] == "sdk"
 funded = sys.argv[8] == "1"
 turns = int(sys.argv[9])
+canary = len(sys.argv) > 12 and sys.argv[12] == "1"
 hard_cap = 27.0 if funded else 2.5
-hard_fee = 1.38 if funded else 1.0
-hard_mult = 110 if funded else 48
+hard_fee = 1.38 if (funded or canary) else 1.0
+hard_mult = 110 if (funded or canary) else 48
 try:
     sdk_mult = float(sys.argv[7])
 except ValueError:
@@ -256,7 +258,7 @@ if [ "$SESSION_OPEN_MODE" = "sdk" ]; then
         "MAX_FLOP=$MAX_FLOP" "VIA=$VIA" "RPC=$RPC"
         "MAX_DURATION=$MAX_DURATION" "MAX_TOKENS=$MAX_TOKENS"
         "FEE_ESTIMATE=$FEE_ESTIMATE" "FEE_MAX_FLOP=$FEE_MAX"
-        "ESCROW_CAP_FLOP=$ESCROW_CAP_FLOP" "SDK_MAX_MULT=${SDK_MAX_MULT:-48}" "FUNDED_SDK=${FUNDED_SDK:-0}"
+        "ESCROW_CAP_FLOP=$ESCROW_CAP_FLOP" "SDK_MAX_MULT=${SDK_MAX_MULT:-48}" "FUNDED_SDK=${FUNDED_SDK:-0}" "FEE_CANARY=${FEE_CANARY:-0}"
         "TURNS=$TURNS" "HISTORY_TOKENS=${HISTORY_TOKENS:-16000}"
         "TARGET_GN=${TARGET_GN:-0}" "WRAPPER_TIMEOUT_SECS=$WRAPPER_TIMEOUT_SECS" "CONTEXT_RESET=${CONTEXT_RESET:-0}"
         "BARE_ESCROW_CAP=${BARE_ESCROW_CAP:-1.5}" "BALANCE_FLOOR_FLOP=${BALANCE_FLOOR_FLOP:-10}" "CLOSE_EARLY=${CLOSE_EARLY:-0}"

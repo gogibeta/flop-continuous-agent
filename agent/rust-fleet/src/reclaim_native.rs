@@ -2432,7 +2432,7 @@ mod tests {
             escrow_cap: 2.5,
             sdk_fee_max: 1.0,
             sdk_ceiling_mult: 85.0,
-            funded_sdk_approved: false,
+            funded_sdk_approved: false, fee_canary_approved: false,
             max_parallel: 1,
             max_attempts_per_day: 24,
             env: BTreeMap::new(),

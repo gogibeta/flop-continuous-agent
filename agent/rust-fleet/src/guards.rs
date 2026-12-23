@@ -82,11 +82,36 @@ pub fn ceiling_refuse(g: &Guards, mult: Option<f64>) -> bool {
     ceiling_refuse_path(g, mult, false)
 }
 pub fn ceiling_refuse_path(g: &Guards, mult: Option<f64>, sdk_path: bool) -> bool {
+    ceiling_refuse_path_canary(g, mult, sdk_path, false)
+}
+/// #127 fee canary: ONE friend (own run-loop FEE_CANARY_APPROVED=1)
+/// may open at up to the funded 110x ceiling with escrow cap still
+/// 2.5 and bounded attempts/fee-loss (engine). Never SDK escrow.
+pub fn ceiling_refuse_path_canary(g: &Guards, mult: Option<f64>, sdk_path: bool, fee_canary: bool) -> bool {
     match mult {
         None => true,
         Some(m) if sdk_path => m > g.sdk_ceiling_mult_refuse,
+        Some(m) if fee_canary => m > 110.0,
         Some(m) => m >= g.ceiling_mult_refuse,
     }
+}
+/// #127 bounded liveness probe bounds. A funded wallet below the
+/// 10 FLOP floor (or a fee-canary friend above 49x) may still run
+/// single sessions while ALL of these hold: attempts today below
+/// the probe cap, today's non-settled fees below the probe
+/// fee-loss sub-cap (~3 opens at 100x), and post-session free
+/// balance (balance - escrow cap 1.6 - fee) stays >= 3.0 hard
+/// minimum. Worst-case probe burn/day = sub-cap + one fee.
+pub const PROBE_MAX_ATTEMPTS_DAY: u32 = 6;
+pub const PROBE_FEE_LOSS_SUBCAP: f64 = 3.54;
+pub const PROBE_HARD_FREE_MIN: f64 = 3.0;
+pub const PROBE_ESCROW_CAP: f64 = 1.6;
+pub fn probe_allowed(balance: f64, fee: f64, attempts_today: u32, nonsettled_fee_today: f64) -> bool {
+    balance.is_finite()
+        && fee > 0.0
+        && attempts_today < PROBE_MAX_ATTEMPTS_DAY
+        && nonsettled_fee_today < PROBE_FEE_LOSS_SUBCAP
+        && balance - PROBE_ESCROW_CAP - fee >= PROBE_HARD_FREE_MIN
 }
 /// Timeout-fee coefficient (reclaim bridge: timeout fee ~= 0.015016 x
 /// NextFeeMultiplier FLOP). kvzuobai lesson (15 Dec): never open a
@@ -135,15 +160,19 @@ pub fn reclaim_conservative_mult(mult: Option<f64>) -> f64 {
     }
 }
 pub fn reclaim_fee_reserve(known_count: usize, mult: Option<f64>) -> f64 {
-    // #98: cover EVERY parked channel's reclaim fee (cap 3),
-    // not just one — agent-01 held 2 parked channels with
-    // reserve for a single 1.5016 fee. Safer-direction only;
-    // balances today (68/71) make this costless, a drained
-    // wallet is exactly when it matters.
+    // #98: cover EVERY parked channel's reclaim fee (cap 3).
+    // #127: cap the reserved multiplier at the reclaim-trigger
+    // band (38x bulk trigger). Reclaim only ever submits when
+    // fee <= 50% of channel escrow (escrows <=~1.6 => fee <=0.8
+    // => mult <=53x, bulk <=38x); reserving 3 fees at 125x
+    // (5.631 FLOP) reserved money for a reclaim our own guards
+    // forbid, and with floor 10 deadlocked earning for days at
+    // balance ~8. Reserve now max 3 x fee(38x) = 1.712, which
+    // still pays 2-3 dip reclaims when the dip actually comes.
     if known_count == 0 {
         0.0
     } else {
-        TIMEOUT_FEE_COEFF * reclaim_conservative_mult(mult) * known_count.min(3) as f64
+        TIMEOUT_FEE_COEFF * reclaim_conservative_mult(mult).min(38.0) * known_count.min(3) as f64
     }
 }
 /// Reserve for a spend: base mode reserve, raised to cover one
@@ -1592,8 +1621,20 @@ mod tests {
         // cap at 100x; unknown mult conservative 49x
         assert_eq!(reclaim_conservative_mult(Some(500.0)), 125.0); // #98 reserve margin
         assert_eq!(reclaim_conservative_mult(None), 49.0);
-        assert!((spend_reserve(1.2, 1, Some(100.0)) - 1.877).abs() < 1e-9); // 125x clamp
-        assert!((spend_reserve(1.2, 2, Some(100.0)) - 3.754).abs() < 1e-9); // 2 parked
+        // #127: reserve capped at 38x reclaim-trigger band, not 125x
+        assert!((spend_reserve(1.2, 1, Some(100.0)) - 1.2).abs() < 1e-9); // base wins over 0.5706
+        assert!((reclaim_fee_reserve(3, Some(100.0)) - 1.711824).abs() < 1e-9); // 3 x fee(38x), was 5.631
+        assert!((spend_reserve(0.05, 3, Some(100.0)) - 1.711824).abs() < 1e-9);
+        // #127 probe bounds: balance 8.174 fee 1.18 affordable, caps bind
+        assert!(probe_allowed(8.174, 1.18, 0, 0.0));
+        assert!(!probe_allowed(8.174, 1.18, 6, 0.0), "attempt cap");
+        assert!(!probe_allowed(8.174, 1.18, 0, 3.54), "fee-loss sub-cap");
+        assert!(!probe_allowed(5.7, 1.18, 0, 0.0), "hard free min 3.0");
+        assert!(probe_allowed(5.79, 1.18, 0, 0.0));
+        // #127 canary ceiling: 100x allowed, >110 refused, cli unchanged
+        assert!(!ceiling_refuse_path_canary(&g(), Some(100.0), false, true));
+        assert!(ceiling_refuse_path_canary(&g(), Some(110.01), false, true));
+        assert!(ceiling_refuse_path_canary(&g(), Some(100.0), false, false));
         // mult needed: 0.0526 free fits fee only below ~3.47x
         assert!((reclaim_mult_needed(Some(0.0526)).unwrap() - 3.468).abs() < 0.01);
         assert_eq!(reclaim_mult_needed(Some(0.0)), None);

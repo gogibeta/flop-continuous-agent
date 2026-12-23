@@ -92,6 +92,8 @@ pub struct SpendCtx {
     pub excluded_domains: BTreeSet<String>, // parallel siblings: distinct endpoint domain too (#96)
     pub full_context: bool, // #99 auto rung0/1 dossier shape
     pub surge_tier: u8,     // #119 fee-dip tier 0..=3 (fresh sniper state)
+    pub fee_canary: bool,   // #127 one-friend >49x canary (escrow cap still 2.5)
+    pub probe: bool,        // #127 bounded below-floor / canary probe mode
 }
 impl SpendCtx {
     /// Master per-path escrow target: funded = spend_target; low-balance
@@ -936,7 +938,13 @@ impl Engine {
         let n_routable = all.len();
         let mut funded_sorted = all.clone();
         sort_funded(&mut funded_sorted, now);
-        let cheapest_overall: Vec<Value> = funded_sorted.iter().take(5).map(candidate_json).collect();
+        // #127 cheapest_overall must actually be cheapest: funded
+        // sort buried 0.5-escrow proven miners behind 6.4-escrow
+        // high-settle-rate newcomers, making the fleet look
+        // unaffordable when cheap supply existed.
+        let mut cheap_sorted_all = all.clone();
+        cheap_sorted_all.sort_by(|a, b| a.min_escrow.partial_cmp(&b.min_escrow).unwrap_or(std::cmp::Ordering::Equal));
+        let cheapest_overall: Vec<Value> = cheap_sorted_all.iter().take(5).map(candidate_json).collect();
         let mut sorted = all.clone();
         if low_scan {
             sort_low(&mut sorted, now);
@@ -989,6 +997,21 @@ impl Engine {
                 candidates.push(c);
             }
         }
+        // #127 cheap-supply union: proven 14B min<=1.6 miners must
+        // survive truncation (silent pre-filter stall).
+        let mut cheap_sorted: Vec<_> = all.iter()
+            .filter(|c| c.is_14b() && c.min_escrow <= 1.6 && c.settled_count >= 500.0).cloned().collect();
+        crate::candidates::sort_long_offer_fc(&mut cheap_sorted, now, true);
+        let n_cheap_proven = cheap_sorted.len();
+        for c in cheap_sorted.into_iter().take(80) {
+            if !candidates.iter().any(|x| x.miner == c.miner && x.model_hash == c.model_hash) {
+                candidates.push(c);
+            }
+        }
+        st.log("INFO", &format!(
+            "offers funnel127: merged={} candidates_union={} cheap_proven_14b_min<=1.6={} bare_gate={}",
+            n_routable, candidates.len(), n_cheap_proven,
+            all.iter().filter(|c| crate::candidates::bare_gate_ok(c)).count()), now);
         let mut force: Vec<Candidate> = all
             .iter()
             .filter(|c| c.min_escrow <= 0.8)
@@ -1147,7 +1170,7 @@ impl Engine {
         // Effective fee cap is path-specific: funded SDK uses the
         // agent's sdk_fee_max (<=1.38 #118); every other path keeps the
         // fleet CLI fee_max (<=1.0), whatever run-loop.sh says.
-        g.fee_max = if sdk_path { agent.sdk_fee_max } else { self.cfg.guards.fee_max.min(1.0) };
+        g.fee_max = if sdk_path { agent.sdk_fee_max } else if agent.fee_canary_approved { 1.38 } else { self.cfg.guards.fee_max.min(1.0) }; // #127 canary fee gate, escrow cap unchanged
         g
     }
     /// Regime detector state: own settled voucher deltas.
@@ -1256,7 +1279,7 @@ impl Engine {
             None => return true,
         };
         let mult = self.fee_multiplier(now);
-        if ceiling_refuse_path(&g, mult, sdk_path) {
+        if ceiling_refuse_path_canary(&g, mult, sdk_path, st.cfg.fee_canary_approved) {
             return true;
         }
         if sdk_path && high_mult_budget_exhausted(mult, st.attempts(now).count) {
@@ -1628,7 +1651,7 @@ impl Engine {
             ),
             now,
         );
-        if ceiling_refuse_path(g, mult, sdk_path) {
+        if ceiling_refuse_path_canary(g, mult, sdk_path, st.cfg.fee_canary_approved) {
             return refuse(
                 st,
                 &if mult.is_none() {
@@ -1641,9 +1664,30 @@ impl Engine {
             );
         }
         // #108 balance floor hard stop: funded keep 10 FLOP,
-        // friends keep 3 FLOP for reclaim/refill runway.
+        // friends keep 3 FLOP. #127 bounded probe: below-floor
+        // funded (faucet stuck eligible for days, 0 attempts =
+        // stall not safety) and fee-canary friend above 49x may
+        // run single sessions inside probe_allowed bounds
+        // (<=6 attempts/day, non-settled fees <3.54/day, post
+        // free >=3.0 at escrow cap 1.6). Outside bounds the
+        // floor refuses exactly as before.
         let balance_floor = if st.cfg.funded_sdk_approved { 10.0 } else { 3.0 };
-        if !low && !starter && balance < balance_floor {
+        let probe_mode = !low && !starter && ((st.cfg.funded_sdk_approved && balance < balance_floor)
+            || (st.cfg.fee_canary_approved && mult.map(|m| m >= 49.0).unwrap_or(false)));
+        if probe_mode && !probe_allowed(balance, fee, attempts.count, st.nonsettled_fee_today(now)) {
+            return refuse(st, &format!(
+                "probe bounds exhausted (balance={:.6} fee={:.6} attempts_today={}/{} nonsettled_fee_today={:.6}/{} hard_free_min={}); refill/dip/reset first, no burn",
+                balance, fee, attempts.count, PROBE_MAX_ATTEMPTS_DAY,
+                st.nonsettled_fee_today(now), PROBE_FEE_LOSS_SUBCAP, PROBE_HARD_FREE_MIN));
+        }
+        if probe_mode {
+            st.log("INFO", &format!(
+                "spend: #127 probe mode (below_floor={} fee_canary={} balance={:.6} attempts_today={}/{} nonsettled_fee_today={:.6}/{}) single session, escrow cap {}",
+                (balance < balance_floor) as u8, st.cfg.fee_canary_approved as u8, balance,
+                attempts.count, PROBE_MAX_ATTEMPTS_DAY, st.nonsettled_fee_today(now),
+                PROBE_FEE_LOSS_SUBCAP, PROBE_ESCROW_CAP), now);
+        }
+        if !low && !starter && !probe_mode && balance < balance_floor {
             return refuse(st, &format!(
                 "balance floor {:.1} FLOP (balance={:.6}); reclaim/refill first, no burn",
                 balance_floor, balance));
@@ -1702,6 +1746,7 @@ impl Engine {
         let parallel_proven = sdk_path
             && st.cfg.funded_sdk_approved
             && esc_state.parallel_unlocked;
+        let parallel = if probe_mode { 1 } else { parallel }; // #127 probe single
         let ctx = SpendCtx {
             balance,
             fee,
@@ -1734,6 +1779,8 @@ impl Engine {
             excluded_domains: BTreeSet::new(),
             full_context: auto_rung.map(|r| escalation::rung(r).full_context).unwrap_or(false),
             surge_tier,
+            fee_canary: st.cfg.fee_canary_approved,
+            probe: probe_mode,
         };
         // High-mult probe budget (funded SDK): breakeven settle is
         // ~52% at 100x escrow5 vs ~26% at 42x, so above 85x only
@@ -2328,6 +2375,7 @@ impl Engine {
                 single_fallback_reason: String::new(),
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: true,
+                fee_canary: false,
                 sizing_reason: format!(
                     "bare117[rate={:.0} floor={:.4} escrow={:.2} duration={} turns={} target_gn={:.0} safe_max_v={:.3} tier_ok={} backlog_tier={} allowance_gn={:.0} settle_wait={:.0}s cycle_est={:.0}s ev_h={:.4} ev_flop={:.4} rel={:.3} ready24h={} min_escrow_offer={:.2} offers={:.0} close_early={} max_tokens={}]",
                     rate, plan.floor, plan.escrow, plan.duration, plan.turns, plan.target_gn, plan.safe_max_v, plan.tier_ok as u8, self.backlog_tier_of(&cand.miner, ctx.now), plan.allowance_gn,
@@ -2543,6 +2591,7 @@ impl Engine {
                 single_fallback_reason: fallback_reason,
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
+            fee_canary: ctx.fee_canary,
                 sizing_reason: self.sizing_reason(ctx, escrow, "qwen/qwen3-14b", choice.cap_gflops, &sizing),
                 context_tokens: self.ctx_context(ctx, "qwen/qwen3-14b"),
                 cap_gflops: choice.cap_gflops,
@@ -2672,6 +2721,7 @@ impl Engine {
             single_fallback_reason: if ctx.turns > 1 { "force_maxTurns1".into() } else { "explicit_off".into() },
             prompt_idx: ctx.prompt_idx,
             sdk_path: ctx.sdk_path,
+            fee_canary: ctx.fee_canary,
             sizing_reason: sizing.reason.clone(),
             context_tokens: context_tokens_for_turns(1, &pick.model),
             cap_gflops: None,
@@ -2984,6 +3034,7 @@ impl Engine {
                 single_fallback_reason: fallback_reason,
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
+            fee_canary: ctx.fee_canary,
                 sizing_reason: self.sizing_reason(ctx, escrow, &cand.model_slug, cand.cap_gflops, &sizing),
                 context_tokens: self.ctx_context(ctx, &cand.model_slug),
                 cap_gflops: cand.cap_gflops,
@@ -3226,7 +3277,8 @@ impl Engine {
                 None => true,
                 Some(r) => {
                     fee_too_high_shape(g, req.escrow, Some(r.fee), if req.full_context { Some(escalation::tariff_escrow_floor(req.target_gn, 0.0)) } else if req.turns >= 2 { Some(0.5) } else { None })
-                        || ceiling_refuse_path(g, mult_now, ctx.sdk_path)
+                        || ceiling_refuse_path_canary(g, mult_now, ctx.sdk_path, ctx.fee_canary)
+                        || (ctx.probe && st.nonsettled_fee_today(now_epoch()) >= PROBE_FEE_LOSS_SUBCAP)
                         || ctx.balance - req.escrow - r.fee
                             < funded_reserve(g, ctx.balance, mult_now).max(recheck_reserve)
                 }
@@ -3399,7 +3451,8 @@ impl Engine {
         env.insert("FUNDED_SDK".into(), if req.sdk_path { "1".into() } else { "0".into() });
         env.insert("SDK_MAX_MULT".into(), if req.sdk_path {
             g.sdk_ceiling_mult_refuse.to_string()
-        } else { "48".into() });
+        } else if req.fee_canary { "110".into() } else { "48".into() });
+        env.insert("FEE_CANARY".into(), if req.fee_canary && !req.sdk_path { "1".into() } else { "0".into() });
         env.insert("VIA".into(), req.via.clone());
         // #116 bare guards re-enforced in wrapper+bridge:
         // funded-only, escrow<=1.5, balance floor 10, close-early A/B.
@@ -5237,15 +5290,15 @@ mod tests {
         let g = crate::config::Guards::default();
         // funded: cap target, chosen max(target, live_min)
         let ctx = SpendCtx { balance: 41.91, fee: 0.44, reserve: 1.2, floor: 0.6,
-            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new(), full_context: false, surge_tier: 0 };
+            ratio_floor: 0.88, target: 2.5, low: false, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new(), full_context: false, surge_tier: 0, fee_canary: false, probe: false };
         assert_eq!(ctx.escrow_for(&g, 0.98, 0.98), 2.5);
         // low dip: prefer 0.6 when covered
         let ctx = SpendCtx { balance: 0.85, fee: 0.09, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new(), full_context: false, surge_tier: 0 };
+            ratio_floor: 0.5, target: 0.5, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new(), full_context: false, surge_tier: 0, fee_canary: false, probe: false };
         assert_eq!(ctx.escrow_for(&g, 0.5, 0.5), 0.6);
         // low #58: fee 0.27 -> escrow 0.54, affordable at balance 0.90
         let ctx = SpendCtx { balance: 0.90, fee: 0.27, reserve: 0.05, floor: 0.5,
-            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new(), full_context: false, surge_tier: 0 };
+            ratio_floor: 0.54, target: 0.54, low: true, starter: false, sdk_path: false, escrow_cap: 2.5, regime_ratio: None, measured_value: None, prompt_tokens: 1600.0, attempts: 0, prompt_idx: 0, mult: None, now: 0, parallel: 1, parallel_proven: false, turns: 1, auto_rung: None, target_gn: 0.0, duration_wanted: 0, ema_latency_secs: 90.0, excluded_miners: BTreeSet::new(), excluded_domains: BTreeSet::new(), full_context: false, surge_tier: 0, fee_canary: false, probe: false };
         assert!((ctx.escrow_for(&g, 0.5, 0.5) - 0.54).abs() < 1e-9);
         assert!(ctx.affordable(&g, 0.54));
         // live_min above target wins, then affordability decides

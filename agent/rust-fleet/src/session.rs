@@ -40,6 +40,7 @@ pub struct SessionRequest {
     pub backlog_tier: i8, // #117 backlog/recency tier at pick: 0 pass, 1 unknown, 2 fail
     pub eff_rate: f64, // #117 reservation/cap rate at pick (0 unknown)
     pub safe_max_v: f64, // #117 adaptive-target voucher ceiling at pick
+    pub fee_canary: bool, // #127 canary friend >49x (wrapper/bridge caps)
 }
 
 /// Session-open mode per agent (15 Dec 2026): state/session_open_mode

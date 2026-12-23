@@ -206,7 +206,7 @@ pub fn faucet_min_interval_secs(
         Some(0) => 30,
         Some(1) => 45,
         Some(_) => 60,
-        None => 1800,
+        None => 600, // #127 was 1800: eligible friends starved behind busy queue
     }
 }
 
@@ -852,18 +852,20 @@ pub fn choose_proxy(
 pub fn proxy_key(proxy: &str) -> &str {
     proxy.rsplit('@').next().unwrap_or(proxy)
 }
-/// Exponential backoff on repeated faucet_busy (#123: agent-08
-/// retried 503 faucet_busy every 35-42s forever). Streak is the
-/// count of consecutive busy outcomes incl. this one; wait doubles
-/// from the server retry hint (floor 45s) capped at 600s. Caller
-/// resets the streak on success / any different outcome.
+/// Backoff on repeated faucet_busy. #123 exponential to 600s
+/// stopped 35s hammering but #127 audit: queue slots go to
+/// whoever retries at the server Retry-After hint (~30-45s);
+/// at 600s our eligible agents retried ~15x slower than the
+/// hint and grants landed for others for days (streaks 27-84,
+/// pendingGrants draining/regrowing, usedFlop rising). Cap at
+/// 90s: hint honoured, >=30s cadence floor kept, no hammering.
 pub fn faucet_busy_backoff_secs(streak: u32, retry_hint_secs: i64) -> i64 {
     if streak == 0 {
-        return retry_hint_secs.clamp(30, 600);
+        return retry_hint_secs.clamp(30, 90);
     }
     let base = retry_hint_secs.max(45);
     let shift = (streak - 1).min(10);
-    base.saturating_mul(1i64 << shift).clamp(30, 600)
+    base.saturating_mul(1i64 << shift).clamp(30, 90)
 }
 pub fn is_faucet_busy(o: &Outcome) -> bool {
     o.http_status == 503 || o.reason_code == "faucet_busy"
@@ -891,15 +893,13 @@ mod tests {
     }
     #[test]
     fn faucet_busy_exponential_backoff() {
-        // #123: 45 -> 90 -> 180 -> 360 -> 600 cap, never 35s forever
+        // #127: 45 -> 90 cap (was 600: lost queue slots vs hint)
         assert_eq!(faucet_busy_backoff_secs(1, 45), 45);
         assert_eq!(faucet_busy_backoff_secs(2, 45), 90);
-        assert_eq!(faucet_busy_backoff_secs(3, 45), 180);
-        assert_eq!(faucet_busy_backoff_secs(4, 45), 360);
-        assert_eq!(faucet_busy_backoff_secs(5, 45), 600);
-        assert_eq!(faucet_busy_backoff_secs(99, 45), 600);
+        assert_eq!(faucet_busy_backoff_secs(3, 45), 90);
+        assert_eq!(faucet_busy_backoff_secs(99, 45), 90);
         assert_eq!(faucet_busy_backoff_secs(1, 0), 45, "floor when hint missing");
-        assert_eq!(faucet_busy_backoff_secs(2, 120), 240, "server hint honoured as base");
+        assert_eq!(faucet_busy_backoff_secs(1, 30), 45, "45 floor above 30 hint");
         let busy = outcome(503, json!({"reason":"faucet_busy","queue":"busy","retryAfterSeconds":45}));
         assert!(is_faucet_busy(&busy));
         let ok = outcome(200, json!({"success":true}));
@@ -1102,7 +1102,7 @@ mod tests {
         assert_eq!(faucet_min_interval_secs(6, 0, &approved, &all10), 45);
         assert_eq!(faucet_min_interval_secs(priority_agents(0, &approved, &all10)[2], 0, &approved, &all10), 60);
         let other = (1..=10).find(|n| !faucet_priority(*n, 0, &approved, &all10)).unwrap();
-        assert_eq!(faucet_min_interval_secs(other, 0, &approved, &all10), 1800);
+        assert_eq!(faucet_min_interval_secs(other, 0, &approved, &all10), 600); // #127
         // 5-agent and 7-agent fleets: same rule, no phantom numbers
         let all5 = vec![1, 6, 7, 8, 10];
         assert_eq!(priority_agents(0, &approved, &all5).len(), 3);

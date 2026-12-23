@@ -207,6 +207,10 @@ pub struct AgentConfig {
     /// a human sets this per agent (live: agent-01/06 only).
     /// Process env can never set it (anti-leak, like the caps).
     pub funded_sdk_approved: bool,
+    /// #127 FEE_CANARY_APPROVED=1 in own run-loop.sh only: one
+    /// friend may open above 49x up to 110x/fee1.38, escrow cap
+    /// stays 2.5, bounded probe attempts/fee-loss in engine.
+    pub fee_canary_approved: bool,
     /// MAX_PARALLEL_SESSIONS in own run-loop.sh only (1..=6, #108
     /// default 1). Funded-sdk approved <=6; friends auto <=3;
     /// low/starter/canary/probe always 1; fleet cap 16.
@@ -390,6 +394,10 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
         .get("FUNDED_SDK_APPROVED")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
+    let fee_canary_approved = run_loop_env
+        .get("FEE_CANARY_APPROVED")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
     let max_attempts_per_day = run_loop_env
         .get("MAX_SPENDS_PER_DAY")
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -408,10 +416,11 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
     // caps had the same shape and were already read pre-merge.
     // Protected keys are restored from run-loop (or removed) after
     // the merge so agent.env can never carry a leaked value.
-    const PROTECTED: [&str; 7] = [
+    const PROTECTED: [&str; 8] = [
         "MAX_SPENDS_PER_DAY",
         "FLOP_SESSION_MODE",
         "FUNDED_SDK_APPROVED",
+        "FEE_CANARY_APPROVED",
         "SPEND_MAX_ESCROW_FLOP",
         "SDK_FEE_MAX_FLOP",
         "SDK_MAX_MULT",
@@ -490,6 +499,7 @@ pub fn discover_agent(root: &Path, num: u32, process_env: &BTreeMap<String, Stri
         sdk_fee_max,
         sdk_ceiling_mult,
         funded_sdk_approved,
+        fee_canary_approved,
         max_parallel,
         max_attempts_per_day,
         env,
@@ -745,6 +755,7 @@ mod tests {
             sdk_fee_max: 1.0,
             sdk_ceiling_mult: 85.0,
             funded_sdk_approved: false,
+            fee_canary_approved: false,
             max_parallel: 1,
             max_attempts_per_day: 24,
             env: BTreeMap::new(),
