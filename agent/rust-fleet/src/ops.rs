@@ -33,9 +33,22 @@ pub fn tmux_sessions() -> Vec<String> {
         })
         .unwrap_or_default()
 }
+/// True when something accepts TCP on 127.0.0.1:port (dashboard
+/// liveness when tmux cannot be queried).
+pub fn port_listening(port: u16) -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
+}
 /// Watchdog decision table (watchdog.sh): faucet heartbeat >600s stale ->
 /// restart faucet only; sniper heartbeat >300s -> restart sniper only;
 /// missing session -> revive. Missing heartbeat never kills.
+/// #129: a FRESH heartbeat also proves liveness without a tmux
+/// session — after a container restart the entrypoint revives the
+/// daemon/dashboards directly (not via tmux) and tmux list-sessions
+/// can fail with "access not allowed" under proot peer-cred checks,
+/// so tmux-only liveness revive-looped duplicates every minute
+/// (daemon lock / dashboard bind correctly rejected them).
 pub fn watchdog_decide(
     name: &str,
     session_alive: bool,
@@ -48,16 +61,18 @@ pub fn watchdog_decide(
     } else {
         None
     };
-    let action = if !session_alive {
+    let heartbeat_fresh = age.map(|a| a <= stale_after).unwrap_or(false);
+    let alive = session_alive || heartbeat_fresh;
+    let action = if !alive {
         "revive"
-    } else if age.map(|a| a > stale_after).unwrap_or(false) {
+    } else if session_alive && age.map(|a| a > stale_after).unwrap_or(false) {
         "restart-stale"
     } else {
         "ok"
     };
     ServiceCheck {
         name: name.to_string(),
-        alive: session_alive,
+        alive,
         heartbeat_age: age,
         action: action.to_string(),
     }
@@ -90,10 +105,17 @@ pub fn watchdog_scan(cfg: &FleetConfig, execute: bool) -> Vec<ServiceCheck> {
             now,
             900,
         ));
-        checks.push(watchdog_decide("flop-dash", has("flop-dash"), 0, now, i64::MAX));
+        checks.push(watchdog_decide(
+            "flop-dash",
+            has("flop-dash") || port_listening(dashboard_port_env("DASHBOARD_PORT", 8080)),
+            0,
+            now,
+            i64::MAX,
+        ));
         checks.push(watchdog_decide(
             "flop-dash-pub",
-            has("flop-dash-pub"),
+            has("flop-dash-pub")
+                || port_listening(dashboard_port_env("DASHBOARD_PUBLIC_PORT", 27117)),
             0,
             now,
             i64::MAX,
@@ -662,6 +684,13 @@ mod tests {
         assert_eq!(watchdog_decide("flop-faucet", true, now - 60, now, 600).action, "ok");
         assert_eq!(watchdog_decide("flop-faucet", true, 0, now, 600).action, "ok", "missing heartbeat never kills");
         assert_eq!(watchdog_decide("flop-fee-sniper", true, now - 301, now, 300).action, "restart-stale");
+        // #129: no tmux session but fresh heartbeat = alive (entrypoint
+        // revival / tmux access-not-allowed); stale heartbeat revives.
+        let c = watchdog_decide("flop-rust", false, now - 18, now, 900);
+        assert!(c.alive);
+        assert_eq!(c.action, "ok");
+        assert_eq!(watchdog_decide("flop-rust", false, now - 901, now, 900).action, "revive");
+        assert_eq!(watchdog_decide("flop-rust", false, 0, now, 900).action, "revive");
     }
     #[test]
     fn hourly_schedule() {
