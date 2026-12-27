@@ -383,6 +383,14 @@ if (env.AGENT && pair.address !== env.AGENT) {
   fail(`keystore address ${pair.address} does not match AGENT ${env.AGENT} — refusing`);
 }
 
+// #131 enclaveKey must be 32 bytes non-zero pre-open (empty
+// Uint8Array is truthy and previously locked escrow first).
+const validEnclaveKey = (k) => {
+  try {
+    const b = k instanceof Uint8Array ? k : (Array.isArray(k) ? Uint8Array.from(k) : null);
+    return !!b && b.length === 32 && b.some((x) => x !== 0);
+  } catch { return false; }
+};
 const sameAccount = (a, b) => u8aEq(
   typeof a === 'string' ? decodeAddress(a) : a,
   typeof b === 'string' ? decodeAddress(b) : b,
@@ -459,6 +467,19 @@ try {
   // fails closed. Returns {ok} or {ok:false, reason}.
   const recheckBeforeOpen = async (offer) => {
     try {
+      // #131 fee/mult recheck immediately before open (was once,
+      // before offer fetch/POST; direct chain open bypasses SDK
+      // maxFeeMultiplierRaw assert). Same ceilings, exit-75 class.
+      const q = client.api?.query?.transactionPayment?.nextFeeMultiplier;
+      if (typeof q !== 'function') return { ok: false, reason: 'fee multiplier query unavailable at recheck' };
+      const multNow = BigInt(String(await retry429(() => q(), 'recheckMult')));
+      if (multNow > sdkMaxMult * SCALE) {
+        return { ok: false, reason: `fee_ceiling multiplier ${(Number(multNow) / 1e18).toFixed(2)}x exceeds ceiling ${sdkMaxMult}x at recheck` };
+      }
+      const liveFeeNow = 0.0118 * (Number(multNow) / 1e18);
+      if (liveFeeNow > feeMax + 0.02 || (!tariffExempt && liveFeeNow > 0.5 * escrowFlop + 0.02)) {
+        return { ok: false, reason: `fee_ceiling live fee ~${liveFeeNow.toFixed(4)} exceeds fee_max ${feeMax} or 50% escrow at recheck` };
+      }
       const header = await retry429(() => client.api.rpc.chain.getHeader(), 'recheckHead');
       const bestHash = header.hash;
       const bestBlock = BigInt(header.number.toString());
@@ -530,7 +551,7 @@ try {
   let headBlock = 0n;
   try { headBlock = BigInt(String(await retry429(() => client.api.query.system.number(), 'head'))); } catch (e) { throw new Error(`RPC_FAILED head block unreadable, expiry gate fail-closed pre-open: ${e?.message || e}`); }
   const mine = offers.filter(({ offer }) => sameAccount(offer.miner, miner));
-  const pickSigned = (list) => list.filter(({ offer }) => !offer.forward
+  const pickSigned = (list) => list.filter(({ offer }) => validEnclaveKey(offer.enclaveKey) && !offer.forward
     && u8aEq(offer.modelHash, identity.modelHash) && offer.precision === identity.precision
     && offer.minEscrow <= maxFlopRaw
     && offer.maxTurns >= (turns >= 17 ? 64 : turns)
@@ -582,13 +603,13 @@ try {
         const text = await cappedOfferText(resp, 16 * 1024);
         if (text !== undefined) {
           const fresh = offerFromRow(JSON.parse(text));
-          if (sameAccount(fresh.offer.miner, miner) && u8aEq(fresh.offer.modelHash, identity.modelHash)) enclaveKey = fresh.offer.enclaveKey;
+          if (sameAccount(fresh.offer.miner, miner) && u8aEq(fresh.offer.modelHash, identity.modelHash) && validEnclaveKey(fresh.offer.enclaveKey)) enclaveKey = fresh.offer.enclaveKey;
           console.error(`sdk multi bridge: bare POST /session/offer enclave pinned=${!!enclaveKey}`);
         }
       } else console.error(`sdk multi bridge: bare POST /session/offer status=${resp.status}`);
     } catch (e) { console.error(`sdk multi bridge: bare POST /session/offer failed ${String(e?.message || e).slice(0, 120)}`); }
     if (!enclaveKey) {
-      const listed = mine.find(({ offer }) => !offer.forward && u8aEq(offer.modelHash, identity.modelHash)
+      const listed = mine.find(({ offer }) => validEnclaveKey(offer.enclaveKey) && !offer.forward && u8aEq(offer.modelHash, identity.modelHash)
         && offer.precision === identity.precision && BigInt(offer.expiry ?? 0) > headBlock);
       if (listed) enclaveKey = listed.offer.enclaveKey;
     }
@@ -616,7 +637,7 @@ try {
         }
       } catch (e) { console.error(`sdk multi bridge: bare info-proof failed ${String(e?.message || e).slice(0, 120)}`); }
     }
-    if (!enclaveKey) throw new Error('bare open refused pre-open: no fresh/live offer or info-proof to pin enclave key; no channel submitted');
+    if (!validEnclaveKey(enclaveKey)) throw new Error('bare open refused pre-open: no valid 32-byte non-zero enclave key from fresh/live offer or info-proof; no channel submitted');
     // Miner rejects /session/open when escrow < its minimum
     // (live 20 Dec: min 5.5 vs escrow 1.45, fee sunk, escrow
     // reclaim). Known listed-offer minimum above escrow =
@@ -646,11 +667,13 @@ try {
     if (maxFlopRaw * 100n < floorRaw * 102n) throw new Error(`bare escrow ${escrowFlop} below live floor ${(Number(floorRaw)/1e18).toFixed(4)} x1.02 (rate=${rate} duration=${rt.maxDuration} tariff=${tariff}); no channel submitted`);
     const freeRaw = BigInt(acct.data.free.toString());
     const balFloor = Number(env.BALANCE_FLOOR_FLOP || '10');
+    // #131 daemon passes decided floor (probe 3.0, else 10); reject others fail-closed
+    if (![3, 10].includes(balFloor)) throw new Error(`BALANCE_FLOOR_FLOP must be 3 (probe) or 10, got ${env.BALANCE_FLOOR_FLOP}; no channel submitted`);
     const feeRaw = BigInt(Math.ceil(feeEstimate * 1e18));
     if (freeRaw - maxFlopRaw - feeRaw < BigInt(Math.floor(balFloor * 1e18))) throw new Error(`bare open refused: balance ${(Number(freeRaw)/1e18).toFixed(3)} - escrow ${escrowFlop} - fee ${feeEstimate} below floor ${balFloor}; no channel submitted`);
     console.error(`sdk multi bridge: bare open rate=${rate} cap=${cap} duration=${rt.maxDuration} floor=${(Number(floorRaw)/1e18).toFixed(4)} escrow=${escrowFlop} allowance_gn=${rate * rt.maxDuration} maxTurns=${turns}`);
     const recheck = await recheckBeforeOpen(null);
-    if (!recheck.ok) fail(`capacity pre-open recheck124: ${recheck.reason}; no channel submitted`, 75);
+    if (!recheck.ok) fail(`${recheck.reason.startsWith('fee_ceiling') ? 'fee ceiling' : 'capacity'} pre-open recheck131: ${recheck.reason}; no channel submitted`, 75);
     const nonce = BigInt(u8aToHex(randomAsU8a(8)));
     const expectedId = channelIdV1(rt.genesisHash, decodeAddress(rt.agentAddress), decodeAddress(miner), nonce);
     let openedTx;
@@ -710,7 +733,7 @@ try {
   }
   if (!openedTx) {
     const msg = String(lastCause?.message || lastCause || '');
-    if (msg.startsWith('recheck124')) fail(`${msg.includes('nonce_used') ? 'nonce_used' : 'capacity'} pre-open ${msg}; no channel submitted`, 75);
+    if (msg.startsWith('recheck124')) fail(`${msg.includes('nonce_used') ? 'nonce_used' : msg.includes('fee_ceiling') ? 'fee ceiling' : 'capacity'} pre-open ${msg}; no channel submitted`, 75);
     throw new Error(`all ${Math.min(3, signedList.length)} offers invalid-tx (ancient birth); no channel submitted`, { cause: lastCause });
   }
   channelId = openedTx.channelId;

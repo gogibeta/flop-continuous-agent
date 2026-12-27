@@ -106,6 +106,22 @@ pub const PROBE_MAX_ATTEMPTS_DAY: u32 = 6;
 pub const PROBE_FEE_LOSS_SUBCAP: f64 = 3.54;
 pub const PROBE_HARD_FREE_MIN: f64 = 3.0;
 pub const PROBE_ESCROW_CAP: f64 = 1.26; // #127b max auto cheap escrow observed; 1.6 blocked agent-01 probe2 at 5.748 (free 2.97<3) though actual escrow ~1.01
+/// #131: probe escrow cap is enforced, not just arithmetic.
+/// Effective cap in probe mode; live_min above it must reject,
+/// never escrow above it.
+pub fn probe_effective_escrow_cap(normal_cap: f64, probe: bool) -> f64 {
+    if probe { normal_cap.min(PROBE_ESCROW_CAP) } else { normal_cap }
+}
+pub fn probe_escrow_ok(balance: f64, fee: f64, escrow: f64) -> bool {
+    balance.is_finite() && fee.is_finite() && escrow.is_finite()
+        && escrow <= PROBE_ESCROW_CAP + 1e-9
+        && balance - escrow - fee >= PROBE_HARD_FREE_MIN
+}
+/// Cap a sized escrow for probe: Some(capped) when live_min fits
+/// under the cap, None when live_min itself exceeds it (reject).
+pub fn probe_cap_escrow(sized: f64, live_min: f64) -> Option<f64> {
+    if live_min > PROBE_ESCROW_CAP + 1e-9 { None } else { Some(sized.min(PROBE_ESCROW_CAP)) }
+}
 pub fn probe_allowed(balance: f64, fee: f64, attempts_today: u32, nonsettled_fee_today: f64) -> bool {
     balance.is_finite()
         && fee > 0.0
@@ -1631,6 +1647,14 @@ mod tests {
         assert!(!probe_allowed(8.174, 1.18, 0, 3.54), "fee-loss sub-cap");
         assert!(!probe_allowed(5.43, 1.18, 0, 0.0), "hard free min 3.0 at escrow cap 1.26");
         assert!(probe_allowed(5.748, 1.18, 1, 2.36), "agent-01 probe2 after TOPLOC miss");
+        // #131 probe escrow cap enforced with actual escrow/fee
+        assert!(!probe_escrow_ok(5.8, 1.18, 2.5), "live-min 2.5 probe must not open");
+        assert!(probe_escrow_ok(5.8, 1.18, 1.26), "escrow exactly cap passes");
+        assert!(!probe_escrow_ok(5.8, 1.60, 1.26), "fee rise plan->prepare refuses");
+        assert_eq!(probe_cap_escrow(2.5, 0.5), Some(1.26));
+        assert_eq!(probe_cap_escrow(0.5, 2.5), None);
+        assert_eq!(probe_effective_escrow_cap(27.0, true), 1.26);
+        assert_eq!(probe_effective_escrow_cap(27.0, false), 27.0);
         // #127 canary ceiling: 100x allowed, >110 refused, cli unchanged
         assert!(!ceiling_refuse_path_canary(&g(), Some(100.0), false, true));
         assert!(ceiling_refuse_path_canary(&g(), Some(110.01), false, true));

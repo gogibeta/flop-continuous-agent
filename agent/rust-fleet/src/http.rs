@@ -26,6 +26,12 @@ impl HttpResponse {
     }
 }
 
+/// #131 per-endpoint external buffering caps. curl
+/// --max-filesize stops the transfer; the reader cap is the
+/// belt-and-braces bound if a server lies about length.
+pub const MAX_GET_BYTES: usize = 8 * 1024 * 1024; // mailbox/catalog pages
+pub const MAX_POST_BYTES: usize = 1024 * 1024; // info-proof etc.
+pub const MAX_FAUCET_BYTES: usize = 256 * 1024;
 pub trait Transport: Send + Sync {
     fn get(&self, url: &str, timeout_secs: u64) -> Option<HttpResponse>;
     fn post_json(&self, url: &str, body: &Value, timeout_secs: u64) -> Option<HttpResponse>;
@@ -97,10 +103,7 @@ impl CurlTransport {
         // block curl until the deadline kill.
         let mut stdout = child.stdout.take()?;
         let reader = std::thread::spawn(move || {
-            use std::io::Read;
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
+            crate::session::read_capped(stdout, MAX_GET_BYTES + 64 * 1024)
         });
         let deadline = Instant::now() + Duration::from_secs(timeout_secs + 5);
         loop {
@@ -200,6 +203,8 @@ pub fn curl_faucet(
         "-sS",
         "-m",
         &timeout_secs.to_string(),
+        "--max-filesize",
+        &MAX_FAUCET_BYTES.to_string(),
         "-D",
         "-",
         "-X",
@@ -235,13 +240,16 @@ pub fn curl_faucet(
             let _ = stdin.write_all(body.as_bytes());
         }
     }
-    // curl -m bounds the wait; drain via wait_with_output (body small).
-    let out = child.wait_with_output().map_err(|_| -1)?;
-    let exit = out.status.code().unwrap_or(-1);
+    // curl -m bounds the wait; drain capped (#131).
+    let stdout = child.stdout.take().ok_or(-1)?;
+    let reader = std::thread::spawn(move || crate::session::read_capped(stdout, MAX_FAUCET_BYTES + 64 * 1024));
+    let status = child.wait().map_err(|_| -1)?;
+    let out_stdout = reader.join().map_err(|_| -1)?;
+    let exit = status.code().unwrap_or(-1);
     if exit != 0 {
         return Err(exit);
     }
-    let mut resp = parse_curl_output(&String::from_utf8_lossy(&out.stdout));
+    let mut resp = parse_curl_output(&String::from_utf8_lossy(&out_stdout));
     resp.curl_exit = exit;
     Ok(resp)
 }
@@ -252,6 +260,8 @@ impl Transport for CurlTransport {
                 "-sS".into(),
                 "-m".into(),
                 timeout_secs.to_string(),
+                "--max-filesize".into(),
+                MAX_GET_BYTES.to_string(),
                 "-D".into(),
                 "-".into(),
                 "-H".into(),
@@ -271,6 +281,8 @@ impl Transport for CurlTransport {
             "-sS",
             "-m",
             &timeout_secs.to_string(),
+            "--max-filesize",
+            &MAX_POST_BYTES.to_string(),
             "-D",
             "-",
             "-X",
@@ -294,8 +306,11 @@ impl Transport for CurlTransport {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(body.to_string().as_bytes());
         }
-        let out = child.wait_with_output().ok()?;
-        Some(parse_curl_output(&String::from_utf8_lossy(&out.stdout)))
+        let stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || crate::session::read_capped(stdout, MAX_POST_BYTES + 64 * 1024));
+        let _ = child.wait();
+        let buf = reader.join().ok()?;
+        Some(parse_curl_output(&String::from_utf8_lossy(&buf)))
     }
 }
 

@@ -80,6 +80,15 @@ pub fn parse_http_date(s: &str) -> Option<i64> {
     let (h, mi, se): (i64, i64, i64) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
     Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se)
 }
+/// Char-boundary-safe prefix: first `n` chars, never a byte slice
+/// through a multibyte char (#131: external strings under
+/// panic=abort — catalog account / miner / sig_hash).
+pub fn truncate_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
 pub fn date_utc(epoch: i64) -> String {
     let (y, m, d) = civil_from_days(epoch.div_euclid(86_400));
     format!("{:04}-{:02}-{:02}", y, m, d)
@@ -102,20 +111,26 @@ pub fn parse_iso(s: &str) -> Option<i64> {
         let mi: i64 = s.get(14..16)?.parse().ok()?;
         let se: i64 = s.get(17..19)?.parse().ok()?;
         secs += h * 3600 + mi * 60 + se;
-        // timezone offset
-        let rest = &s[19..];
+        // timezone offset (#131: .get + digit/range validation —
+        // byte-slicing external tz text panicked on multibyte).
+        let rest = s.get(19..)?;
         if let Some(pos) = rest.rfind(['+', '-']) {
             let off = &rest[pos..];
-            if off.len() >= 6 && off.as_bytes()[3] == b':' {
-                if let (Ok(oh), Ok(om)) = (off[1..3].parse::<i64>(), off[4..6].parse::<i64>()) {
-                    let delta = oh * 3600 + om * 60;
-                    if off.starts_with('+') {
-                        secs -= delta;
-                    } else {
-                        secs += delta;
-                    }
-                }
+            let oh_s = off.get(1..3)?;
+            let om_s = off.get(4..6)?;
+            if off.as_bytes().get(3) != Some(&b':')
+                || !oh_s.bytes().all(|b| b.is_ascii_digit())
+                || !om_s.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
             }
+            let oh: i64 = oh_s.parse().ok()?;
+            let om: i64 = om_s.parse().ok()?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let delta = oh * 3600 + om * 60;
+            if off.starts_with('+') { secs -= delta; } else { secs += delta; }
         }
     }
     Some(secs)
@@ -556,6 +571,17 @@ mod tests {
         assert!(atomic_write_str_fast_if_changed(&p, "b").unwrap());
         assert!(!atomic_write_str_fast_if_changed(&p, "b").unwrap());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "b");
+    }
+    #[test]
+    fn truncate_and_iso_multibyte_safe() {
+        // #131 external-string slicing panics
+        assert_eq!(truncate_chars("ééééééééééééé", 12), "éééééééééééé");
+        assert_eq!(truncate_chars("abc", 12), "abc");
+        assert_eq!(truncate_chars("İİİİİİİİ", 8), "İİİİİİİİ");
+        assert_eq!(parse_iso("2026-12-27T12:34:56+12:3é"), None);
+        assert_eq!(parse_iso("2026-12-27T12:34:56+99:99"), None);
+        assert!(parse_iso("2026-12-27T12:34:56+05:30").is_some());
+        assert!(parse_iso("2026-12-27T12:34:56Z").is_some());
     }
     #[test]
     fn amount_normalization() {

@@ -181,6 +181,10 @@ impl SpendCtx {
             None
         };
         let floor = if self.full_context { self.floor.min(0.5) } else { self.floor };
+        // #131 probe: actual escrow cap + hard-min with plan fee
+        if self.probe && !crate::guards::probe_escrow_ok(self.balance, self.fee, escrow) {
+            return false;
+        }
         !fee_too_high_shape(g, escrow, Some(self.fee), tariff)
             && spend_covered(g, Some(self.balance), escrow, self.fee, self.reserve, floor)
     }
@@ -813,7 +817,7 @@ impl Engine {
             ),
         };
         // live-pick (force candidate + fee source); last-good file kept
-        let live_pick = match self.live_pick_snapshot() {
+        let mut live_pick = match self.live_pick_snapshot() {
             Some((v, age)) => {
                 st.put_json("live-pick.json", &v);
                 Some((v, age))
@@ -837,7 +841,7 @@ impl Engine {
             ),
             20,
         );
-        let catalog = match &cat_pick {
+        let mut catalog = match &cat_pick {
             Some(v) => {
                 st.put_json("catalog-pick.json", v);
                 let choices: Vec<_> = catalog_choices(v, cap)
@@ -871,7 +875,7 @@ impl Engine {
                         &format!(
                             "catalog: 14B choices usable — choices={} first={} escrow={:.3} ready24h={:.3} (live mailbox terms still binding)",
                             choices.len(),
-                            &c.account[..c.account.len().min(12)],
+                            crate::util::truncate_chars(&c.account, 12),
                             c.min_escrow,
                             c.ready24h
                         ),
@@ -926,6 +930,22 @@ impl Engine {
         .filter(|c| !self.cfg.is_fleet_address(&c.miner))
         .collect();
         if !kiyo.is_empty() {
+            // #131 annotate catalog + live-pick paths too (was merged-only)
+            for ch in catalog.iter_mut() {
+                ch.kiyo_vs_model = kiyo.get(&ch.account).copied();
+            }
+            catalog.sort_by(|a, b| crate::candidates::kiyo_factor_vs(b.kiyo_vs_model)
+                .partial_cmp(&crate::candidates::kiyo_factor_vs(a.kiyo_vs_model))
+                .unwrap_or(std::cmp::Ordering::Equal));
+            if let Some((v, _)) = live_pick.as_mut() {
+                if let Some(miner) = v.get("miner").and_then(|x| x.as_str()).map(|x| x.to_string()) {
+                    if let Some(vs) = kiyo.get(&miner) {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("kiyo_vs_model".into(), json!(vs));
+                        }
+                    }
+                }
+            }
             let mut hit = 0usize;
             for c in all.iter_mut() {
                 if let Some(vs) = kiyo.get(&c.miner) {
@@ -1464,8 +1484,19 @@ impl Engine {
         let g_owned = self.agent_guards(&st.cfg, false);
         let g = &g_owned;
         let refuse = |st: &AgentState, why: &str| -> String {
+            // #131 funnel: binding gate + resume condition per agent
+            let resume = if why.contains("probe bounds") { "refill/dip/UTC reset"
+                } else if why.contains("fee multiplier") || why.contains("ceiling") { "mult below ceiling"
+                } else if why.contains("balance floor") { "reclaim/refill above floor"
+                } else if why.contains("fee-loss") { "UTC reset or balance rise"
+                } else if why.contains("attempts") || why.contains("budget") { "UTC reset / dip"
+                } else if why.contains("spacing") { "spacing window passes"
+                } else if why.contains("no candidate") { "supply/fee dip/balance"
+                } else { "next cycle re-evaluates" };
             st.put("last_spend_decision", &format!("refused: {}", why));
-            format!("refused: {}", why)
+            st.put("funnel_gate", &format!("gate={} resume={}", why, resume));
+            st.log("INFO", &format!("funnel: binding_gate={} resume={}", why, resume), now_epoch());
+            format!("refused: {} (resume: {})", why, resume)
         };
         if self.cfg.dry_run {
             return refuse(st, "dry-run");
@@ -1674,17 +1705,18 @@ impl Engine {
         let balance_floor = if st.cfg.funded_sdk_approved { 10.0 } else { 3.0 };
         let probe_mode = !low && !starter && ((st.cfg.funded_sdk_approved && balance < balance_floor)
             || (st.cfg.fee_canary_approved && mult.map(|m| m >= 49.0).unwrap_or(false)));
-        if probe_mode && !probe_allowed(balance, fee, attempts.count, st.nonsettled_fee_today(now)) {
+        // #131 separate probe ledger (same 6 / 3.54 numbers)
+        if probe_mode && !probe_allowed(balance, fee, st.probe_attempts_today(now), st.probe_nonsettled_fee_today(now)) {
             return refuse(st, &format!(
-                "probe bounds exhausted (balance={:.6} fee={:.6} attempts_today={}/{} nonsettled_fee_today={:.6}/{} hard_free_min={}); refill/dip/reset first, no burn",
-                balance, fee, attempts.count, PROBE_MAX_ATTEMPTS_DAY,
-                st.nonsettled_fee_today(now), PROBE_FEE_LOSS_SUBCAP, PROBE_HARD_FREE_MIN));
+                "probe bounds exhausted (balance={:.6} fee={:.6} probe_attempts_today={}/{} probe_nonsettled_fee_today={:.6}/{} hard_free_min={} escrow_cap={}); resume: refill/dip/UTC reset, no burn",
+                balance, fee, st.probe_attempts_today(now), PROBE_MAX_ATTEMPTS_DAY,
+                st.probe_nonsettled_fee_today(now), PROBE_FEE_LOSS_SUBCAP, PROBE_HARD_FREE_MIN, PROBE_ESCROW_CAP));
         }
         if probe_mode {
             st.log("INFO", &format!(
                 "spend: #127 probe mode (below_floor={} fee_canary={} balance={:.6} attempts_today={}/{} nonsettled_fee_today={:.6}/{}) single session, escrow cap {}",
                 (balance < balance_floor) as u8, st.cfg.fee_canary_approved as u8, balance,
-                attempts.count, PROBE_MAX_ATTEMPTS_DAY, st.nonsettled_fee_today(now),
+                st.probe_attempts_today(now), PROBE_MAX_ATTEMPTS_DAY, st.probe_nonsettled_fee_today(now),
                 PROBE_FEE_LOSS_SUBCAP, PROBE_ESCROW_CAP), now);
         }
         if !low && !starter && !probe_mode && balance < balance_floor {
@@ -1757,7 +1789,7 @@ impl Engine {
             low,
             starter,
             sdk_path,
-            escrow_cap: g.escrow_cap,
+            escrow_cap: crate::guards::probe_effective_escrow_cap(g.escrow_cap, probe_mode),
             regime_ratio: self.sizing_regime(st).0,
             measured_value: self.sizing_regime(st).1,
             prompt_tokens: prompt_pool::session_prompt_tokens(
@@ -2139,12 +2171,19 @@ impl Engine {
     fn ctx_escrow(&self, ctx: &SpendCtx, g: &crate::config::Guards, snapshot_min: f64, live_min: f64, model: &str, paid_per_gn: Option<f64>) -> (f64, EscrowSizing) {
         let sizing = ctx.escrow_sizing(g, snapshot_min, live_min, model, paid_per_gn);
         let escrow = if ctx.auto_rung.is_some() {
-            escalation::escrow_for_shape(ctx.target_gn, ctx.fee, live_min, g.escrow_cap, ctx.full_context)
+            escalation::escrow_for_shape(ctx.target_gn, ctx.fee, live_min,
+                crate::guards::probe_effective_escrow_cap(g.escrow_cap, ctx.probe), ctx.full_context)
         } else if is_long_turns(ctx.turns) {
             long_escrow_for(ctx.turns, ctx.sdk_path, ctx.balance, ctx.fee, ctx.reserve, live_min)
         } else {
             sizing.escrow
         };
+        // #131 probe cap enforced in sizing: live_min above cap
+        // returns live_min (unaffordable -> caller skips, prepare
+        // also rejects); sized above cap caps down to 1.26.
+        let escrow = if ctx.probe {
+            crate::guards::probe_cap_escrow(escrow, live_min).unwrap_or(live_min)
+        } else { escrow };
         (escrow, sizing)
     }
     fn ctx_context(&self, ctx: &SpendCtx, model: &str) -> usize {
@@ -2265,9 +2304,12 @@ impl Engine {
                 .map(|o| o.latency_ema_ms / 1000.0)
                 .unwrap_or(ctx.ema_latency_secs);
             if let Some(plan) = crate::candidates::bare_plan(&cand, mc.rate as f64, ctx.fee, lat) {
-                // Balance floor 10 on the slot-adjusted balance:
-                // parallel siblings already reserved theirs.
-                if ctx.balance - plan.escrow - ctx.fee < 10.0 { continue; }
+                // Balance floor on slot-adjusted balance: 10
+                // normally, probe hard-min 3.0 + escrow cap 1.26
+                // in probe mode (#131 bare probe below floor).
+                if ctx.probe {
+                    if !crate::guards::probe_escrow_ok(ctx.balance, ctx.fee, plan.escrow) { continue; }
+                } else if ctx.balance - plan.escrow - ctx.fee < 10.0 { continue; }
                 let free = crate::candidates::free_places(mc.cap, mc.reserved, mc.rate);
                 ranked.push((cand, plan, mc.rate as f64, free));
             }
@@ -2324,7 +2366,7 @@ impl Engine {
     fn bare_path(&self, st: &AgentState, inputs: &SpendInputs, ctx: &SpendCtx) -> Option<SessionRequest> {
         let ranked = self.bare_ranked(st, inputs, ctx);
         if ranked.is_empty() {
-            st.log("INFO", "spend: bare no candidate passed gate/rate/floor (rel>=0.55 settled>=500 cap>=100k rate>=7000 escrow<=1.5 balance-floor10)", ctx.now);
+            st.log("INFO", "spend: bare no candidate passed gate/rate/floor (rel>=0.55 settled>=500 cap>=100k rate>=7000 escrow<=1.5 floor10/probe3.0+cap1.26); resume: supply/balance/fee dip", ctx.now);
             return None;
         }
         st.log("INFO", &format!("spend: bare ranked {} candidate(s); top miner={} rate={:.0} free_places={} value_tier={:.4} pace_gn_min={:.0} escrow={:.2} duration={} ev/h={:.4} cycle={:.0}m",
@@ -2333,7 +2375,7 @@ impl Engine {
             crate::candidates::pace_gn_per_min(ranked[0].2, ctx.ema_latency_secs, 1_310_000.0),
             ranked[0].1.escrow,
             ranked[0].1.duration, ranked[0].1.ev_per_hour, ranked[0].1.cycle_secs / 60.0), ctx.now);
-        for (cand, plan, rate, free) in ranked.into_iter().take(8) {
+        for (cand, plan, rate, free) in ranked.into_iter().take(16) { // #131 bounded expansion past top-8
             // #125 best-block recheck: fresh capacity must still
             // fit with >=1 free place at open time.
             match self.capacity_fresh(&cand.miner) {
@@ -2376,6 +2418,7 @@ impl Engine {
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: true,
                 fee_canary: false,
+                probe: ctx.probe,
                 sizing_reason: format!(
                     "bare117[rate={:.0} floor={:.4} escrow={:.2} duration={} turns={} target_gn={:.0} safe_max_v={:.3} tier_ok={} backlog_tier={} allowance_gn={:.0} settle_wait={:.0}s cycle_est={:.0}s ev_h={:.4} ev_flop={:.4} rel={:.3} ready24h={} min_escrow_offer={:.2} offers={:.0} close_early={} max_tokens={}]",
                     rate, plan.floor, plan.escrow, plan.duration, plan.turns, plan.target_gn, plan.safe_max_v, plan.tier_ok as u8, self.backlog_tier_of(&cand.miner, ctx.now), plan.allowance_gn,
@@ -2592,6 +2635,7 @@ impl Engine {
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
             fee_canary: ctx.fee_canary,
+            probe: ctx.probe,
                 sizing_reason: self.sizing_reason(ctx, escrow, "qwen/qwen3-14b", choice.cap_gflops, &sizing),
                 context_tokens: self.ctx_context(ctx, "qwen/qwen3-14b"),
                 cap_gflops: choice.cap_gflops,
@@ -2722,6 +2766,7 @@ impl Engine {
             prompt_idx: ctx.prompt_idx,
             sdk_path: ctx.sdk_path,
             fee_canary: ctx.fee_canary,
+            probe: ctx.probe,
             sizing_reason: sizing.reason.clone(),
             context_tokens: context_tokens_for_turns(1, &pick.model),
             cap_gflops: None,
@@ -2833,7 +2878,7 @@ impl Engine {
         let mut gated = 0;
         let mut skips = 0;
         for cand in &sorted {
-            if gated >= if ctx.auto_rung.is_some() { 32 } else { 8 } { // #108 drought search
+            if gated >= if ctx.auto_rung.is_some() { 32 } else { 16 } { // #108 drought search, #131 bounded expansion
                 break;
             }
             // #107: mailbox stale = only fresh flopmesh-source
@@ -2865,7 +2910,7 @@ impl Engine {
             if ctx.auto_rung.is_some() && cand.min_escrow > 1.6 { continue; }
             // #99 audit: candidate_gate was dead code — fraud/
             // blacklist/inactive facts gate must actually run.
-            if let Err(why) = crate::candidates::candidate_gate(cand, g.escrow_cap) {
+            if let Err(why) = crate::candidates::candidate_gate(cand, ctx.escrow_cap) { // #131 probe cap
                 st.log("INFO", &format!("spend: offer miner {} candidate_gate: {} — next candidate", cand.miner, why), ctx.now);
                 continue;
             }
@@ -3035,6 +3080,7 @@ impl Engine {
                 prompt_idx: ctx.prompt_idx,
                 sdk_path: ctx.sdk_path,
             fee_canary: ctx.fee_canary,
+            probe: ctx.probe,
                 sizing_reason: self.sizing_reason(ctx, escrow, &cand.model_slug, cand.cap_gflops, &sizing),
                 context_tokens: self.ctx_context(ctx, &cand.model_slug),
                 cap_gflops: cand.cap_gflops,
@@ -3278,7 +3324,9 @@ impl Engine {
                 Some(r) => {
                     fee_too_high_shape(g, req.escrow, Some(r.fee), if req.full_context { Some(escalation::tariff_escrow_floor(req.target_gn, 0.0)) } else if req.turns >= 2 { Some(0.5) } else { None })
                         || ceiling_refuse_path_canary(g, mult_now, ctx.sdk_path, ctx.fee_canary)
-                        || (ctx.probe && st.nonsettled_fee_today(now_epoch()) >= PROBE_FEE_LOSS_SUBCAP)
+                        || (ctx.probe && st.probe_nonsettled_fee_today(now_epoch()) >= PROBE_FEE_LOSS_SUBCAP)
+                        || (ctx.probe && st.probe_attempts_today(now_epoch()) >= PROBE_MAX_ATTEMPTS_DAY)
+                        || (ctx.probe && !crate::guards::probe_escrow_ok(ctx.balance, r.fee, req.escrow))
                         || ctx.balance - req.escrow - r.fee
                             < funded_reserve(g, ctx.balance, mult_now).max(recheck_reserve)
                 }
@@ -3421,7 +3469,7 @@ impl Engine {
             self.registry.release(&req.miner, &st.cfg.address, now);
             return Outcome::Preopen;
         }
-        let (_attempt_count, attempt_id) = st.begin_attempt(now, &req.label, &req.miner, req.escrow);
+        let (_attempt_count, attempt_id) = st.begin_attempt_probe(now, &req.label, &req.miner, req.escrow, req.probe);
         st.log(
             "INFO",
             &format!(
@@ -3456,8 +3504,9 @@ impl Engine {
         env.insert("VIA".into(), req.via.clone());
         // #116 bare guards re-enforced in wrapper+bridge:
         // funded-only, escrow<=1.5, balance floor 10, close-early A/B.
-        env.insert("BARE_ESCROW_CAP".into(), "1.5".into());
-        env.insert("BALANCE_FLOOR_FLOP".into(), "10".into());
+        env.insert("BARE_ESCROW_CAP".into(), if req.probe { "1.26".into() } else { "1.5".into() });
+        // #131 decided floor: probe 3.0 hard-min, else 10 (bridge fail-closed)
+        env.insert("BALANCE_FLOOR_FLOP".into(), if req.probe { "3".into() } else { "10".into() });
         env.insert("CLOSE_EARLY".into(), if req.close_early { "1".into() } else { "0".into() });
         env.insert("FLOP_DIR".into(), st.cfg.base_dir.display().to_string());
         env.insert("AGENT".into(), st.cfg.address.clone());
@@ -3465,7 +3514,7 @@ impl Engine {
         env.insert("PASSWORD_FILE".into(), st.cfg.password_file.display().to_string());
         env.insert("FEE_ESTIMATE".into(), esc6(req.fee_estimate));
         env.insert("FEE_MAX_FLOP".into(), g.fee_max.to_string());
-        env.insert("ESCROW_CAP_FLOP".into(), g.escrow_cap.to_string());
+        env.insert("ESCROW_CAP_FLOP".into(), crate::guards::probe_effective_escrow_cap(g.escrow_cap, req.probe).to_string());
         // Aligned timeout trio (#95): daemon outer = wrapper + 60,
         // wrapper TIMEOUT_SECS = WRAPPER_TIMEOUT_SECS (bridge
         // close-poll budget reads the latter; it was never passed,
@@ -3894,7 +3943,7 @@ impl Engine {
         // (at least) the open fee; Settled bought vouchers and
         // Preopen spent no tx fee, so neither counts.
         if !settlement_pending && matches!(outcome, Outcome::Failed | Outcome::Unknown) {
-            st.add_nonsettled_fee(now2, req.fee_estimate);
+            st.add_nonsettled_fee_probe(now2, req.fee_estimate, req.probe);
         }
         st.append_session_record(&json!({
             "ts": iso_utc(now2),
@@ -3934,6 +3983,9 @@ impl Engine {
                 .and_then(crate::util::nonnegative_amount),
             "mintfleet_vouchers_after": mf_v,
             "nonsettled_fee_today": st.nonsettled_fee_today(now2),
+            "probe": req.probe,
+            "probe_attempts_today": st.probe_attempts_today(now2),
+            "probe_nonsettled_fee_today": st.probe_nonsettled_fee_today(now2),
             "stderr_tail": session::stderr_tail(&res.stderr, 20, 2000),
             "wrapper_exit": res.rc,
             "sizing_reason": req.sizing_reason,
@@ -4402,6 +4454,27 @@ impl Engine {
         if self.cfg.staging || self.cfg.dry_run || self.cfg.no_spend {
             return ("faucet: staging/dry-run — no claim shot".into(), 30);
         }
+        // #131 pending grant verification: no fresh claim until
+        // verified / proven-not-granted / bounded expiry.
+        if let Some(pv) = st.get_json("grant_verify_pending.json") {
+            let since = pv.get("since").and_then(crate::util::json_f64).unwrap_or(0.0) as i64;
+            let pre = pv.get("pre_balance").and_then(crate::util::json_f64);
+            let amount = pv.get("amount_flop").and_then(crate::util::json_f64);
+            let mf = self.mintfleet_fresh(&agent.address);
+            let free = mf.as_ref().and_then(|m| m.get("freeFlop")).and_then(crate::util::json_f64);
+            if faucet::grant_verified(pre, free, amount) {
+                st.put("last_grant", &since.to_string());
+                let _ = std::fs::remove_file(agent.state_dir().join("grant_verify_pending.json"));
+                let _ = std::fs::remove_file(agent.state_dir().join("faucet_claim.json"));
+                return ("faucet: pending grant VERIFIED on reconciliation — parking 24h".into(), 300);
+            }
+            if faucet::grant_verify_expired(since, now) && free.is_some() && pre.is_some() {
+                let _ = std::fs::remove_file(agent.state_dir().join("grant_verify_pending.json"));
+                st.log("WARN", "faucet: pending grant expired unreadable-delta (1h, readable, no delta) — proven-not-granted bound, fresh claim allowed", now);
+            } else {
+                return (format!("faucet: grant verification pending since {} (free={:?}) — no fresh claim", since, free), 60);
+            }
+        }
         // Treasury gate + grant priority (16 Dec opt): poll /limits
         // (60s fleet cache); funded:false backs every agent off
         // 5 min instead of firing into an empty treasury. Queued
@@ -4728,8 +4801,8 @@ impl Engine {
                     if got_sig == Some(want_sig.as_str()) && got_msg == Some(want_msg.as_str()) {
                         note = format!(
                             "shadow_match=true sig_sha256={} msg_sha256={} unlock_ms={}",
-                            &want_sig[..16],
-                            &want_msg[..16],
+                            crate::util::truncate_chars(&want_sig, 16),
+                            crate::util::truncate_chars(&want_msg, 16),
                             unlock_ms
                         );
                     } else if got_sig.is_none()
@@ -4743,8 +4816,8 @@ impl Engine {
                         self.shadow_disabled.lock().unwrap().insert(agent.num);
                         note = format!(
                             "FAUCET_SHADOW_MISMATCH native_sig_sha256={} node_sig_sha256={} — shadow disabled for agent, node keeps sending",
-                            &want_sig[..16],
-                            got_sig.map(|s| &s[..16.min(s.len())]).unwrap_or("none")
+                            crate::util::truncate_chars(&want_sig, 16),
+                            got_sig.map(|s| crate::util::truncate_chars(s, 16)).unwrap_or("none")
                         );
                     }
                 }
@@ -4806,9 +4879,13 @@ impl Engine {
                 }
             }
             if !verified {
-                st.del("faucet_egress_key");
-                let _ = std::fs::remove_file(agent.state_dir().join("faucet_claim.json"));
-                return (format!("faucet: GRANT UNVERIFIED via [{}] — not parking", via), 30);
+                // #131 persist pending verification; keep claim +
+                // sticky egress; no fresh claim until resolved.
+                st.put_json("grant_verify_pending.json", &json!({
+                    "since": now, "pre_balance": pre_balance,
+                    "amount_flop": outcome.amount_flop, "via": via,
+                }));
+                return (format!("faucet: GRANT UNVERIFIED via [{}] — pending verification persisted, no fresh claim", via), 60);
             }
             st.put("last_grant", &now.to_string());
             let _ = std::fs::remove_file(agent.state_dir().join("faucet_claim.json"));

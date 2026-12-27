@@ -61,7 +61,7 @@ pub fn watchdog_decide(
     } else {
         None
     };
-    let heartbeat_fresh = age.map(|a| a <= stale_after).unwrap_or(false);
+    let heartbeat_fresh = age.map(|a| (0..=stale_after).contains(&a)).unwrap_or(false); // #131 future mtime is not fresh
     let alive = session_alive || heartbeat_fresh;
     let action = if !alive {
         "revive"
@@ -164,24 +164,235 @@ pub fn watchdog_scan(cfg: &FleetConfig, execute: bool) -> Vec<ServiceCheck> {
     }
     finish_watchdog(cfg, execute, checks)
 }
+/// #131 structured service spec: no shell-string commands, no
+/// unquoted paths, env allowlist copied from the watchdog
+/// process (values never logged).
+#[derive(Debug, Clone)]
+pub struct ServiceSpec {
+    pub name: String,
+    pub program: String,
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    pub log_path: PathBuf,
+    pub pidfile: PathBuf,
+    pub env: Vec<(String, String)>,
+}
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH", "HOME", "FLOP_RUST_MODE", "FLOP_RPC_URL", "FLOP_RPC_URLS",
+    "FLOP_FLEET_BASE", "AGENT_COUNT", "DASHBOARD_PORT", "DASHBOARD_PUBLIC_PORT",
+    "FLOP_FLEETD_BIN", "FLOP_CLI_NODE_MODULES", "FLOP_INDEXER_URL",
+];
+fn spec_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = ENV_ALLOWLIST.iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v))).collect();
+    for (k, v) in extra { env.push((k.to_string(), v.to_string())); }
+    env
+}
+pub fn service_spec(root: &std::path::Path, name: &str) -> Option<ServiceSpec> {
+    let agent01 = FleetConfig::agent_dir(root, 1);
+    let bin = std::env::var("FLOP_FLEETD_BIN").unwrap_or_else(|_| "/opt/flop-rust/flop-fleetd".to_string());
+    let rust_mode = std::env::var("FLOP_RUST_MODE").map(|v| v == "1").unwrap_or(false);
+    let date = crate::util::date_utc(now_epoch());
+    let mk = |program: String, argv: Vec<String>, cwd: PathBuf, log: String, env: Vec<(String, String)>| -> ServiceSpec {
+        let pidfile = cwd.join(format!("state/{}.pid", name));
+        ServiceSpec { name: name.to_string(), program, argv, log_path: cwd.join(log), pidfile, cwd, env }
+    };
+    if rust_mode || name == "flop-dash" || name == "flop-dash-pub" {
+        return match name {
+            "flop-rust" if rust_mode => Some(mk(bin,
+                vec!["run".into(), "--root".into(), root.display().to_string(), "--confirm-spend".into()],
+                agent01, format!("logs/flop-rust-{}.log", date),
+                spec_env(&[("CONFIRM_SPEND", "yes")]))),
+            "flop-dash" => { let port = dashboard_port_env("DASHBOARD_PORT", 8080);
+                Some(mk(bin, vec!["dashboard".into(), "--root".into(), root.display().to_string(),
+                    "--port".into(), port.to_string(), "--bind".into(), "127.0.0.1".into()],
+                    agent01, format!("logs/dashboard-{}.log", port), spec_env(&[]))) }
+            "flop-dash-pub" => { let port = dashboard_port_env("DASHBOARD_PUBLIC_PORT", 27117);
+                Some(mk(bin, vec!["dashboard".into(), "--root".into(), root.display().to_string(),
+                    "--port".into(), port.to_string(), "--bind".into(), "0.0.0.0".into()],
+                    agent01, format!("logs/dashboard-{}.log", port), spec_env(&[]))) }
+            _ => None,
+        };
+    }
+    let shell = |script: &str, args: &[&str], dir: PathBuf, log: String| -> ServiceSpec {
+        let mut argv = vec![script.to_string()];
+        argv.extend(args.iter().map(|a| a.to_string()));
+        mk("bash".to_string(), argv, dir, log, spec_env(&[]))
+    };
+    match name {
+        "flop-fee-sniper" => Some(shell("fee-sniper.sh", &[], agent01, format!("logs/fee-sniper-{}.log", date))),
+        "flop-loop" => Some(shell("run-loop.sh", &["--daemon"], agent01, format!("logs/loop-{}.log", date))),
+        "flop-faucet" => Some(shell("faucet-loop.sh", &[], agent01, format!("logs/faucet-loop-{}.log", date))),
+        other => {
+            let num: u32 = other.rsplit('-').next().and_then(|x| x.parse().ok())?;
+            if num < 2 { return None; }
+            let dir = FleetConfig::agent_dir(root, num);
+            if other.starts_with("flop-loop") {
+                Some(shell("run-loop.sh", &["--daemon"], dir, format!("logs/loop-{}.log", date)))
+            } else if other.starts_with("flop-faucet") {
+                Some(shell("faucet-loop.sh", &[], dir, format!("logs/faucet-loop-{}.log", date)))
+            } else { None }
+        }
+    }
+}
+/// /proc/<pid> start-ticks (field 22), identity anchor for pidfiles.
+pub fn proc_start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    // comm may contain spaces/parens: fields after last ')'
+    let rest = stat.rsplit(')').next()?;
+    rest.split_whitespace().nth(19)?.parse().ok() // field22 = index19 after comm+state offset
+}
+pub fn write_pidfile(path: &std::path::Path, pid: u32) {
+    let ticks = proc_start_ticks(pid).unwrap_or(0);
+    let _ = atomic_write_str(path, &format!("{} {} {}\n", pid, ticks, now_epoch()));
+}
+/// Verified pid from pidfile: alive AND start-ticks match.
+/// Anything else (missing/corrupt/reused pid) = None, kill nothing.
+pub fn verified_pid(path: &std::path::Path) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut it = text.split_whitespace();
+    let pid: u32 = it.next()?.parse().ok()?;
+    let ticks: u64 = it.next()?.parse().ok()?;
+    if pid <= 1 || ticks == 0 { return None; }
+    if proc_start_ticks(pid) == Some(ticks) { Some(pid) } else { None }
+}
+fn terminate_verified(spec: &ServiceSpec) -> bool {
+    let Some(pid) = verified_pid(&spec.pidfile) else { return false };
+    println!("watchdog: {} terminating verified stale pid={}", spec.name, pid);
+    let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+    for _ in 0..50 {
+        if proc_start_ticks(pid).is_none() { return true; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // Re-verify identity before SIGKILL (pid could have been reused).
+    if verified_pid(&spec.pidfile) == Some(pid) {
+        let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+        for _ in 0..20 {
+            if proc_start_ticks(pid).is_none() { return true; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    proc_start_ticks(pid).is_none()
+}
+/// Direct setsid spawn (the manual #130 revival, automated).
+pub fn direct_spawn(spec: &ServiceSpec) -> Result<u32, String> {
+    if let Some(parent) = spec.log_path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if let Some(parent) = spec.pidfile.parent() { let _ = std::fs::create_dir_all(parent); }
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(&spec.log_path)
+        .map_err(|e| format!("log open: {}", e))?;
+    let log2 = log.try_clone().map_err(|e| format!("log clone: {}", e))?;
+    // setsid wrapper detaches the child into its own session
+    // (survives watchdog/container shell death, #130 manual path);
+    // fall back to plain spawn if setsid is unavailable.
+    let use_setsid = std::path::Path::new("/usr/bin/setsid").exists()
+        || std::path::Path::new("/bin/setsid").exists();
+    let mut cmd = if use_setsid {
+        let mut c = std::process::Command::new("setsid");
+        c.arg(&spec.program).args(&spec.argv);
+        c
+    } else {
+        let mut c = std::process::Command::new(&spec.program);
+        c.args(&spec.argv);
+        c
+    };
+    cmd.current_dir(&spec.cwd).envs(spec.env.iter().cloned())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(log2));
+    let child = cmd.spawn().map_err(|e| format!("spawn {}: {}", spec.program, e))?;
+    let pid = child.id();
+    write_pidfile(&spec.pidfile, pid);
+    Ok(pid)
+}
+pub fn revive_backoff_secs(fails: u32) -> i64 {
+    match fails { 0 => 0, 1 => 60, 2 => 300, _ => 900 }
+}
+fn verify_service(root: &std::path::Path, name: &str, since: i64) -> bool {
+    // Bounded verify: heartbeat fresh/advanced or dashboard port.
+    for _ in 0..20 {
+        let ok = match name {
+            "flop-rust" | "flop-fee-sniper" => {
+                let hb = FleetConfig::agent_dir(root, 1).join("state/fee_sniper_heartbeat");
+                std::fs::metadata(&hb).and_then(|m| m.modified()).ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs() as i64) >= since - 5).unwrap_or(false)
+            }
+            "flop-dash" => port_listening(dashboard_port_env("DASHBOARD_PORT", 8080)),
+            "flop-dash-pub" => port_listening(dashboard_port_env("DASHBOARD_PUBLIC_PORT", 27117)),
+            _ => true, // shell services: spawn success is the signal
+        };
+        if ok { return true; }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    false
+}
 fn finish_watchdog(cfg: &FleetConfig, execute: bool, mut checks: Vec<ServiceCheck>) -> Vec<ServiceCheck> {
     let root = &cfg.root;
     if execute && !cfg.staging {
         for c in &checks {
+            let agent01 = FleetConfig::agent_dir(root, 1);
+            let state_path = agent01.join(format!("state/watchdog-{}.revive", c.name));
             if c.action == "ok" {
+                let _ = std::fs::remove_file(&state_path);
                 continue;
             }
-            // Restart commands mirror watchdog.sh exactly.
-            let (dir, cmd) = service_command(root, &c.name);
-            if c.action == "restart-stale" {
-                let _ = std::process::Command::new("tmux")
-                    .args(["kill-session", "-t", &format!("={}", c.name)])
-                    .status();
+            let Some(spec) = service_spec(root, &c.name) else {
+                println!("watchdog: {} unknown service — no revive (not a silent true)", c.name);
+                continue;
+            };
+            // Backoff on repeated failed revive (no invisible 60s loop).
+            let now = now_epoch();
+            let (fails, last): (u32, i64) = std::fs::read_to_string(&state_path).ok()
+                .and_then(|t| { let mut i = t.split_whitespace();
+                    Some((i.next()?.parse().ok()?, i.next()?.parse().ok()?)) }).unwrap_or((0, 0));
+            let backoff = revive_backoff_secs(fails);
+            if fails > 0 && now - last < backoff {
+                println!("watchdog: {} revive backoff fails={} wait={}s", c.name, fails, backoff - (now - last));
+                continue;
             }
-            let _ = std::process::Command::new("tmux")
-                .args(["new-session", "-d", "-s", &c.name, &cmd])
-                .current_dir(dir)
-                .status();
+            if c.action == "restart-stale" {
+                let out = std::process::Command::new("tmux")
+                    .args(["kill-session", "-t", &format!("={}", c.name)]).output();
+                println!("watchdog: {} tmux kill-session -> {:?}", c.name,
+                    out.map(|o| o.status.code()).unwrap_or(None));
+                terminate_verified(&spec);
+            } else if verified_pid(&spec.pidfile).is_some() {
+                // Stale-but-alive direct daemon (#131 bug2): heartbeat
+                // stale, flock held by verified pid — terminate it
+                // before spawning or the replacement dies on flock.
+                println!("watchdog: {} stale heartbeat with verified pid — restarting", c.name);
+                terminate_verified(&spec);
+            }
+            // tmux first (operator attach), direct setsid fallback
+            // immediately on any failure (proot access-not-allowed).
+            let shell_cmd = format!("cd {} && {} {} >> {} 2>&1",
+                spec.cwd.display(), spec.program, spec.argv.join(" "), spec.log_path.display());
+            let tmux_out = std::process::Command::new("tmux")
+                .args(["new-session", "-d", "-s", &c.name, &shell_cmd])
+                .current_dir(&spec.cwd).output();
+            let mut method = "tmux".to_string();
+            let mut spawned = false;
+            match &tmux_out {
+                Ok(o) if o.status.success() => { spawned = true; }
+                Ok(o) => println!("watchdog: {} tmux spawn failed rc={:?} stderr={} — direct spawn",
+                    c.name, o.status.code(),
+                    crate::util::truncate_chars(&String::from_utf8_lossy(&o.stderr), 120)),
+                Err(e) => println!("watchdog: {} tmux spawn error {} — direct spawn", c.name, e),
+            }
+            if !spawned {
+                match direct_spawn(&spec) {
+                    Ok(pid) => { method = format!("direct pid={}", pid); spawned = true; }
+                    Err(e) => println!("watchdog: {} direct spawn failed: {}", c.name, e),
+                }
+            }
+            let verified = spawned && verify_service(root, &c.name, now);
+            println!("watchdog: {} revive method={} spawned={} verified={}",
+                c.name, method, spawned, verified);
+            if verified {
+                let _ = std::fs::remove_file(&state_path);
+            } else {
+                let _ = atomic_write_str(&state_path, &format!("{} {}\n", fails + 1, now));
+            }
         }
     } else {
         for c in &mut checks {
@@ -198,115 +409,6 @@ fn dashboard_port_env(key: &str, default: u16) -> u16 {
         .and_then(|v| v.trim().parse::<u16>().ok())
         .filter(|p| *p > 0)
         .unwrap_or(default)
-}
-fn service_command(root: &std::path::Path, name: &str) -> (PathBuf, String) {
-    let agent01 = FleetConfig::agent_dir(root, 1);
-    let bin = std::env::var("FLOP_FLEETD_BIN")
-        .unwrap_or_else(|_| "/opt/flop-rust/flop-fleetd".to_string());
-    let rust_mode = std::env::var("FLOP_RUST_MODE").map(|v| v == "1").unwrap_or(false);
-    if rust_mode {
-        // Revive Rust only; same guards/env as the migration start.
-        return match name {
-            "flop-rust" => (
-                agent01.clone(),
-                format!(
-                    "cd {} && CONFIRM_SPEND=yes {} run --root {} --confirm-spend >> logs/flop-rust-$(date -u +%F).log 2>&1",
-                    agent01.display(),
-                    bin,
-                    root.display()
-                ),
-            ),
-            "flop-dash" => {
-                let port = dashboard_port_env("DASHBOARD_PORT", 8080);
-                (
-                    agent01.clone(),
-                    format!(
-                        "cd {} && {} dashboard --root {} --port {} --bind 127.0.0.1 >> logs/dashboard-{}.log 2>&1",
-                        agent01.display(), bin, root.display(), port, port
-                    ),
-                )
-            }
-            "flop-dash-pub" => {
-                let port = dashboard_port_env("DASHBOARD_PUBLIC_PORT", 27117);
-                (
-                    agent01.clone(),
-                    format!(
-                        "cd {} && {} dashboard --root {} --port {} --bind 0.0.0.0 >> logs/dashboard-{}.log 2>&1",
-                        agent01.display(), bin, root.display(), port, port
-                    ),
-                )
-            }
-            _ => (agent01.clone(), "true".to_string()),
-        };
-    }
-    match name {
-        "flop-fee-sniper" => (
-            agent01.clone(),
-            format!(
-                "cd {} && bash fee-sniper.sh >> logs/fee-sniper-$(date -u +%F).log 2>&1",
-                agent01.display()
-            ),
-        ),
-        "flop-loop" => (
-            agent01.clone(),
-            format!(
-                "cd {} && bash run-loop.sh --daemon >> logs/loop-$(date -u +%F).log 2>&1",
-                agent01.display()
-            ),
-        ),
-        "flop-faucet" => (
-            agent01.clone(),
-            format!(
-                "cd {} && bash faucet-loop.sh >> logs/faucet-loop-$(date -u +%F).log 2>&1",
-                agent01.display()
-            ),
-        ),
-        // Dashboard always the Rust server (in-page login +
-        // Basic fallback); the old python serve-dashboard-auth
-        // (hardcoded operator SS58) is gone.
-        "flop-dash" => {
-            let port = dashboard_port_env("DASHBOARD_PORT", 8080);
-            (
-                agent01.clone(),
-                format!(
-                    "cd {} && {} dashboard --root {} --port {} --bind 127.0.0.1 >> logs/dashboard-{}.log 2>&1",
-                    agent01.display(), bin, root.display(), port, port
-                ),
-            )
-        }
-        "flop-dash-pub" => {
-            let port = dashboard_port_env("DASHBOARD_PUBLIC_PORT", 27117);
-            (
-                agent01.clone(),
-                format!(
-                    "cd {} && {} dashboard --root {} --port {} --bind 0.0.0.0 >> logs/dashboard-{}.log 2>&1",
-                    agent01.display(), bin, root.display(), port, port
-                ),
-            )
-        }
-        other => {
-            // flop-loop-NN / flop-faucet-NN
-            let num: u32 = other.rsplit('-').next().and_then(|s| s.parse().ok()).unwrap_or(1);
-            let dir = FleetConfig::agent_dir(root, num);
-            if other.starts_with("flop-loop") {
-                (
-                    dir.clone(),
-                    format!(
-                        "cd {} && bash run-loop.sh --daemon >> logs/loop-$(date -u +%F).log 2>&1",
-                        dir.display()
-                    ),
-                )
-            } else {
-                (
-                    dir.clone(),
-                    format!(
-                        "cd {} && bash faucet-loop.sh >> logs/faucet-loop-$(date -u +%F).log 2>&1",
-                        dir.display()
-                    ),
-                )
-            }
-        }
-    }
 }
 
 /// One fee-sniper poll: evaluate sources, write fee-state atomically,
@@ -691,6 +793,25 @@ mod tests {
         assert_eq!(c.action, "ok");
         assert_eq!(watchdog_decide("flop-rust", false, now - 901, now, 900).action, "revive");
         assert_eq!(watchdog_decide("flop-rust", false, 0, now, 900).action, "revive");
+        // #131 future heartbeat is not fresh
+        assert_eq!(watchdog_decide("flop-rust", false, now + 3600, now, 900).action, "revive");
+        assert_eq!(revive_backoff_secs(0), 0);
+        assert_eq!(revive_backoff_secs(1), 60);
+        assert_eq!(revive_backoff_secs(2), 300);
+        assert_eq!(revive_backoff_secs(9), 900);
+        // pidfile identity: self verifies, bogus ticks do not
+        let dir = std::env::temp_dir().join(format!("flop-ops-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pf = dir.join("x.pid");
+        write_pidfile(&pf, std::process::id());
+        assert_eq!(verified_pid(&pf), Some(std::process::id()));
+        std::fs::write(&pf, format!("{} 1 0\n", std::process::id())).unwrap();
+        assert_eq!(verified_pid(&pf), None, "reused/wrong ticks never kill");
+        // direct spawn of a trivial program writes pidfile + log
+        let spec = ServiceSpec { name: "t".into(), program: "true".into(), argv: vec![],
+            cwd: dir.clone(), log_path: dir.join("t.log"), pidfile: dir.join("t.pid"), env: vec![] };
+        assert!(direct_spawn(&spec).is_ok());
+        assert!(dir.join("t.pid").exists());
     }
     #[test]
     fn hourly_schedule() {

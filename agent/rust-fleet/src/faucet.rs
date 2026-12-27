@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 pub const CLAIM_URL: &str = "https://faucet.flop.network/v1/testnet/agent-claims";
 pub const GENESIS_HASH: &str =
-    "0x0000000000000000000000000000000000000000000000000000000000000000";
+    "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
 pub const IP_LOCK_REASONS: [&str; 4] = [
     "ip_cooldown",
     "ip_range_cooldown",
@@ -817,16 +817,22 @@ pub fn needs_spend_park_remaining(needs_spend_at: i64, now: i64) -> Option<i64> 
 /// Grant verification: strict ok+200 already checked; require balance delta
 /// evidence (amount>=half present, or +0.1 delta, or unknown pre + positive).
 pub fn grant_verified(pre_balance: Option<f64>, free_now: Option<f64>, amount: Option<f64>) -> bool {
-    let free = match free_now {
-        Some(f) => f,
-        None => return true, // master: unreadable mintfleet -> verified=1
+    // #131: unreadable = unknown, never verified (phantom park);
+    // unknown pre-balance cannot verify on absolute balance
+    // (already-funded wallet passes with no grant). Delta only.
+    let (pre, free) = match (pre_balance, free_now) {
+        (Some(pre), Some(free)) if pre.is_finite() && free.is_finite() => (pre, free),
+        _ => return false,
     };
-    // #114 delta-based only: free>=amount*0.5 was true for any
-    // balance >5 with a +10 grant, verified or not.
-    match pre_balance {
-        Some(pre) => free - pre >= amount.map(|a| (a * 0.5).max(0.1)).unwrap_or(0.1),
-        None => amount.map(|a| free >= a * 0.5).unwrap_or(free > 0.0),
-    }
+    free - pre >= amount.map(|a| (a * 0.5).max(0.1)).unwrap_or(0.1)
+}
+/// #131 pending-verification reconciliation bound: keep verifying
+/// a reported grant for up to 1h; no fresh claim meanwhile. After
+/// expiry with a readable balance and no delta, proven-not-granted
+/// (bounded) and a fresh claim may proceed.
+pub const GRANT_VERIFY_PENDING_SECS: i64 = 3600;
+pub fn grant_verify_expired(since: i64, now: i64) -> bool {
+    since > 0 && now - since >= GRANT_VERIFY_PENDING_SECS
 }
 
 /// Random non-cooled proxy choice (claim-only). Cooldown keys are host:port.
@@ -904,6 +910,15 @@ mod tests {
         assert!(is_faucet_busy(&busy));
         let ok = outcome(200, json!({"success":true}));
         assert!(!is_faucet_busy(&ok));
+    }
+    #[test]
+    fn grant_verified_unknown_never_verified() {
+        assert!(!grant_verified(Some(5.0), None, Some(10.0)), "unreadable != verified");
+        assert!(!grant_verified(None, Some(100.0), Some(10.0)), "unknown pre, absolute balance");
+        assert!(!grant_verified(Some(5.0), Some(5.0), Some(10.0)), "phantom no movement");
+        assert!(grant_verified(Some(5.0), Some(15.0), Some(10.0)));
+        assert!(grant_verify_expired(1000, 1000 + 3600));
+        assert!(!grant_verify_expired(1000, 1000 + 3599));
     }
     #[test]
     fn needs_spend_park_bounds() {
@@ -1061,8 +1076,8 @@ mod tests {
     fn grant_verify_and_proxy_and_pace() {
         assert!(grant_verified(Some(0.85), Some(10.85), Some(10.0)));
         assert!(!grant_verified(Some(0.85), Some(0.85), Some(10.0)), "phantom grant");
-        assert!(grant_verified(None, Some(1.0), None));
-        assert!(grant_verified(Some(0.85), None, Some(10.0)));
+        assert!(!grant_verified(None, Some(1.0), None), "#131 unknown pre never verified");
+        assert!(!grant_verified(Some(0.85), None, Some(10.0)), "#131 unreadable never verified");
         let proxies = vec!["u:p@1.1.1.1:80".to_string(), "u:p@2.2.2.2:80".to_string()];
         let mut cd = BTreeMap::new();
         cd.insert("1.1.1.1:80".to_string(), 2000i64);

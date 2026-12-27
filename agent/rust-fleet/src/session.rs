@@ -41,6 +41,7 @@ pub struct SessionRequest {
     pub eff_rate: f64, // #117 reservation/cap rate at pick (0 unknown)
     pub safe_max_v: f64, // #117 adaptive-target voucher ceiling at pick
     pub fee_canary: bool, // #127 canary friend >49x (wrapper/bridge caps)
+    pub probe: bool, // #131 bounded probe mode (separate ledger, escrow cap 1.26, bare floor 3.0)
 }
 
 /// Session-open mode per agent (15 Dec 2026): state/session_open_mode
@@ -164,8 +165,13 @@ pub fn classify_error(stderr: &str, channel: &str) -> &'static str {
 /// 64-hex ids within 60 chars of the word "channel" only (wrapper rule:
 /// bare tx/block hashes must not pollute known_channels.json).
 pub fn extract_channel_ids(text: &str) -> Vec<String> {
-    let lower = text.to_lowercase();
+    // #131 ASCII-only search: lowercasing can change byte length
+    // (e.g. İ) so original offsets sliced the lowered string at
+    // non-boundaries and panicked under panic=abort.
     let bytes = text.as_bytes();
+    let has_channel = |lo: usize, hi: usize| -> bool {
+        bytes[lo..hi].windows(7).any(|w| w.eq_ignore_ascii_case(b"channel"))
+    };
     let mut out = Vec::new();
     let mut i = 0;
     while i + 66 <= bytes.len() {
@@ -175,8 +181,8 @@ pub fn extract_channel_ids(text: &str) -> Vec<String> {
                 .all(|b| b.is_ascii_hexdigit())
         {
             let start = i.saturating_sub(60);
-            let end = (i + 66 + 60).min(lower.len());
-            if lower[start..end].contains("channel") {
+            let end = (i + 66 + 60).min(bytes.len());
+            if has_channel(start, end) {
                 let id = text[i..i + 66].to_string();
                 if !out.contains(&id) {
                     out.push(id);
@@ -372,6 +378,32 @@ pub fn stderr_tail(stderr: &str, max_lines: usize, max_chars: usize) -> String {
     }
 }
 
+/// #131 bounded pipe drain: keep at most `cap` bytes (head),
+/// discard the rest while still draining so the child never
+/// blocks on a full pipe. Oversize is flagged in-band.
+pub const MAX_COMMAND_OUTPUT: usize = 4 * 1024 * 1024;
+pub fn read_capped<R: std::io::Read>(mut r: R, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut oversize = false;
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n { oversize = true; }
+                } else { oversize = true; }
+            }
+            Err(_) => break,
+        }
+    }
+    if oversize {
+        buf.extend_from_slice(b"\n[output truncated: oversize cap]\n");
+    }
+    buf
+}
 pub struct CommandResult {
     pub rc: i32,
     pub stdout: String,
@@ -414,11 +446,10 @@ pub fn run_with_timeout(
     let drain = |pipe: Option<std::process::ChildStdout>| {
         std::thread::spawn(move || {
             use std::io::Read;
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+            match pipe {
+                Some(p) => read_capped(p, MAX_COMMAND_OUTPUT),
+                None => Vec::new(),
             }
-            buf
         })
     };
     let out_reader = drain(child.stdout.take());
@@ -426,11 +457,10 @@ pub fn run_with_timeout(
         let mut pipe = child.stderr.take();
         move || {
             use std::io::Read;
-            let mut buf = Vec::new();
-            if let Some(p) = pipe.as_mut() {
-                let _ = p.read_to_end(&mut buf);
+            match pipe {
+                Some(p) => read_capped(p, MAX_COMMAND_OUTPUT),
+                None => Vec::new(),
             }
-            buf
         }
     });
     let deadline = Instant::now() + timeout;
@@ -731,6 +761,16 @@ mod tests {
         assert_eq!(res.stdout.len(), 300_000);
         assert_eq!(res.stderr.len(), 300_000);
         assert!(!res.timed_out);
+    }
+    #[test]
+    fn channel_extract_multibyte_and_capped_read() {
+        // #131 İ lowercases to longer bytes; ASCII search must not panic
+        let id = format!("0x{}", "ab".repeat(32));
+        let text = format!("İİİ channel {} İ", id);
+        assert_eq!(extract_channel_ids(&text), vec![id.clone()]);
+        assert!(extract_channel_ids(&format!("İ {}", id)).is_empty(), "no channel word");
+        let buf = read_capped(std::io::Cursor::new(vec![b'x'; 100_000]), 1024);
+        assert!(buf.len() < 1200 && String::from_utf8_lossy(&buf).contains("oversize"));
     }
     #[test]
     fn reclaim_safeguards() {

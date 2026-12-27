@@ -279,7 +279,7 @@ pub fn merge_candidates_ex(
     }
     // Known live 14B hash fallback (master).
     hash_slug
-        .entry("0x0000000000000000000000000000000000000000000000000000000000000000".into())
+        .entry("0x4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce".into())
         .or_insert_with(|| "qwen/qwen3-14b".into());
 
     let mut mailbox_by_miner: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
@@ -930,6 +930,12 @@ pub fn kiyo_factor(c: &Candidate) -> f64 {
         _ => 1.0,
     }
 }
+pub fn kiyo_factor_vs(vs: Option<f64>) -> f64 {
+    match vs {
+        Some(v) if v.is_finite() && v > 0.0 => 0.80 + 0.20 * v.clamp(0.0, 2.0), // same as kiyo_factor
+        _ => 1.0,
+    }
+}
 
 pub fn candidate_gate(c: &Candidate, cap: f64) -> Result<(), &'static str> {
     if !c.routable {
@@ -1286,6 +1292,7 @@ pub struct CatalogChoice {
     pub in_progress: Option<i64>,
     pub waiting: Option<i64>,
     pub cap_gflops: Option<f64>,
+    pub kiyo_vs_model: Option<f64>, // #131 annotated in engine
 }
 pub fn catalog_choices(d: &Value, cap: f64) -> Vec<CatalogChoice> {
     let mut rows: Vec<Value> = Vec::new();
@@ -1338,6 +1345,7 @@ pub fn catalog_choices(d: &Value, cap: f64) -> Vec<CatalogChoice> {
             latency_ms: c.get("latencyMs").and_then(json_f64).unwrap_or(999_999.0),
             in_progress: busy_of(c, &IN_PROGRESS_KEYS),
             waiting: busy_of(c, &WAITING_KEYS),
+            kiyo_vs_model: None,
             cap_gflops: c.get("capGflopsPerSec").and_then(json_f64)
                 .or_else(|| c.get("calibration").and_then(|x| x.get("capGflopsPerSec")).and_then(json_f64))
                 .filter(|v| *v > 0.0),
@@ -1424,6 +1432,7 @@ pub struct LivePick {
     pub min_escrow: f64,
     pub waiting: Option<i64>,
     pub in_progress: Option<i64>,
+    pub kiyo_vs_model: Option<f64>,
 }
 pub fn parse_live_pick(d: &Value) -> Option<LivePick> {
     let miner = s(d.get("miner"));
@@ -1444,6 +1453,7 @@ pub fn parse_live_pick(d: &Value) -> Option<LivePick> {
         min_escrow: esc,
         waiting: d.get("waiting").and_then(json_f64).map(|v| v as i64),
         in_progress: d.get("in_progress").and_then(json_f64).map(|v| v as i64),
+        kiyo_vs_model: d.get("kiyo_vs_model").and_then(json_f64).filter(|x| x.is_finite() && *x > 0.0),
     })
 }
 impl LivePick {

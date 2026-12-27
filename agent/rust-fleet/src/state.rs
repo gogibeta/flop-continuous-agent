@@ -112,6 +112,28 @@ impl AgentState {
         self.put("nonsettled_fee_date", &date_utc(now));
         self.put("nonsettled_fee_today", &crate::util::esc6(total));
     }
+    /// #131 separate probe ledger (same bounds 6 / 3.54): normal
+    /// activity must not exhaust probe bounds and vice versa.
+    pub fn probe_attempts_today(&self, now: i64) -> u32 {
+        if self.get("probe_attempts_date") == date_utc(now) {
+            self.get("probe_attempts_today").trim().parse().unwrap_or(0)
+        } else { 0 }
+    }
+    pub fn probe_nonsettled_fee_today(&self, now: i64) -> f64 {
+        if self.get("probe_nonsettled_fee_date") == date_utc(now) {
+            self.get("probe_nonsettled_fee_today").parse::<f64>().ok()
+                .and_then(crate::util::nonnegative_amount).unwrap_or(0.0)
+        } else { 0.0 }
+    }
+    pub fn add_nonsettled_fee_probe(&self, now: i64, fee: f64, probe: bool) {
+        self.add_nonsettled_fee(now, fee);
+        if probe && fee.is_finite() && fee > 0.0 {
+            let _lock = FileLock::acquire(&self.p("probe_fee.lock"), Duration::from_secs(30), 120);
+            let total = self.probe_nonsettled_fee_today(now) + fee;
+            self.put("probe_nonsettled_fee_date", &date_utc(now));
+            self.put("probe_nonsettled_fee_today", &crate::util::esc6(total));
+        }
+    }
     pub fn attempts(&self, now: i64) -> Attempts {
         Attempts::today(
             &self.get("last_spend_date"),
@@ -129,6 +151,9 @@ impl AgentState {
         }
     }
     pub fn begin_attempt(&self, now: i64, label: &str, miner: &str, escrow: f64) -> (u32, String) {
+        self.begin_attempt_probe(now, label, miner, escrow, false)
+    }
+    pub fn begin_attempt_probe(&self, now: i64, label: &str, miner: &str, escrow: f64, probe: bool) -> (u32, String) {
         let _lock = FileLock::acquire(&self.p("attempts.lock"), Duration::from_secs(30), 120);
         let a = self.attempts(now);
         self.put("last_spend_date", &a.date);
@@ -137,6 +162,11 @@ impl AgentState {
             let c = self.catalog_attempts_today(now);
             self.put("catalog_attempts_date", &date_utc(now));
             self.put("catalog_attempts_today", &(c + 1).to_string());
+        }
+        if probe {
+            let c = self.probe_attempts_today(now);
+            self.put("probe_attempts_date", &date_utc(now));
+            self.put("probe_attempts_today", &(c + 1).to_string());
         }
         self.put("last_spend_started_at", &now.to_string());
         self.put("last_counted_attempt_at", &now.to_string());
@@ -150,7 +180,7 @@ impl AgentState {
         } else {
             String::new()
         };
-        let id = format!("{}-{}-{}", now, &miner[..miner.len().min(8)], crate::util::rand_u64() % 1_000_000);
+        let id = format!("{}-{}-{}", now, crate::util::truncate_chars(miner, 8), crate::util::rand_u64() % 1_000_000);
         let snap = json!({
             "label": label, "miner": miner, "escrow": format!("{:.6}", escrow),
             "voucher_units_before": self.get("voucher_units"),
@@ -158,7 +188,7 @@ impl AgentState {
             "mintfleet_updated_before": mf_updated,
             "refill_before": self.get("mintfleet_refill_unlocked"),
             "balance_before": self.get("balance"),
-            "started_at": now, "attempt_id": id,
+            "started_at": now, "attempt_id": id, "probe": probe,
         });
         self.put_json(&format!("spend_snapshot-{}.json", id), &snap);
         self.put_json("spend_snapshot.json", &snap);
@@ -205,6 +235,12 @@ impl AgentState {
             if c > 0 {
                 self.put("catalog_attempts_today", &(c - 1).to_string());
             }
+        }
+        let was_probe = self.get_json(&snap_name)
+            .and_then(|v| v.get("probe").and_then(|x| x.as_bool())).unwrap_or(false);
+        if was_probe {
+            let c = self.probe_attempts_today(started_at);
+            if c > 0 { self.put("probe_attempts_today", &(c - 1).to_string()); }
         }
         true
     }

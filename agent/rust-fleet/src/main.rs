@@ -231,7 +231,7 @@ fn self_test(cfg: &FleetConfig) -> i32 {
             a.label(),
             a.base_dir.display(),
             exists,
-            if a.address.is_empty() { "(unset)" } else { &a.address[..a.address.len().min(12)] },
+            if a.address.is_empty() { "(unset)" } else { crate::util::truncate_chars(&a.address, 12) },
             a.keystore.exists(),
             a.low_balance_enabled
         );
@@ -779,6 +779,10 @@ fn main() {
             let _locks = match acquire_locks(&cfg.daemon_lock_paths()) {
                 Ok(l) => {
                     println!("run: daemon flock held ({} locks)", l.len());
+                    // #131 pidfile for watchdog stale-alive restart
+                    ops::write_pidfile(
+                        &FleetConfig::agent_dir(&cfg.root, 1).join("state/flop-rust.pid"),
+                        std::process::id());
                     l
                 }
                 Err(path) => {
