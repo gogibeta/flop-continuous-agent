@@ -133,7 +133,16 @@ pub fn parse_curl_output_at(raw: &str, now_epoch: i64) -> HttpResponse {
     for part in raw.split(sep) {
         if part.starts_with("HTTP/") {
             hdr = part;
-            body = &raw[offset + part.len() + sep.len()..];
+            // Short/truncated response (e.g. bare "HTTP/1.1 502" with no
+            // header/body separator): body start may lie past the end.
+            // Guard it — panic=abort means an indexing panic here kills
+            // the whole daemon (#130, 27 Dec 2026).
+            let body_start = offset + part.len() + sep.len();
+            body = if body_start <= raw.len() {
+                &raw[body_start..]
+            } else {
+                ""
+            };
         }
         offset += part.len() + sep.len();
     }
@@ -415,6 +424,18 @@ mod tests {
         assert_eq!(r.status, 429);
         assert_eq!(r.retry_after, 900);
         assert_eq!(r.json().unwrap()["reason"], "ip_cooldown");
+    }
+    #[test]
+    fn parse_curl_short_truncated_response() {
+        // #130: bare status line, no separator — must not panic.
+        let r = parse_curl_output("HTTP/1.1 502");
+        assert_eq!(r.status, 502);
+        assert_eq!(r.body, "");
+        let r = parse_curl_output("HTTP/2 503");
+        assert_eq!(r.status, 503);
+        assert_eq!(r.body, "");
+        let r = parse_curl_output("");
+        assert_eq!(r.status, 0);
     }
     #[test]
     fn retry_after_http_date_and_config_escape() {
