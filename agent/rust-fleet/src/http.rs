@@ -211,6 +211,8 @@ pub fn curl_faucet(
         method,
         "-H",
         "Accept: application/json",
+        "-H",
+        "User-Agent: Mozilla/5.0", // #139 claim POST/poll had curl UA (CF edge); /limits already Mozilla
     ]);
     if bearer.is_some() {
         // header via --config on stdin: receipt never in argv
@@ -246,10 +248,12 @@ pub fn curl_faucet(
     let status = child.wait().map_err(|_| -1)?;
     let out_stdout = reader.join().map_err(|_| -1)?;
     let exit = status.code().unwrap_or(-1);
-    if exit != 0 {
+    let mut resp = parse_curl_output(&String::from_utf8_lossy(&out_stdout));
+    if exit != 0 && resp.status == 0 {
         return Err(exit);
     }
-    let mut resp = parse_curl_output(&String::from_utf8_lossy(&out_stdout));
+    // #139: curl exit!=0 (e.g. 63 max-filesize on a big CF 502 page)
+    // with a parseable HTTP status: keep status/reason, don't discard.
     resp.curl_exit = exit;
     Ok(resp)
 }
