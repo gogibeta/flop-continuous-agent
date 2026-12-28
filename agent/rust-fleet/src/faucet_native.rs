@@ -535,14 +535,94 @@ pub fn native_status(agent: &AgentConfig, transport: &dyn FaucetTransport) -> Na
             NativeShot { outcome: o, claim_status: "refused".into(), note: String::new() }
         }
         ClaimKind::Unknown => {
+            // #139 stuck-receipt reconcile: 01/06/08 receipts queued
+            // 24-26 Dec then status 502 empty-reason on EVERY poll for
+            // 2-3.4 days (1.8k-3.3k polls) while /limits healthy.
+            // Official guidance for unknown/202/502: replay the SAME
+            // signed claim with the SAME nonce (never fresh). After 3
+            // consecutive 502 polls, replay POST same nonce at most
+            // every 120s; keep old receipt unless server grants,
+            // requeues with a new receipt, or definitively refuses.
+            let streak = claim.get("poll502Streak").and_then(crate::util::json_f64).unwrap_or(0.0) as i64;
+            let streak = if resp.status == 502 { streak + 1 } else { 0 };
+            let last_replay = claim.get("lastReplayAt").and_then(crate::util::json_f64).unwrap_or(0.0) as i64;
+            let now_s = now_ms() / 1000;
+            if streak >= 3 && now_s - last_replay >= 120 { // #139 replay is a busy-lottery shot like submit; 600s lost slots
+                let addr = claim.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let nonce = match claim.get("nonce") {
+                    Some(Value::String(n)) => n.clone(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                if !addr.is_empty() && !nonce.is_empty() {
+                    if let Ok((sig, _msg, _ms)) = sign_claim(agent, &addr, &nonce) {
+                        let body = json!({"address": addr, "nonce": nonce,
+                            "signature": format!("0x{}", keystore::hex_encode(&sig)), "async": true});
+                        if let Ok(rresp) = transport.call("POST", faucet::CLAIM_URL, Some(&body.to_string()), None, 30) {
+                            let rdata = data_obj(&rresp);
+                            let ro = faucet::parse_outcome(rresp.status, &rdata, rresp.retry_after, false, None);
+                            let note = format!("stuck_receipt_replay same_nonce streak={} replay_status={} replay_reason={}", streak, rresp.status, ro.reason_code);
+                            match ro.kind {
+                                ClaimKind::Granted => {
+                                    clear_claim(agent);
+                                    return NativeResult::Done(NativeShot { outcome: ro, claim_status: "finalized".into(), note });
+                                }
+                                ClaimKind::Queued => {
+                                    let mut row = claim.clone();
+                                    if let Some(obj) = row.as_object_mut() {
+                                        obj.insert("status".into(), json!("queued"));
+                                        if let Some(r) = &ro.receipt { obj.insert("receipt".into(), json!(r)); }
+                                        obj.insert("receiptUrl".into(), json!(faucet::STATUS_URL));
+                                        obj.insert("poll502Streak".into(), json!(0));
+                                        obj.insert("lastReplayAt".into(), json!(now_s));
+                                        obj.insert("retryAfterSeconds".into(), json!(ro.retry_after_secs.max(30)));
+                                        obj.insert("nextAt".into(), row_next_at(&ro));
+                                    }
+                                    save_claim(agent, row);
+                                    let mut ro2 = ro.clone(); ro2.reason = "pending".into(); ro2.reason_code = "pending".into();
+                                    return NativeResult::Done(NativeShot { outcome: ro2, claim_status: "queued".into(), note });
+                                }
+                                ClaimKind::Refused if !ro.reusable => {
+                                    let mut row = claim.clone();
+                                    if let Some(obj) = row.as_object_mut() {
+                                        obj.insert("status".into(), json!("refused"));
+                                        obj.insert("reason".into(), json!(ro.reason));
+                                        obj.insert("reasonCode".into(), json!(ro.reason_code));
+                                        obj.insert("reusable".into(), json!(false));
+                                        obj.insert("httpStatus".into(), json!(ro.http_status));
+                                        obj.insert("retryAfterSeconds".into(), json!(ro.retry_after_secs.max(30)));
+                                        obj.insert("nextAt".into(), row_next_at(&ro));
+                                        obj.remove("receipt"); obj.remove("receiptUrl");
+                                    }
+                                    save_claim(agent, row);
+                                    return NativeResult::Done(NativeShot { outcome: ro, claim_status: "refused".into(), note });
+                                }
+                                _ => {
+                                    let mut row = claim.clone();
+                                    if let Some(obj) = row.as_object_mut() {
+                                        obj.insert("status".into(), json!("queued"));
+                                        obj.insert("poll502Streak".into(), json!(0));
+                                        obj.insert("lastReplayAt".into(), json!(now_s));
+                                        obj.insert("retryAfterSeconds".into(), json!(60));
+                                        obj.insert("nextAt".into(), json!(iso_ms(now_ms() + 60_000)));
+                                    }
+                                    save_claim(agent, row);
+                                    return NativeResult::Done(NativeShot { outcome: o, claim_status: "unknown".into(), note });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut row = claim.clone();
             if let Some(obj) = row.as_object_mut() {
                 obj.insert("status".into(), json!("queued"));
+                obj.insert("poll502Streak".into(), json!(streak));
                 obj.insert("retryAfterSeconds".into(), json!(o.retry_after_secs));
                 obj.insert("nextAt".into(), row_next_at(&o));
             }
             save_claim(agent, row);
-            NativeShot { outcome: o, claim_status: "unknown".into(), note: String::new() }
+            NativeShot { outcome: o, claim_status: "unknown".into(), note: format!("poll502_streak={}", streak) }
         }
     };
     NativeResult::Done(shot)
@@ -793,6 +873,28 @@ mod tests {
         let s = done(native_status(&agent, &Scripted::new(vec![])));
         assert_eq!(s.claim_status, "none");
         assert_eq!(s.outcome.reason, "no_pending_claim");
+    }
+    #[test]
+    fn stuck_receipt_502_replays_same_nonce() {
+        let agent = test_agent("stuck", "throwaway-pw-alpha", ADDR);
+        save_claim(&agent, json!({"address": ADDR, "nonce": "42", "status": "queued",
+            "receipt": "rcpt-abcdefgh", "receiptUrl": faucet::STATUS_URL, "retryAfterSeconds": 30}));
+        for i in 1..=2 {
+            let t = Scripted::new(vec![resp(502, "{}")]);
+            let s = done(native_status(&agent, &t));
+            assert_eq!(s.claim_status, "unknown");
+            assert_eq!(claim_row(&agent)["poll502Streak"], i);
+            assert_eq!(t.calls.lock().unwrap().len(), 1, "poll only before streak 3");
+        }
+        // 3rd 502 -> same-nonce replay POST, server requeues new receipt
+        let t = Scripted::new(vec![resp(502, "{}"),
+            resp(202, r#"{"status":"queued","receipt":"rcpt-newreceipt","retryAfterSeconds":30}"#)]);
+        let s = done(native_status(&agent, &t));
+        assert_eq!(s.claim_status, "queued");
+        assert!(s.note.contains("stuck_receipt_replay"), "{}", s.note);
+        assert_eq!(claim_row(&agent)["receipt"], "rcpt-newreceipt");
+        assert_eq!(claim_row(&agent)["nonce"], "42", "same nonce, never fresh");
+        assert_eq!(t.calls.lock().unwrap().len(), 2);
     }
     #[test]
     fn claim_lock_busy_and_stale_break() {
