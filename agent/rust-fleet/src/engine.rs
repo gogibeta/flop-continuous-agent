@@ -4468,9 +4468,9 @@ impl Engine {
                 let _ = std::fs::remove_file(agent.state_dir().join("faucet_claim.json"));
                 return ("faucet: pending grant VERIFIED on reconciliation — parking 24h".into(), 300);
             }
-            if faucet::grant_verify_expired(since, now) && free.is_some() && pre.is_some() {
+            if faucet::grant_verify_expired(since, now) { // #139 expiry unconditional: unreadable balance must not deadlock claims forever
                 let _ = std::fs::remove_file(agent.state_dir().join("grant_verify_pending.json"));
-                st.log("WARN", "faucet: pending grant expired unreadable-delta (1h, readable, no delta) — proven-not-granted bound, fresh claim allowed", now);
+                st.log("WARN", "faucet: pending grant expired (1h, no verified delta) — proven-not-granted bound, fresh claim allowed", now);
             } else {
                 return (format!("faucet: grant verification pending since {} (free={:?}) — no fresh claim", since, free), 60);
             }
@@ -4609,7 +4609,7 @@ impl Engine {
                     Some(0) => 0,
                     Some(1) => 60,
                     Some(_) => 120,
-                    None => 600,
+                    None => 180, // #139 was 600
                 };
                 if let Some(age) = flip_age {
                     if age < flip_delay {
