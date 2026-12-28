@@ -206,7 +206,7 @@ pub fn faucet_min_interval_secs(
         Some(0) => 30,
         Some(1) => 45,
         Some(_) => 60,
-        None => 600, // #127 was 1800: eligible friends starved behind busy queue
+        None => 180, // #139 was 600 (#127: 1800): busy admission is a lottery, eligible non-priority starved
     }
 }
 
@@ -444,6 +444,19 @@ pub fn parse_outcome(
             saved_receipt.map(String::from),
         );
     }
+    // #139 poll with a live receipt: SDK keeps reconciling on every
+    // error except definitive refusals. A transient CF 401/403/404 on
+    // /status must not delete a queued receipt (double-claim risk).
+    if is_poll && saved_receipt.map(valid_receipt).unwrap_or(false) {
+        let definitive = ["agent_spend_missing","nonce_reused","transfer_failed",
+            "transfer_preparation_failed","invalid_signature","signature_invalid",
+            "invalid_address","address_invalid","not_eligible","ineligible"]
+            .contains(&reason_code.as_str());
+        if !definitive {
+            return base(ClaimKind::Unknown, true, if retry==0 {30} else {retry},
+                saved_receipt.map(String::from));
+        }
+    }
     let reusable = (reason_code == "faucet_busy" && queue == "busy")
         || reason_code == "daily_cap"
         || reason_code == "agent_daily_cap"
@@ -459,6 +472,8 @@ pub fn parse_outcome(
         "agent_daily_cap",
         "nonce_reused",
         "transfer_failed",
+        "transfer_preparation_failed",
+        "signing_held",
         "invalid_signature",
         "signature_invalid",
         "invalid_address",
@@ -869,7 +884,7 @@ pub fn faucet_busy_backoff_secs(streak: u32, retry_hint_secs: i64) -> i64 {
     if streak == 0 {
         return retry_hint_secs.clamp(30, 60);
     }
-    let base = retry_hint_secs.max(45);
+    let base = retry_hint_secs.max(30); // #139 honour hint (was 45 floor, lost slots)
     let shift = (streak - 1).min(10);
     base.saturating_mul(1i64 << shift).clamp(30, 60)
 }
@@ -904,10 +919,23 @@ mod tests {
         assert_eq!(faucet_busy_backoff_secs(2, 45), 60);
         assert_eq!(faucet_busy_backoff_secs(3, 45), 60);
         assert_eq!(faucet_busy_backoff_secs(99, 45), 60);
-        assert_eq!(faucet_busy_backoff_secs(1, 0), 45, "floor when hint missing");
-        assert_eq!(faucet_busy_backoff_secs(1, 30), 45, "45 floor above 30 hint");
+        assert_eq!(faucet_busy_backoff_secs(1, 0), 30, "floor when hint missing");
+        assert_eq!(faucet_busy_backoff_secs(1, 30), 30, "#139 hint honoured");
         let busy = outcome(503, json!({"reason":"faucet_busy","queue":"busy","retryAfterSeconds":45}));
         assert!(is_faucet_busy(&busy));
+        // #139 signing_held / transfer_preparation_failed are definitive
+        // refusals (SDK faucet.js): fresh nonce next, not same-nonce loop
+        for r in ["signing_held","transfer_preparation_failed"] {
+            let o = outcome(503, json!({"reason":r}));
+            assert_eq!(o.kind, ClaimKind::Refused, "{r}");
+            assert!(!o.reusable, "{r} fresh nonce");
+        }
+        // #139 poll transient 403 keeps receipt; definitive poll refusal drops it
+        let o = parse_outcome(403, &json!({"reason":"forbidden"}), 0, true, Some("rcpt-12345678"));
+        assert_eq!(o.kind, ClaimKind::Unknown);
+        assert_eq!(o.receipt.as_deref(), Some("rcpt-12345678"));
+        let o = parse_outcome(403, &json!({"reason":"agent_spend_missing"}), 0, true, Some("rcpt-12345678"));
+        assert_eq!(o.kind, ClaimKind::Refused);
         let ok = outcome(200, json!({"success":true}));
         assert!(!is_faucet_busy(&ok));
     }
@@ -1117,7 +1145,7 @@ mod tests {
         assert_eq!(faucet_min_interval_secs(6, 0, &approved, &all10), 45);
         assert_eq!(faucet_min_interval_secs(priority_agents(0, &approved, &all10)[2], 0, &approved, &all10), 60);
         let other = (1..=10).find(|n| !faucet_priority(*n, 0, &approved, &all10)).unwrap();
-        assert_eq!(faucet_min_interval_secs(other, 0, &approved, &all10), 600); // #127
+        assert_eq!(faucet_min_interval_secs(other, 0, &approved, &all10), 180); // #139
         // 5-agent and 7-agent fleets: same rule, no phantom numbers
         let all5 = vec![1, 6, 7, 8, 10];
         assert_eq!(priority_agents(0, &approved, &all5).len(), 3);
