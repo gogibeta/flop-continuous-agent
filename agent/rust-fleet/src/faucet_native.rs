@@ -547,6 +547,35 @@ pub fn native_status(agent: &AgentConfig, transport: &dyn FaucetTransport) -> Na
             let streak = if resp.status == 502 { streak + 1 } else { 0 };
             let last_replay = claim.get("lastReplayAt").and_then(crate::util::json_f64).unwrap_or(0.0) as i64;
             let now_s = now_ms() / 1000;
+            // #140 Kriptolia 0.1.30 (28 Dec): status-502 means faucet
+            // dropped claim unpaid; after >=5 such polls over >=5min
+            // with no queued/paid answer, abandon and sign FRESH nonce
+            // (official guide). Legacy stuck rows (streak>=3, no since)
+            // have already waited days, so backdate. Late grant still
+            // caught by balance-delta verify; never paid twice.
+            let since = claim.get("poll502Since").and_then(crate::util::json_f64).map(|v| v as i64)
+                .unwrap_or(if streak >= 3 { now_s - 300 } else { now_s });
+            if resp.status == 502 && streak >= 5 && now_s - since >= 300 {
+                let mut row = claim.clone();
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("status".into(), json!("refused"));
+                    obj.insert("reason".into(), json!("dropped_502_fresh_nonce"));
+                    obj.insert("reasonCode".into(), json!("dropped_502_fresh_nonce"));
+                    obj.insert("reusable".into(), json!(false));
+                    obj.insert("retryAfterSeconds".into(), json!(30));
+                    obj.insert("nextAt".into(), json!(iso_ms(now_ms() + 30_000)));
+                    obj.remove("receipt"); obj.remove("receiptUrl");
+                    obj.remove("poll502Streak"); obj.remove("poll502Since");
+                }
+                save_claim(agent, row);
+                let mut o2 = o.clone();
+                o2.kind = ClaimKind::Refused; o2.reusable = false;
+                o2.reason = "dropped_502_fresh_nonce".into();
+                o2.reason_code = "dropped_502_fresh_nonce".into();
+                o2.retry_after_secs = 30;
+                return NativeResult::Done(NativeShot { outcome: o2, claim_status: "refused".into(),
+                    note: format!("dropped_502 streak={} age_s={}", streak, now_s - since) });
+            }
             if streak >= 3 && now_s - last_replay >= 120 { // #139 replay is a busy-lottery shot like submit; 600s lost slots
                 let addr = claim.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let nonce = match claim.get("nonce") {
@@ -601,7 +630,8 @@ pub fn native_status(agent: &AgentConfig, transport: &dyn FaucetTransport) -> Na
                                     let mut row = claim.clone();
                                     if let Some(obj) = row.as_object_mut() {
                                         obj.insert("status".into(), json!("queued"));
-                                        obj.insert("poll502Streak".into(), json!(0));
+                                        obj.insert("poll502Streak".into(), json!(streak));
+                                        obj.insert("poll502Since".into(), json!(since));
                                         obj.insert("lastReplayAt".into(), json!(now_s));
                                         obj.insert("retryAfterSeconds".into(), json!(60));
                                         obj.insert("nextAt".into(), json!(iso_ms(now_ms() + 60_000)));
@@ -618,6 +648,7 @@ pub fn native_status(agent: &AgentConfig, transport: &dyn FaucetTransport) -> Na
             if let Some(obj) = row.as_object_mut() {
                 obj.insert("status".into(), json!("queued"));
                 obj.insert("poll502Streak".into(), json!(streak));
+                if resp.status == 502 { obj.insert("poll502Since".into(), json!(since)); }
                 obj.insert("retryAfterSeconds".into(), json!(o.retry_after_secs));
                 obj.insert("nextAt".into(), row_next_at(&o));
             }
@@ -895,6 +926,21 @@ mod tests {
         assert_eq!(claim_row(&agent)["receipt"], "rcpt-newreceipt");
         assert_eq!(claim_row(&agent)["nonce"], "42", "same nonce, never fresh");
         assert_eq!(t.calls.lock().unwrap().len(), 2);
+    }
+    #[test]
+    fn dropped_502_abandons_for_fresh_nonce() {
+        let agent = test_agent("drop502", "throwaway-pw-alpha", ADDR);
+        let old = now_ms() / 1000 - 400;
+        save_claim(&agent, json!({"address": ADDR, "nonce": "42", "status": "queued",
+            "receipt": "rcpt-abcdefgh", "receiptUrl": faucet::STATUS_URL,
+            "poll502Streak": 4, "poll502Since": old, "retryAfterSeconds": 30}));
+        let t = Scripted::new(vec![resp(502, "{}")]);
+        let s = done(native_status(&agent, &t));
+        assert_eq!(s.claim_status, "refused");
+        assert_eq!(s.outcome.reason_code, "dropped_502_fresh_nonce");
+        assert!(!s.outcome.reusable, "fresh nonce next submit");
+        assert!(claim_row(&agent).get("receipt").is_none());
+        assert_eq!(t.calls.lock().unwrap().len(), 1, "poll only, no replay");
     }
     #[test]
     fn claim_lock_busy_and_stale_break() {
