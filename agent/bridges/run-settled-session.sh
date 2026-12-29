@@ -75,10 +75,14 @@ TURNS="${TURNS:-1}"
 SDK_MULTI_BRIDGE="${SDK_MULTI_BRIDGE:-$FLOP_DIR/run-session-sdk-multi.mjs}"
 RPC="${RPC:-}"
 MAX_DURATION="${MAX_DURATION:-1200}"
-# Open-tx fee estimate: the loop passes the live fee quote. Default is
-# 0.05 FLOP at a normal multiplier; the old 0.10/0.15 split-brain could
-# refuse a session the loop had already approved (or vice versa).
-FEE_ESTIMATE="${FEE_ESTIMATE:-0.05}"
+# Open-tx fee estimate (#141): daemon passes live TOTAL fee+0.1
+# open tip (Rust fee.rs fold-in); every cap/ratio/balance check
+# below sees the total, caps unchanged (1.38 funded / 1.0
+# friends). Default 0.15 = 0.05 floor + 0.1 tip. Bridge signs
+# exactly 0.1 tip + era 32 on openChannel/openChannelWithOffer
+# only; CLI path itself is untipped (total still counted).
+FEE_ESTIMATE="${FEE_ESTIMATE:-0.15}"
+OPEN_TIP_FLOP="${OPEN_TIP_FLOP:-0.1}"
 # Fee cap (MISTAKES #51): the loop enforced FEE_MAX_FLOP=1.0 only on the
 # force path; catalog/offer never compared any fee against 1.0. The
 # wrapper is the last line of defence (it sees the actual fee estimate
@@ -257,7 +261,7 @@ if [ "$SESSION_OPEN_MODE" = "sdk" ]; then
         "MINER=$MINER" "MODEL=$MODEL" "ENDPOINT=$ENDPOINT"
         "MAX_FLOP=$MAX_FLOP" "VIA=$VIA" "RPC=$RPC"
         "MAX_DURATION=$MAX_DURATION" "MAX_TOKENS=$MAX_TOKENS"
-        "FEE_ESTIMATE=$FEE_ESTIMATE" "FEE_MAX_FLOP=$FEE_MAX"
+        "FEE_ESTIMATE=$FEE_ESTIMATE" "FEE_MAX_FLOP=$FEE_MAX" "OPEN_TIP_FLOP=$OPEN_TIP_FLOP"
         "ESCROW_CAP_FLOP=$ESCROW_CAP_FLOP" "SDK_MAX_MULT=${SDK_MAX_MULT:-48}" "FUNDED_SDK=${FUNDED_SDK:-0}" "FEE_CANARY=${FEE_CANARY:-0}"
         "TURNS=$TURNS" "HISTORY_TOKENS=${HISTORY_TOKENS:-16000}"
         "TARGET_GN=${TARGET_GN:-0}" "WRAPPER_TIMEOUT_SECS=$WRAPPER_TIMEOUT_SECS" "CONTEXT_RESET=${CONTEXT_RESET:-0}"
@@ -293,7 +297,7 @@ fi
 if [ "$DRY_RUN" = "1" ]; then
   echo "DRY RUN — nothing will be spent. Exact command:"
   printf '%q ' "${CMD[@]}"; echo
-  echo "Escrow $MAX_FLOP FLOP + ~$FEE_ESTIMATE FLOP open fee (estimate) would be spent."
+  echo "Escrow $MAX_FLOP FLOP + ~$FEE_ESTIMATE FLOP open fee+tip141 (estimate, incl 0.1 tip) would be spent."
   exit 0
 fi
 
@@ -374,7 +378,7 @@ import sys
 bal, escrow, fee, cap = map(float, sys.argv[1:5])
 sys.exit(0 if bal >= escrow + fee and fee <= cap else 1)
 PY
-echo "Balance before: $BAL_BEFORE FLOP. Escrow: $MAX_FLOP FLOP (+ ~$FEE_ESTIMATE fee est.)."
+echo "Balance before: $BAL_BEFORE FLOP. Escrow: $MAX_FLOP FLOP (+ ~$FEE_ESTIMATE fee+tip141 est.)."
 echo "Output dir: $OUT_DIR"
 
 # --- Run, capturing stdout to a file even if the CLI hangs post-settle ---

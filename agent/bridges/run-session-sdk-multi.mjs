@@ -8,7 +8,7 @@
 // under CLI guards (daemon/wrapper pass escrow<=2.5, fee<=1.0,
 // SDK_MAX_MULT=48, FUNDED_SDK=0 — bridge grants no funded caps).
 //
-// Why a separate bridge: @flop-labs/sdk 0.18.0 runDirectSession
+// Why a separate bridge: @flop-labs/sdk 0.19.0 runDirectSession
 // (and the CLI) run exactly ONE chat turn. The protocol itself
 // is multi-turn native: signed offers grant maxTurns (98/100
 // live offers grant 1024), ChannelSession.chatTurn() verifies +
@@ -73,6 +73,71 @@ const env = process.env;
 const DRY = process.argv.includes('--dry-run') || env.DRY_RUN === '1';
 const HARD_MAX_MULT = 110n; // #118 funded cap; friends pass 48
 const SCALE = 10n ** 18n;
+
+// #141 open tip + era (user-approved 29 Dec 2026): exactly
+// 0.1 FLOP tip, era 32 blocks, ONLY on computeChannel
+// openChannel / openChannelWithOffer extrinsics. SDK 0.19.0
+// has no tip parameter; tip/era are @polkadot/api signing
+// options, injected here via an api Proxy (Kriptolia
+// tippedApi mechanism, restricted to the two open methods
+// per approval). timeout/forceSettle/finalize/reclaim/
+// faucet and every other pallet/method pass through
+// untipped with default era. Reads (query/rpc/consts/at)
+// stay on the raw api; only the runtime/submitter api is
+// wrapped, and the RPC-rotate rebuild re-wraps. FEE_ESTIMATE
+// already includes the 0.1 tip (Rust fee.rs OPEN_TIP_FLOP
+// folded into every session fee snapshot), so guards /
+// ledgers / post-free / fee-loss see fee+tip; no cap raised
+// (100x total 1.28 inside the 1.38 gate).
+const OPEN_TIP_RAW = 100000000000000000n; // 0.1 FLOP in planck
+const OPEN_TIP_FLOP = 0.1;
+const OPEN_ERA_BLOCKS = 32;
+const OPEN_TIP_METHODS = new Set(['openChannel', 'openChannelWithOffer']);
+function tippedOpenApi(api) {
+  return new Proxy(api, {
+    get(target, prop) {
+      if (prop !== 'tx') return Reflect.get(target, prop, target);
+      const tx = Reflect.get(target, 'tx', target);
+      if (!tx || typeof tx !== 'object') return tx;
+      return new Proxy(tx, {
+        get(txTarget, pallet) {
+          if (pallet !== 'computeChannel') return Reflect.get(txTarget, pallet, txTarget);
+          const section = Reflect.get(txTarget, 'computeChannel', txTarget);
+          if (!section || typeof section !== 'object') return section;
+          return new Proxy(section, {
+            get(secTarget, method) {
+              const fn = Reflect.get(secTarget, method, secTarget);
+              if (typeof fn !== 'function' || !OPEN_TIP_METHODS.has(String(method))) return fn;
+              return (...args) => {
+                const extrinsic = fn.apply(secTarget, args);
+                const origSignAsync = typeof extrinsic.signAsync === 'function'
+                  ? extrinsic.signAsync.bind(extrinsic) : null;
+                if (origSignAsync) {
+                  extrinsic.signAsync = (account, options) => {
+                    console.error(`sdk bridge: open tip141 method=${String(method)} tip=0.1 era=32 via=signAsync`);
+                    return origSignAsync(account, { ...(options ?? {}), tip: OPEN_TIP_RAW, era: OPEN_ERA_BLOCKS });
+                  };
+                }
+                const origSignAndSend = typeof extrinsic.signAndSend === 'function'
+                  ? extrinsic.signAndSend.bind(extrinsic) : null;
+                if (origSignAndSend) {
+                  extrinsic.signAndSend = (account, first, second) => {
+                    console.error(`sdk bridge: open tip141 method=${String(method)} tip=0.1 era=32 via=signAndSend`);
+                    if (typeof first === 'function' || first === undefined || first === null) {
+                      return origSignAndSend(account, { tip: OPEN_TIP_RAW, era: OPEN_ERA_BLOCKS }, first);
+                    }
+                    return origSignAndSend(account, { ...first, tip: OPEN_TIP_RAW, era: OPEN_ERA_BLOCKS }, second);
+                  };
+                }
+                return extrinsic;
+              };
+            },
+          });
+        },
+      });
+    },
+  });
+}
 let TURN_BUDGET_MS = 900_000; // set below: evidence close buffer (miner DA+TOPLOC+settle)
 
 function fail(msg, code = 75) { // validation/pre-open default: proven no tx, attempt refunded
@@ -88,7 +153,7 @@ const via = env.VIA || 'offer';
 const rpc = env.RPC || 'wss://flop-testnet-rpc.publicnode.com';
 const maxDurationSeconds = Number(env.MAX_DURATION || '1200');
 const maxTokens = Number(env.MAX_TOKENS || '1536');
-const feeEstimate = Number(env.FEE_ESTIMATE || '0.05');
+const feeEstimate = Number(env.FEE_ESTIMATE || '0.15'); // #141 total fee+tip; daemon passes live total, default = 0.05 floor + 0.1 tip
 const feeMax = Number(env.FEE_MAX_FLOP || env.FEE_MAX || '1.0');
 const escrowCap = Number(env.ESCROW_CAP_FLOP || '2.5');
 const turns = Number(env.TURNS || '0');
@@ -297,6 +362,8 @@ if (DRY) {
       promptChars: prompts.map((p) => p.length),
       maxFeeMultiplierRaw: (sdkMaxMult * SCALE).toString(),
       maxFeeMultiplier: `${sdkMaxMult}x`,
+      openTipFlop: OPEN_TIP_FLOP, openTipRaw: OPEN_TIP_RAW.toString(), openEraBlocks: OPEN_ERA_BLOCKS,
+      feeEstimateIncludesTip: feeEstimate,
       minOfferMaxTurns: turns,
       promptGen: {
         enabled: promptGenRequested,
@@ -336,7 +403,7 @@ let STRUCTURED, encodeChatTurnEnvelope, u8aEq, decodeTextTurnOutput;
 let channelIdV1, forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob;
 try {
   const sdkVer = JSON.parse(fs.readFileSync(path.join(nm, '@flop-labs', 'sdk', 'package.json'), 'utf8')).version;
-  if (sdkVer !== '0.18.0') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.18.0 (runtime 1014058) — upgrade CLI to 0.13.0`, 75);
+  if (sdkVer !== '0.19.0') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.19.0 (exact pin #141, not 0.19.1)`, 75);
   sdk = await import(path.join(nm, '@flop-labs', 'sdk', 'dist', 'index.js'));
   ({ Keyring } = await import(path.join(nm, '@polkadot', 'keyring', 'index.js')));
   ({ cryptoWaitReady, decodeAddress, randomAsU8a } = await import(path.join(nm, '@polkadot', 'util-crypto', 'index.js')));
@@ -365,7 +432,7 @@ for (const [name, fn] of Object.entries({
   forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob,
   readMinerCapacityState, minerCapacity,
 })) {
-  if (typeof fn !== 'function') fail(`RUNTIME_INCOMPATIBLE: SDK deep export ${name} missing (need 0.18.0)`, 75);
+  if (typeof fn !== 'function') fail(`RUNTIME_INCOMPATIBLE: SDK deep export ${name} missing (need 0.19.0)`, 75);
 }
 try { process.env[sdk.RPC_TIMEOUT_ENV] = '60000'; } catch { /* best effort */ }
 
@@ -391,6 +458,11 @@ const validEnclaveKey = (k) => {
     return !!b && b.length === 32 && b.some((x) => x !== 0);
   } catch { return false; }
 };
+// #141 SDK 0.19.0 info() sessionRouteKey throws TypeError
+// unless enclaveKey is a real 32-byte Uint8Array (Array /
+// hex / undefined fail pre-request). Normalize before any
+// info() call; validEnclaveKey above already gated shape.
+const asEnclaveKey = (k) => (k instanceof Uint8Array ? k : Uint8Array.from(k));
 const sameAccount = (a, b) => u8aEq(
   typeof a === 'string' ? decodeAddress(a) : a,
   typeof b === 'string' ? decodeAddress(b) : b,
@@ -434,7 +506,7 @@ try {
   // a multiplier jump before open could breach fee<=50% escrow
   // or fee_max while still under the mult ceiling. Refuse
   // pre-open (attempt refunded). Fee ~= 0.0118 x multiplier.
-  const liveFee = 0.0118 * (Number(multRaw) / 1e18);
+  const liveFee = 0.0118 * (Number(multRaw) / 1e18) + OPEN_TIP_FLOP; // #141 total fee+tip vs unchanged caps
   if (liveFee > feeMax + 0.02 || (!tariffExempt && liveFee > 0.5 * escrowFlop + 0.02)) {
     fail(`fee ceiling: live fee ~${liveFee.toFixed(4)} exceeds fee_max ${feeMax} or 50% of escrow ${escrowFlop} at ${(Number(multRaw) / 1e18).toFixed(2)}x — refusing pre-open`, 75);
   }
@@ -476,7 +548,7 @@ try {
       if (multNow > sdkMaxMult * SCALE) {
         return { ok: false, reason: `fee_ceiling multiplier ${(Number(multNow) / 1e18).toFixed(2)}x exceeds ceiling ${sdkMaxMult}x at recheck` };
       }
-      const liveFeeNow = 0.0118 * (Number(multNow) / 1e18);
+      const liveFeeNow = 0.0118 * (Number(multNow) / 1e18) + OPEN_TIP_FLOP; // #141 total fee+tip
       if (liveFeeNow > feeMax + 0.02 || (!tariffExempt && liveFeeNow > 0.5 * escrowFlop + 0.02)) {
         return { ok: false, reason: `fee_ceiling live fee ~${liveFeeNow.toFixed(4)} exceeds fee_max ${feeMax} or 50% escrow at recheck` };
       }
@@ -507,7 +579,7 @@ try {
     || cause?.outcome === 'finalized_failed' || cause?.name === 'FinalizedTransactionError';
 
   const options = {
-    api: client.api, signer: client.signer, miner, model,
+    api: tippedOpenApi(client.api), signer: client.signer, miner, model, // #141 tip 0.1 + era 32, open only
     prompt: prompts[0], maxFlop: maxFlopRaw, maxTokens,
     maxDurationSeconds, via: 'offer', endpoint, headers: {},
     indexerUrl, maxFeeMultiplierRaw: sdkMaxMult * SCALE,
@@ -527,7 +599,7 @@ try {
         await fresh.api.query.system.number();
         const old = client;
         client = fresh;
-        rt = await createDirectSessionRuntime({ ...options, api: client.api, signer: client.signer });
+        rt = await createDirectSessionRuntime({ ...options, api: tippedOpenApi(client.api), signer: client.signer }); // #141 re-wrap after RPC rotate
         rpcRotateIdx = (rpcRotateIdx + k + 1) % list.length;
         console.error(`rpc reconnected via ${rpcHost(rpcTry)} after ws-down on ${label}`);
         try { await old?.disconnect(); } catch { /* dead socket */ }
@@ -637,6 +709,7 @@ try {
         }
       } catch (e) { console.error(`sdk multi bridge: bare info-proof failed ${String(e?.message || e).slice(0, 120)}`); }
     }
+    if (validEnclaveKey(enclaveKey)) enclaveKey = asEnclaveKey(enclaveKey); // #141 Uint8Array for SDK 0.19 info()
     if (!validEnclaveKey(enclaveKey)) throw new Error('bare open refused pre-open: no valid 32-byte non-zero enclave key from fresh/live offer or info-proof; no channel submitted');
     // Miner rejects /session/open when escrow < its minimum
     // (live 20 Dec: min 5.5 vs escrow 1.45, fee sunk, escrow
@@ -737,6 +810,7 @@ try {
     throw new Error(`all ${Math.min(3, signedList.length)} offers invalid-tx (ancient birth); no channel submitted`, { cause: lastCause });
   }
   channelId = openedTx.channelId;
+  if (chosenOffer && validEnclaveKey(chosenOffer.enclaveKey)) chosenOffer.enclaveKey = asEnclaveKey(chosenOffer.enclaveKey); // #141 Uint8Array
   const channelHex = u8aToHex(channelId);
   // Wallet-lock release proof for the daemon (#96): nonce is
   // consumed only now that openChannelWithOffer returned.
@@ -953,7 +1027,7 @@ try {
       || !u8aEq(opened.decodePolicyHash, identity.decodePolicyHash) || opened.precision !== identity.precision
       || opened.escrow !== maxFlopRaw) throw new Error('finalized channel identity mismatch');
     if (!u8aEq(chosenOffer.enclaveKey, opened.enclaveKey)) throw new Error('offer enclave key mismatch');
-    // #122 SDK 0.18 info(id,key,enclaveKey): missing key sends
+    // #122/#141 SDK 0.19 info(id,key,enclaveKey): missing/non-Uint8Array key throws
     // x-flop-session-key: 0x and gateway miners misroute (burn).
     if (!chosenOffer.enclaveKey || chosenOffer.enclaveKey.length === 0) throw new Error('enclave key missing: refusing info() without session routing key (#122)');
     const info = await rt.info(channelId, key, chosenOffer.enclaveKey);
@@ -1250,6 +1324,7 @@ try {
       finish_reason: receipts[receipts.length - 1]?.finishReason,
       completion_tokens: receipts[receipts.length - 1]?.completionTokens?.toString(),
       open_mode: isBare ? 'sdk-multi-bare' : 'sdk-multi',
+      open_tip_flop: OPEN_TIP_FLOP, open_era_blocks: OPEN_ERA_BLOCKS,
       max_fee_multiplier: `${sdkMaxMult}x`,
     }));
   } catch (cause) {
@@ -1260,7 +1335,7 @@ try {
         if (channel?.state === 'Open' && block > channel.openedAt + channel.maxDuration) await refund();
         else if (channel?.state !== 'Closed' && cause?.code !== 'RECONCILIATION_UNKNOWN') {
           const settled = await settlePrefix();
-          console.log(JSON.stringify({ reply: '', miner, channel: channelHex, settle_tx: settled.txHash, cooperative: !!settled.cooperative, force_posted: !!settled.force_posted, settlement_unknown_closed: !!settled.settlement_unknown_closed, channel_state: settled.channel_state || null, per_turn_latency_ms: outerTurnLatenciesMs, verified_turns: receipts.length, acked_turns: ackedCheckpoint.throughTurn + 1, acked_gn: String(ackedGn()), aggregate_gn: String(ackedGn()), per_turn_gn: receipts.map((r) => String(r.gN)), stopped_reason: outerStopped, evidence_status: outerEvidenceStatus, open_mode: 'sdk-multi-recovery', max_fee_multiplier: `${sdkMaxMult}x` }));
+          console.log(JSON.stringify({ reply: '', miner, channel: channelHex, settle_tx: settled.txHash, cooperative: !!settled.cooperative, force_posted: !!settled.force_posted, settlement_unknown_closed: !!settled.settlement_unknown_closed, channel_state: settled.channel_state || null, per_turn_latency_ms: outerTurnLatenciesMs, verified_turns: receipts.length, acked_turns: ackedCheckpoint.throughTurn + 1, acked_gn: String(ackedGn()), aggregate_gn: String(ackedGn()), per_turn_gn: receipts.map((r) => String(r.gN)), stopped_reason: outerStopped, evidence_status: outerEvidenceStatus, open_mode: 'sdk-multi-recovery', open_tip_flop: OPEN_TIP_FLOP, open_era_blocks: OPEN_ERA_BLOCKS, max_fee_multiplier: `${sdkMaxMult}x` }));
           process.exit(0);
         }
       } else {
@@ -1294,6 +1369,7 @@ try {
     adaptive_target_gn: outerAdaptiveTargetGn, chars_per_token: outerCharsPerToken,
     precision_turn: outerPrecisionTurn, paced_ms: outerPacedMs, settle_margin_blocks: settleMarginBlocks,
     channel: chan,
+    open_tip_flop: OPEN_TIP_FLOP, open_era_blocks: OPEN_ERA_BLOCKS,
     recovery: chan ? 'inspect finalized channel and terminal events before retrying' : 'no channel reported',
   }));
   console.error(message);

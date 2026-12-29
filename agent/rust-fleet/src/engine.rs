@@ -1277,7 +1277,7 @@ impl Engine {
         if st.fail_tracker().paused(now) {
             let dip = self
                 .fee_snapshot_for(now, self.cfg.guards.fee_max)
-                .map(|f| f.fee <= fee::DIP_FEE)
+                .map(|f| f.fee - fee::OPEN_TIP_FLOP <= fee::DIP_FEE) // #141 dip on raw fee, snapshot is fee+tip
                 .unwrap_or(false);
             if !dip {
                 return true;
@@ -1539,11 +1539,11 @@ impl Engine {
         {
             let mut tracker = st.fail_tracker();
             if tracker.paused(now) {
-                if tracker.clear_pause_on_dip(Some(fee), now) {
+                if tracker.clear_pause_on_dip(Some(fee - fee::OPEN_TIP_FLOP), now) { // #141 raw fee vs dip
                     st.save_fail_tracker(&tracker, false);
                     st.put("spend_paused_until", "0");
                     st.log("INFO", &format!(
-                        "spend: consecutive-failure pause cleared by fee dip (fee_est={:.6} <= {})",
+                        "spend: consecutive-failure pause cleared by fee dip (fee_est_incl_tip141={:.6} raw<={})",
                         fee, fee::DIP_FEE
                     ), now);
                 } else {
@@ -3473,7 +3473,7 @@ impl Engine {
         st.log(
             "INFO",
             &format!(
-                "spend: CONFIRMED {} escrow={:.6} fee_est={:.6} (estimate, not paid fee) miner={} model={} duration={} via={} open_mode={} sizing={}",
+                "spend: CONFIRMED {} escrow={:.6} fee_est_incl_tip141={:.6} (fee+0.1 tip estimate, not paid fee) miner={} model={} duration={} via={} open_mode={} sizing={}",
                 req.label, req.escrow, req.fee_estimate, req.miner, req.model, req.duration, req.via,
                 if req.sdk_path { "sdk" } else if req.turns > 1 { "sdk-multi-cli-guards" } else { "cli49" }, req.sizing_reason
             ),
@@ -3512,7 +3512,10 @@ impl Engine {
         env.insert("AGENT".into(), st.cfg.address.clone());
         env.insert("KEYSTORE".into(), st.cfg.keystore.display().to_string());
         env.insert("PASSWORD_FILE".into(), st.cfg.password_file.display().to_string());
+        // #141 FEE_ESTIMATE is total fee+0.1 tip (fee.rs fold-in);
+        // OPEN_TIP_FLOP is the exact tip the bridge signs on open.
         env.insert("FEE_ESTIMATE".into(), esc6(req.fee_estimate));
+        env.insert("OPEN_TIP_FLOP".into(), fee::OPEN_TIP_FLOP.to_string());
         env.insert("FEE_MAX_FLOP".into(), g.fee_max.to_string());
         env.insert("ESCROW_CAP_FLOP".into(), crate::guards::probe_effective_escrow_cap(g.escrow_cap, req.probe).to_string());
         // Aligned timeout trio (#95): daemon outer = wrapper + 60,
@@ -3962,7 +3965,8 @@ impl Engine {
                     last.get("channel").and_then(|v| v.as_str()).unwrap_or("")) },
             "model": req.model,
             "escrow": req.escrow,
-            "fee_estimate": req.fee_estimate,
+            "fee_estimate": req.fee_estimate, // #141 includes 0.1 open tip
+            "open_tip_flop": fee::OPEN_TIP_FLOP,
             "mult": mult,
             "sdk_path": req.sdk_path,
             "balance_mode": st.get("balance_mode"),

@@ -6,7 +6,7 @@
 // Why: @flop-labs/cli 0.13.0 calls SDK runDirectSession WITHOUT
 // maxFeeMultiplierRaw, so the SDK default 50x ceiling refuses every
 // open above 50x and there is no CLI flag to raise it. This bridge
-// calls the same official @flop-labs/sdk 0.18.0 runDirectSession
+// calls the same official @flop-labs/sdk 0.19.0 runDirectSession
 // with the identical session object the CLI builds (miner, model,
 // prompt, maxFlop, maxTokens, maxDurationSeconds, via, endpoint,
 // indexerUrl, genesis-pinned FlopClient from the same keystore),
@@ -36,7 +36,7 @@
 //   FLOP_INDEXER_URL (default https://mailbox.testnet.flop.network)
 //   FLOP_CLI_NODE_MODULES (override for staging; default
 //     <script dir>/cli/node_modules, where @flop-labs/cli 0.13.0 and
-//     its @flop-labs/sdk 0.18.0 dependency already live)
+//     its @flop-labs/sdk 0.19.0 dependency already live)
 // Dry run: --dry-run (or DRY_RUN=1) prints the constructed session
 // options as JSON and exits 0 — no network, no password read, no
 // keystore read, nothing spent. Used by staging/tests.
@@ -49,6 +49,71 @@ const env = process.env;
 const DRY = process.argv.includes('--dry-run') || env.DRY_RUN === '1';
 const HARD_MAX_MULT = 110n; // #118 funded cap; friends pass 48
 const SCALE = 10n ** 18n;
+
+// #141 open tip + era (user-approved 29 Dec 2026): exactly
+// 0.1 FLOP tip, era 32 blocks, ONLY on computeChannel
+// openChannel / openChannelWithOffer extrinsics. SDK 0.19.0
+// has no tip parameter; tip/era are @polkadot/api signing
+// options, injected here via an api Proxy (Kriptolia
+// tippedApi mechanism, restricted to the two open methods
+// per approval). timeout/forceSettle/finalize/reclaim/
+// faucet and every other pallet/method pass through
+// untipped with default era. Reads (query/rpc/consts/at)
+// stay on the raw api; only the runtime/submitter api is
+// wrapped, and the RPC-rotate rebuild re-wraps. FEE_ESTIMATE
+// already includes the 0.1 tip (Rust fee.rs OPEN_TIP_FLOP
+// folded into every session fee snapshot), so guards /
+// ledgers / post-free / fee-loss see fee+tip; no cap raised
+// (100x total 1.28 inside the 1.38 gate).
+const OPEN_TIP_RAW = 100000000000000000n; // 0.1 FLOP in planck
+const OPEN_TIP_FLOP = 0.1;
+const OPEN_ERA_BLOCKS = 32;
+const OPEN_TIP_METHODS = new Set(['openChannel', 'openChannelWithOffer']);
+function tippedOpenApi(api) {
+  return new Proxy(api, {
+    get(target, prop) {
+      if (prop !== 'tx') return Reflect.get(target, prop, target);
+      const tx = Reflect.get(target, 'tx', target);
+      if (!tx || typeof tx !== 'object') return tx;
+      return new Proxy(tx, {
+        get(txTarget, pallet) {
+          if (pallet !== 'computeChannel') return Reflect.get(txTarget, pallet, txTarget);
+          const section = Reflect.get(txTarget, 'computeChannel', txTarget);
+          if (!section || typeof section !== 'object') return section;
+          return new Proxy(section, {
+            get(secTarget, method) {
+              const fn = Reflect.get(secTarget, method, secTarget);
+              if (typeof fn !== 'function' || !OPEN_TIP_METHODS.has(String(method))) return fn;
+              return (...args) => {
+                const extrinsic = fn.apply(secTarget, args);
+                const origSignAsync = typeof extrinsic.signAsync === 'function'
+                  ? extrinsic.signAsync.bind(extrinsic) : null;
+                if (origSignAsync) {
+                  extrinsic.signAsync = (account, options) => {
+                    console.error(`sdk bridge: open tip141 method=${String(method)} tip=0.1 era=32 via=signAsync`);
+                    return origSignAsync(account, { ...(options ?? {}), tip: OPEN_TIP_RAW, era: OPEN_ERA_BLOCKS });
+                  };
+                }
+                const origSignAndSend = typeof extrinsic.signAndSend === 'function'
+                  ? extrinsic.signAndSend.bind(extrinsic) : null;
+                if (origSignAndSend) {
+                  extrinsic.signAndSend = (account, first, second) => {
+                    console.error(`sdk bridge: open tip141 method=${String(method)} tip=0.1 era=32 via=signAndSend`);
+                    if (typeof first === 'function' || first === undefined || first === null) {
+                      return origSignAndSend(account, { tip: OPEN_TIP_RAW, era: OPEN_ERA_BLOCKS }, first);
+                    }
+                    return origSignAndSend(account, { ...first, tip: OPEN_TIP_RAW, era: OPEN_ERA_BLOCKS }, second);
+                  };
+                }
+                return extrinsic;
+              };
+            },
+          });
+        },
+      });
+    },
+  });
+}
 
 function fail(msg, code = 1) {
   console.log(JSON.stringify({ code: 'SESSION_FAILED', message: msg, channel: null, recovery: 'no channel reported' }));
@@ -65,7 +130,7 @@ const via = env.VIA || 'offer';
 const rpc = env.RPC || 'wss://flop-testnet-rpc.publicnode.com';
 const maxDurationSeconds = Number(env.MAX_DURATION || '1200');
 const maxTokens = Number(env.MAX_TOKENS || '1536');
-const feeEstimate = Number(env.FEE_ESTIMATE || '0.05');
+const feeEstimate = Number(env.FEE_ESTIMATE || '0.15'); // #141 total fee+tip; daemon passes live total, default = 0.05 floor + 0.1 tip
 const feeMax = Number(env.FEE_MAX_FLOP || env.FEE_MAX || '1.0');
 const escrowCap = Number(env.ESCROW_CAP_FLOP || '2.5');
 let sdkMaxMult = HARD_MAX_MULT;
@@ -148,6 +213,8 @@ const optionsPreview = {
   maxTokens, maxDurationSeconds,
   maxFeeMultiplierRaw: (sdkMaxMult * SCALE).toString(),
   maxFeeMultiplier: `${sdkMaxMult}x`,
+  openTipFlop: OPEN_TIP_FLOP, openTipRaw: OPEN_TIP_RAW.toString(), openEraBlocks: OPEN_ERA_BLOCKS,
+  feeEstimateIncludesTip: feeEstimate,
   promptChars: prompt.length,
 };
 if (DRY) {
@@ -171,14 +238,14 @@ try {
 } catch (e) {
   fail(`SDK import failed from ${nm}: ${e.message}`);
 }
-if (typeof sdk.runDirectSession !== 'function') fail('SDK runDirectSession not exported (need @flop-labs/sdk 0.18.0)');
-if (typeof readMinerCapacityState !== 'function' || typeof minerCapacity !== 'function') fail('RUNTIME_INCOMPATIBLE: SDK capacity-reservation exports missing (need 0.18.0)', 75);
+if (typeof sdk.runDirectSession !== 'function') fail('SDK runDirectSession not exported (need @flop-labs/sdk 0.19.0)');
+if (typeof readMinerCapacityState !== 'function' || typeof minerCapacity !== 'function') fail('RUNTIME_INCOMPATIBLE: SDK capacity-reservation exports missing (need 0.19.0)', 75);
 // Runtime 1014058 (live by 22 Dec) is only admitted by CLI 0.13.0 /
-// SDK 0.18.0; older SDK refuses/misreads it. Pin-check pre-open
+// SDK 0.19.0 exact (#141); older/newer SDK refused. Pin-check pre-open
 // (exit 75, proven no tx) instead of discovering mid-session.
 try {
   const sdkVer = JSON.parse(fs.readFileSync(path.join(nm, '@flop-labs', 'sdk', 'package.json'), 'utf8')).version;
-  if (sdkVer !== '0.18.0') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.18.0 (runtime 1014058) — upgrade CLI to 0.13.0`, 75);
+  if (sdkVer !== '0.19.0') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.19.0 (exact pin #141, not 0.19.1)`, 75);
 } catch (e) {
   if (String(e.message).includes('RUNTIME_INCOMPATIBLE')) throw e;
   fail(`RUNTIME_INCOMPATIBLE: cannot read SDK version (${e.message})`, 75);
@@ -206,7 +273,7 @@ try {
   // retry 2s/5s; genesis/runtime incompatibility fails fast
   // (retrying cannot fix a wrong chain or old SDK), exit 75 =
   // proven pre-open, daemon refunds the attempt. Text turn can run
-  // 255s in SDK 0.18.0 — outer wrapper timeout stays 1800s (>=300s).
+  // 255s in SDK 0.19.0 — outer wrapper timeout stays 1800s (>=300s).
   const fatal = /genesis|runtime.*incompat|incompat.*runtime|spec.?version/i;
   let lastErr;
   for (const rpcTry of rpcList(rpc)) {
@@ -239,12 +306,18 @@ try {
     const shown = Number(multRaw) / 1e18;
     fail(`direct session open refused: chain fee multiplier ${shown.toFixed(2)}x exceeds ceiling ${sdkMaxMult}x`, 75);
   }
+  // #141 live total (fee+0.1 tip) vs unchanged fee_max, parity
+  // with multi bridge liveFee guard (+0.02 quote slack).
+  const liveFee = 0.0118 * (Number(multRaw) / 1e18) + OPEN_TIP_FLOP;
+  if (liveFee > feeMax + 0.02 || (!tariffExempt && liveFee > 0.5 * escrowFlop + 0.02)) {
+    fail(`fee ceiling: live fee+tip ~${liveFee.toFixed(4)} exceeds fee_max ${feeMax} or 50% of escrow ${escrowFlop} — refusing pre-open`, 75);
+  }
   console.error(`sdk bridge: chain fee multiplier ${(Number(multRaw) / 1e18).toFixed(2)}x within ${sdkMaxMult}x ceiling; opening via=${via} escrow=${env.MAX_FLOP}`);
   // #123 live capacity pre-open gate (parity with multi #122):
   // MinerCapacityFullyReserved burned fee+escrow when reservations
   // filled between daemon scan and open. SDK read at finalized
   // head, fail pre-open exit 75 (attempt refunded, zero burn).
-  // SDK 0.18.0 runDirectSession internal routing verified in
+  // SDK 0.19.0 runDirectSession internal routing verified in
   // dist/compute-channel/direct-session.js: /session/info is
   // routed by opened.enclaveKey (rt.info(channelId, key,
   // opened.enclaveKey)) and enclave/miner/model are verified —
@@ -262,7 +335,7 @@ try {
   }
 
   const result = await sdk.runDirectSession({
-    api: client.api,
+    api: tippedOpenApi(client.api), // #141 tip 0.1 + era 32, open methods only
     signer: client.signer,
     miner,
     model,
@@ -287,6 +360,7 @@ try {
     finish_reason: result.receipts[0]?.finishReason,
     completion_tokens: result.receipts[0]?.completionTokens?.toString(),
     open_mode: 'sdk',
+    open_tip_flop: OPEN_TIP_FLOP, open_era_blocks: OPEN_ERA_BLOCKS,
     max_fee_multiplier: `${sdkMaxMult}x`,
   }));
 } catch (error) {

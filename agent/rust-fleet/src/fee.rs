@@ -11,8 +11,29 @@ pub fn normalize_mult(m: f64) -> Option<f64> {
         None
     }
 }
+/// #141 open tip (user-approved 29 Dec 2026): exactly 0.1 FLOP
+/// on computeChannel openChannel/openChannelWithOffer only
+/// (bridge Proxy injects {tip, era:32} signing options; SDK
+/// 0.19.0 has no tip parameter). Folded into EVERY session
+/// fee snapshot below, so fee_max gates, ratio, post-free /
+/// probe bounds, fee-loss + probe ledgers, FEE_ESTIMATE env
+/// and wrapper/bridge guards all see fee+tip end-to-end.
+/// No cap/gate/ledger bound raised: 100x live-pick 1.18+0.1
+/// = 1.28 inside the funded 1.38 gate; formula path
+/// 1.2036+0.1 = 1.3036; friends fee_max 1.0 still refuses
+/// at 100x. Sniper raw fee state (ops::sniper_evaluate /
+/// flop-fee-state.json) stays RAW (dip thresholds unchanged)
+/// and the tip is added exactly once, when a snapshot is
+/// taken from it in fresh_fee_recheck. Reclaim/timeout/
+/// forceSettle/finalize/faucet are NOT tipped and their fee
+/// paths (reclaim_native, reclaim_fee_reserve) do not use
+/// these snapshots.
+pub const OPEN_TIP_FLOP: f64 = 0.1;
+
 /// Planning fee from multiplier: 0.05 floor under 2x, else
 /// max(0.05, 0.0118*mult*1.02) (+2% headroom, master coefficient).
+/// RAW network fee only; callers add OPEN_TIP_FLOP via the
+/// snapshot constructors below.
 pub fn fee_from_mult(mult: f64) -> f64 {
     if mult < 2.0 {
         0.05
@@ -78,19 +99,21 @@ pub fn live_fee_estimate_diagnosed(
     let mut above_cap: Option<FeeRefusal> = None;
     if let Some((d, age)) = live_pick {
         if age <= pick_max_age {
-            if let Some(fee) = d
+            if let Some(raw_fee) = d
                 .get("network_open_fee_flop_now")
                 .and_then(crate::util::json_f64)
             {
-                if fee > 0.0 && fee <= fee_max {
+                // #141 total = raw open fee + 0.1 tip vs unchanged cap.
+                let fee = raw_fee + OPEN_TIP_FLOP;
+                if raw_fee > 0.0 && fee <= fee_max {
                     return Ok(FeeSnapshot {
                         fee,
                         mult: None,
-                        source: format!("live-pick age={}s", age),
+                        source: format!("live-pick age={}s fee+tip141", age),
                         ts: now,
                     });
                 }
-                if fee > fee_max {
+                if raw_fee > 0.0 && fee > fee_max {
                     above_cap = Some(FeeRefusal::AboveCap { fee, mult: None });
                 }
             }
@@ -103,12 +126,13 @@ pub fn live_fee_estimate_diagnosed(
                 .and_then(crate::util::json_f64)
                 .and_then(normalize_mult)
             {
-                let fee = fee_from_mult(mult);
+                // #141 total = formula fee + 0.1 tip vs unchanged cap.
+                let fee = fee_from_mult(mult) + OPEN_TIP_FLOP;
                 if fee <= fee_max {
                     return Ok(FeeSnapshot {
                         fee,
                         mult: Some(mult),
-                        source: format!("mintfleet age={}s mult={:.4}", age, mult),
+                        source: format!("mintfleet age={}s mult={:.4} fee+tip141", age, mult),
                         ts: now,
                     });
                 }
@@ -134,11 +158,12 @@ pub fn fresh_fee_recheck(
         let ok = d.get("ok").and_then(|v| v.as_bool()) == Some(true);
         let fee = d.get("fee").and_then(crate::util::json_f64);
         let ts = d.get("ts").and_then(crate::util::json_f64);
-        if let (true, Some(fee), Some(ts)) = (ok, fee, ts) {
+        if let (true, Some(raw_fee), Some(ts)) = (ok, fee, ts) {
             let age = now - ts as i64;
-            if fee > 0.0 && age <= 60 {
+            if raw_fee > 0.0 && age <= 60 {
+                // #141 sniper state fee is raw; add tip exactly once.
                 return Some(FeeSnapshot {
-                    fee,
+                    fee: raw_fee + OPEN_TIP_FLOP,
                     mult: d.get("mult").and_then(crate::util::json_f64).and_then(normalize_mult),
                     source: format!("fee-sniper-state age={}s", age),
                     ts: now,
@@ -311,26 +336,29 @@ mod tests {
         assert_eq!(normalize_mult(62e18), Some(62.0));
         assert_eq!(normalize_mult(0.0), None);
         assert_eq!(normalize_mult(2000.0), None);
-        // 100x planning fee 1.2036: refused at CLI fee cap 1.0,
-        // accepted only under funded-SDK fee cap 1.25 (16 Dec).
+        // #141 100x total = raw + 0.1 tip: formula 1.3036,
+        // live-pick 1.28. Both refused at friends cap 1.0 (and
+        // old 1.25), both inside funded gate 1.38 (not raised).
         assert!((fee_from_mult(100.0) - 1.2036).abs() < 1e-9);
         let mf100 = json!({"feeMultiplier": 100.0});
         assert!(live_fee_estimate(None, Some((&mf100, 10)), 1.0, 180, 300, 1000).is_none());
-        let s = live_fee_estimate(None, Some((&mf100, 10)), 1.25, 180, 300, 1000).unwrap();
-        assert!((s.fee - 1.2036).abs() < 1e-9);
+        assert!(live_fee_estimate(None, Some((&mf100, 10)), 1.25, 180, 300, 1000).is_none());
+        let s = live_fee_estimate(None, Some((&mf100, 10)), 1.38, 180, 300, 1000).unwrap();
+        assert!((s.fee - 1.3036).abs() < 1e-9, "{}", s.fee);
         let pick118 = json!({"network_open_fee_flop_now": 1.18});
         assert!(live_fee_estimate(Some((&pick118, 10)), None, 1.0, 180, 300, 1000).is_none());
-        assert_eq!(live_fee_estimate(Some((&pick118, 10)), None, 1.25, 180, 300, 1000).unwrap().fee, 1.18);
+        assert!(live_fee_estimate(Some((&pick118, 10)), None, 1.25, 180, 300, 1000).is_none());
+        assert!((live_fee_estimate(Some((&pick118, 10)), None, 1.38, 180, 300, 1000).unwrap().fee - 1.28).abs() < 1e-9);
     }
     #[test]
     fn live_fee_sources_and_staleness() {
         let pick = json!({"network_open_fee_flop_now": 0.09});
         let mf = json!({"feeMultiplier": 62.0});
         let s = live_fee_estimate(Some((&pick, 10)), Some((&mf, 10)), 1.0, 180, 300, 1000).unwrap();
-        assert_eq!(s.fee, 0.09);
-        // stale pick, fresh mintfleet above cap (62x -> 0.746 <=1.0 ok)
+        assert!((s.fee - 0.19).abs() < 1e-9); // #141 0.09 raw + 0.1 tip
+        // stale pick, fresh mintfleet (62x raw 0.746 + tip = 0.846 <=1.0 ok)
         let s = live_fee_estimate(Some((&pick, 999)), Some((&mf, 10)), 1.0, 180, 300, 1000).unwrap();
-        assert!((s.fee - 0.0118 * 62.0 * 1.02).abs() < 1e-9);
+        assert!((s.fee - (0.0118 * 62.0 * 1.02 + OPEN_TIP_FLOP)).abs() < 1e-9);
         // both stale -> refuse (fail closed, no hardcoded fee)
         assert!(live_fee_estimate(Some((&pick, 999)), Some((&mf, 999)), 1.0, 180, 300, 1000).is_none());
         // fresh mintfleet fee above cap -> refuse
@@ -341,7 +369,7 @@ mod tests {
     fn recheck_and_multiplier_ages() {
         let state = json!({"fee":0.09,"mult":7.5,"ts":1000,"ok":true});
         let s = fresh_fee_recheck(Some(&state), None, None, 1.0, 1050).unwrap();
-        assert_eq!(s.fee, 0.09);
+        assert!((s.fee - 0.19).abs() < 1e-9); // #141 raw state 0.09 + tip once
         assert!(fresh_fee_recheck(Some(&state), None, None, 1.0, 1061).is_none());
         let bad = json!({"fee":0.09,"mult":7.5,"ts":1000,"ok":false});
         assert!(fresh_fee_recheck(Some(&bad), None, None, 1.0, 1010).is_none());
@@ -353,14 +381,14 @@ mod tests {
         // fresh MintFleet 100x, cap 1.0: AboveCap with exact fee+mult
         let mf = json!({"feeMultiplier": 100.0});
         let r = live_fee_estimate_diagnosed(None, Some((&mf, 10)), 1.0, 180, 300, 1000).unwrap_err();
-        assert_eq!(r, FeeRefusal::AboveCap { fee: fee_from_mult(100.0), mult: Some(100.0) });
-        assert!(r.label().contains("fee=1.203600"), "{}", r.label());
+        assert_eq!(r, FeeRefusal::AboveCap { fee: fee_from_mult(100.0) + OPEN_TIP_FLOP, mult: Some(100.0) });
+        assert!(r.label().contains("fee=1.303600"), "{}", r.label());
         assert!(r.label().contains("mult=100.00x"), "{}", r.label());
         // fresh live-pick above cap, no mintfleet: AboveCap, mult unknown
         let pick = json!({"network_open_fee_flop_now": 1.18});
         assert_eq!(
             live_fee_estimate_diagnosed(Some((&pick, 10)), None, 1.0, 180, 300, 1000).unwrap_err(),
-            FeeRefusal::AboveCap { fee: 1.18, mult: None }
+            FeeRefusal::AboveCap { fee: 1.18 + OPEN_TIP_FLOP, mult: None }
         );
         // stale sources: Stale, not AboveCap
         assert_eq!(
@@ -378,12 +406,31 @@ mod tests {
         let state = json!({"fee":0.09,"mult":7.5,"ts":1000,"ok":true});
         assert_eq!(
             fresh_fee_recheck_diagnosed(Some(&state), None, Some((&mf, 10)), 1.0, 2000).unwrap_err(),
-            FeeRefusal::AboveCap { fee: fee_from_mult(100.0), mult: Some(100.0) }
+            FeeRefusal::AboveCap { fee: fee_from_mult(100.0) + OPEN_TIP_FLOP, mult: Some(100.0) }
         );
         assert_eq!(
             fresh_fee_recheck_diagnosed(Some(&state), None, None, 1.0, 2000).unwrap_err(),
             FeeRefusal::Stale
         );
+    }
+    #[test]
+    fn open_tip141_counted_once_every_snapshot() {
+        assert_eq!(OPEN_TIP_FLOP, 0.1);
+        // Sniper raw state -> recheck total, exactly one tip.
+        let state = json!({"fee":1.18,"mult":100.0,"ts":1000,"ok":true});
+        let s = fresh_fee_recheck(Some(&state), None, None, 1.38, 1010).unwrap();
+        assert!((s.fee - 1.28).abs() < 1e-9, "{}", s.fee);
+        // Tight live fallback inside recheck: one tip, not two.
+        let pick = json!({"network_open_fee_flop_now": 1.18});
+        let s = fresh_fee_recheck(None, Some((&pick, 10)), None, 1.38, 1000).unwrap();
+        assert!((s.fee - 1.28).abs() < 1e-9, "{}", s.fee);
+        // Sniper evaluation itself stays raw (dip thresholds unchanged).
+        let mf = json!({"feeMultiplier": 100.0, "feePaused": false});
+        let e = sniper_evaluate(Some(&mf), Some(1.18), 10);
+        assert!((e.fee.unwrap() - 1.18).abs() < 1e-9);
+        // Probe arithmetic with total: 08-style ledger charges
+        // 1.28/non-settled; pre-check shape unchanged (3.54 cap).
+        assert!(2.56 < 3.54 && 2.56 + 1.28 > 3.54);
     }
     #[test]
     fn sniper_fail_closed() {
