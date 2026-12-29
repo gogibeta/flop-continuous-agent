@@ -94,20 +94,45 @@ const OPEN_TIP_FLOP = 0.1;
 const OPEN_ERA_BLOCKS = 32;
 const OPEN_TIP_METHODS = new Set(['openChannel', 'openChannelWithOffer']);
 function tippedOpenApi(api) {
+  // #142: @polkadot/api ApiPromise methods (api.at() in SDK
+  // direct-session-chain/flop-submitter) read private fields
+  // (#registries); called with this=Proxy they throw "Cannot
+  // read private member #registries" pre-open (agent-06 live
+  // 29 Dec 11:47 UTC, zero burn, attempt refunded). Bind every
+  // function handed out by each Proxy layer to its real owner
+  // so private-field methods keep their receiver; classes are
+  // left unbound (bound constructors throw). Tip injection on
+  // the two open methods is unchanged.
+  const bindFn = (value, owner) => {
+    if (typeof value !== 'function'
+      || /^class[\s{]/.test(Function.prototype.toString.call(value))) return value;
+    const bound = value.bind(owner);
+    // api.rpc / api.tx are functions carrying section objects
+    // (rpc.chain, tx.computeChannel); a bare bind drops them
+    // (staging probe 29 Dec: wrapped.rpc.chain undefined).
+    // Copy own properties (extrinsic creators carry .meta too).
+    for (const key of Reflect.ownKeys(value)) {
+      if (key === 'length' || key === 'name' || key === 'prototype') continue;
+      try {
+        Object.defineProperty(bound, key, Object.getOwnPropertyDescriptor(value, key));
+      } catch { /* non-configurable: leave bound copy without it */ }
+    }
+    return bound;
+  };
   return new Proxy(api, {
     get(target, prop) {
-      if (prop !== 'tx') return Reflect.get(target, prop, target);
+      if (prop !== 'tx') return bindFn(Reflect.get(target, prop, target), target);
       const tx = Reflect.get(target, 'tx', target);
       if (!tx || typeof tx !== 'object') return tx;
       return new Proxy(tx, {
         get(txTarget, pallet) {
-          if (pallet !== 'computeChannel') return Reflect.get(txTarget, pallet, txTarget);
+          if (pallet !== 'computeChannel') return bindFn(Reflect.get(txTarget, pallet, txTarget), txTarget);
           const section = Reflect.get(txTarget, 'computeChannel', txTarget);
           if (!section || typeof section !== 'object') return section;
           return new Proxy(section, {
             get(secTarget, method) {
               const fn = Reflect.get(secTarget, method, secTarget);
-              if (typeof fn !== 'function' || !OPEN_TIP_METHODS.has(String(method))) return fn;
+              if (typeof fn !== 'function' || !OPEN_TIP_METHODS.has(String(method))) return bindFn(fn, secTarget);
               return (...args) => {
                 const extrinsic = fn.apply(secTarget, args);
                 const origSignAsync = typeof extrinsic.signAsync === 'function'

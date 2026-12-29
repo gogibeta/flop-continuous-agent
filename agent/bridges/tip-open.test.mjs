@@ -48,17 +48,31 @@ function mockApi(calls) {
     async signAsync(account, options) { calls.push({ pallet, method, via: 'signAsync', account, options }); return 'signed'; },
     signAndSend(account, first, second) { calls.push({ pallet, method, via: 'signAndSend', account, options: first, cb: second }); return Promise.resolve(() => {}); },
   });
-  const cc = {};
+  // #142 regression: real @polkadot/api ApiPromise.at() reads
+  // private #registries; a Proxy that hands out unbound methods
+  // throws "Cannot read private member #registries" pre-open.
+  // Mock with real private fields at api + section layers.
+  class MockSection {
+    #secret = 'section-private-ok';
+    privateProbe() { return this.#secret; }
+  }
+  const cc = new MockSection();
   for (const m of ['openChannel', 'openChannelWithOffer', 'openChannelWithProfiledOffer', 'forceOpen', 'timeout', 'forceSettle', 'finalize', 'topUpEscrow']) cc[m] = mk('computeChannel', m);
-  return {
-    tx: { computeChannel: cc, balances: { transfer: mk('balances', 'transfer') } },
-    query: { system: { number: async () => 123 } },
-    rpc: { chain: { getHeader: async () => ({}) } },
-    consts: { computeChannel: {} },
-    registry: { createType: () => ({}) },
-    genesisHash: { toU8a: () => new Uint8Array(32) },
-    at: async () => ({ query: {} }),
-  };
+  class MockApi {
+    #registries = 'registries-ok';
+    constructor() {
+      this.tx = { computeChannel: cc, balances: { transfer: mk('balances', 'transfer') } };
+      this.query = { system: { number: async () => 123 } };
+      // real api.rpc is a function carrying section objects
+      this.rpc = Object.assign(function rpcFn() {}, { chain: { getHeader: async () => ({ number: 7 }) } });
+      this.consts = { computeChannel: {} };
+      this.registry = { createType: () => ({}) };
+      this.genesisHash = { toU8a: () => new Uint8Array(32) };
+    }
+    async at(hash) { return { query: {}, hash, registries: this.#registries }; }
+    disconnect() { return this.#registries; }
+  }
+  return new MockApi();
 }
 
 for (const file of ['run-session-sdk.mjs', 'run-session-sdk-multi.mjs']) {
@@ -71,11 +85,17 @@ for (const file of ['run-session-sdk.mjs', 'run-session-sdk-multi.mjs']) {
   const api = tippedOpenApi(raw);
   // reads pass through identical objects
   assert.strictEqual(api.query, raw.query, `${file} query passthrough`);
-  assert.strictEqual(api.rpc, raw.rpc);
+  assert.strictEqual(api.rpc.chain, raw.rpc.chain, `${file} rpc.chain survives bind`);
+  assert.strictEqual((await api.rpc.chain.getHeader()).number, 7);
   assert.strictEqual(api.consts, raw.consts);
   assert.strictEqual(api.registry, raw.registry);
   assert.strictEqual(api.genesisHash, raw.genesisHash);
-  assert.strictEqual(api.at, raw.at);
+  // #142: private-field methods through the Proxy must work
+  const atRes = await api.at('0xabc');
+  assert.strictEqual(atRes.registries, 'registries-ok', `${file} api.at() private #registries`);
+  assert.strictEqual(atRes.hash, '0xabc');
+  assert.strictEqual(api.disconnect(), 'registries-ok', `${file} api.disconnect() private`);
+  assert.strictEqual(api.tx.computeChannel.privateProbe(), 'section-private-ok', `${file} section private method`);
   assert.strictEqual(api.tx.balances, raw.tx.balances, `${file} other pallet unwrapped`);
 
   const cb = () => {};
