@@ -274,6 +274,63 @@ fn terminate_verified(spec: &ServiceSpec) -> bool {
     }
     proc_start_ticks(pid).is_none()
 }
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+/// Env keys safe to put on a tmux command line (visible in ps).
+/// Keyed RPC URLs / prompt-gen keys must NEVER appear here (#143):
+/// the daemon gets those by sourcing the mode-600 env files instead.
+const TMUX_SAFE_ENV: &[&str] = &[
+    "CONFIRM_SPEND", "PATH", "HOME", "FLOP_RUST_MODE", "AGENT_COUNT",
+    "DASHBOARD_PORT", "DASHBOARD_PUBLIC_PORT", "FLOP_FLEETD_BIN",
+];
+/// tmux revive command for a service (#143). The old command dropped
+/// spec.env entirely, so a watchdog-revived flop-rust ran without
+/// CONFIRM_SPEND=yes: spend/claim gated OFF while heartbeat stayed
+/// fresh, so the watchdog reported healthy and earning silently
+/// stalled. Carry the safe env prefix and, for flop-rust, source the
+/// same rpc/prompt-gen env files start-rust.sh sources.
+pub fn tmux_shell_cmd(root: &std::path::Path, spec: &ServiceSpec) -> String {
+    let env_prefix: Vec<String> = spec.env.iter()
+        .filter(|(k, _)| TMUX_SAFE_ENV.contains(&k.as_str()))
+        .map(|(k, v)| format!("{}={}", k, shell_quote(v)))
+        .collect();
+    let source = if spec.name == "flop-rust" {
+        let rpc = root.join("flop-rust/rpc-env.sh");
+        let pg = root.join("flop-rust/prompt-gen-env.sh");
+        format!("[ -f {0} ] && . {0}; [ -f {1} ] && . {1}; ",
+            shell_quote(&rpc.display().to_string()),
+            shell_quote(&pg.display().to_string()))
+    } else { String::new() };
+    format!("cd {} && {}{}{} {} >> {} 2>&1",
+        shell_quote(&spec.cwd.display().to_string()), source,
+        if env_prefix.is_empty() { String::new() } else { format!("{} ", env_prefix.join(" ")) },
+        shell_quote(&spec.program),
+        spec.argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "),
+        shell_quote(&spec.log_path.display().to_string()))
+}
+/// Program/argv for direct spawn (#143): flop-rust wraps in bash that
+/// sources the mode-600 rpc/prompt-gen env files then execs the daemon
+/// (same pid, so the pidfile stays valid). The watchdog process itself
+/// is started without those files, so a plain direct spawn lost the
+/// keyed RPC pool and prompt-gen keys. Secrets stay in the files,
+/// never in argv.
+pub fn direct_program_argv(spec: &ServiceSpec) -> (String, Vec<String>) {
+    if spec.name != "flop-rust" {
+        return (spec.program.clone(), spec.argv.clone());
+    }
+    let root = spec.cwd.parent().map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("/opt"));
+    let rpc = root.join("flop-rust/rpc-env.sh");
+    let pg = root.join("flop-rust/prompt-gen-env.sh");
+    let script = format!(
+        "[ -f {0} ] && . {0}; [ -f {1} ] && . {1}; exec \"$0\" \"$@\"",
+        shell_quote(&rpc.display().to_string()),
+        shell_quote(&pg.display().to_string()));
+    let mut argv = vec!["-c".to_string(), script, spec.program.clone()];
+    argv.extend(spec.argv.iter().cloned());
+    ("bash".to_string(), argv)
+}
 /// Direct setsid spawn (the manual #130 revival, automated).
 pub fn direct_spawn(spec: &ServiceSpec) -> Result<u32, String> {
     if let Some(parent) = spec.log_path.parent() { let _ = std::fs::create_dir_all(parent); }
@@ -286,13 +343,14 @@ pub fn direct_spawn(spec: &ServiceSpec) -> Result<u32, String> {
     // fall back to plain spawn if setsid is unavailable.
     let use_setsid = std::path::Path::new("/usr/bin/setsid").exists()
         || std::path::Path::new("/bin/setsid").exists();
+    let (program, argv) = direct_program_argv(spec);
     let mut cmd = if use_setsid {
         let mut c = std::process::Command::new("setsid");
-        c.arg(&spec.program).args(&spec.argv);
+        c.arg(&program).args(&argv);
         c
     } else {
-        let mut c = std::process::Command::new(&spec.program);
-        c.args(&spec.argv);
+        let mut c = std::process::Command::new(&program);
+        c.args(&argv);
         c
     };
     cmd.current_dir(&spec.cwd).envs(spec.env.iter().cloned())
@@ -365,8 +423,7 @@ fn finish_watchdog(cfg: &FleetConfig, execute: bool, mut checks: Vec<ServiceChec
             }
             // tmux first (operator attach), direct setsid fallback
             // immediately on any failure (proot access-not-allowed).
-            let shell_cmd = format!("cd {} && {} {} >> {} 2>&1",
-                spec.cwd.display(), spec.program, spec.argv.join(" "), spec.log_path.display());
+            let shell_cmd = tmux_shell_cmd(root, &spec);
             let tmux_out = std::process::Command::new("tmux")
                 .args(["new-session", "-d", "-s", &c.name, &shell_cmd])
                 .current_dir(&spec.cwd).output();
@@ -812,6 +869,32 @@ mod tests {
             cwd: dir.clone(), log_path: dir.join("t.log"), pidfile: dir.join("t.pid"), env: vec![] };
         assert!(direct_spawn(&spec).is_ok());
         assert!(dir.join("t.pid").exists());
+    }
+    #[test]
+    fn watchdog_revive_carries_confirm_spend_not_secrets() {
+        // #143: tmux revive dropped spec.env -> gated-off daemon.
+        let spec = ServiceSpec {
+            name: "flop-rust".into(), program: "/opt/flop-rust/flop-fleetd".into(),
+            argv: vec!["run".into(), "--root".into(), "/opt".into(), "--confirm-spend".into()],
+            cwd: std::path::PathBuf::from("/opt/flop-agent"),
+            log_path: std::path::PathBuf::from("/opt/flop-agent/logs/flop-rust.log"),
+            pidfile: std::path::PathBuf::from("/opt/flop-agent/state/flop-rust.pid"),
+            env: vec![
+                ("CONFIRM_SPEND".into(), "yes".into()),
+                ("FLOP_RPC_URLS".into(), "https://keyed.example/SECRETKEY".into()),
+            ],
+        };
+        let cmd = tmux_shell_cmd(std::path::Path::new("/opt"), &spec);
+        assert!(cmd.contains("CONFIRM_SPEND='yes'"), "{}", cmd);
+        assert!(cmd.contains("rpc-env.sh") && cmd.contains("prompt-gen-env.sh"), "{}", cmd);
+        assert!(!cmd.contains("SECRETKEY"), "secret in tmux argv: {}", cmd);
+        let (prog, argv) = direct_program_argv(&spec);
+        assert_eq!(prog, "bash");
+        assert!(argv[1].contains("rpc-env.sh") && argv[1].contains("exec"), "{:?}", argv);
+        assert!(!argv.join(" ").contains("SECRETKEY"));
+        // non-daemon services spawn unwrapped
+        let dash = ServiceSpec { name: "flop-dash".into(), ..spec };
+        assert_eq!(direct_program_argv(&dash).0, "/opt/flop-rust/flop-fleetd");
     }
     #[test]
     fn hourly_schedule() {
