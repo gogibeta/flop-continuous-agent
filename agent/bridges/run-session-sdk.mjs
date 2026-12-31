@@ -263,14 +263,14 @@ try {
 } catch (e) {
   fail(`SDK import failed from ${nm}: ${e.message}`);
 }
-if (typeof sdk.runDirectSession !== 'function') fail('SDK runDirectSession not exported (need @flop-labs/sdk 0.19.0)');
-if (typeof readMinerCapacityState !== 'function' || typeof minerCapacity !== 'function') fail('RUNTIME_INCOMPATIBLE: SDK capacity-reservation exports missing (need 0.19.0)', 75);
-// Runtime 1014058 (live by 22 Dec) is only admitted by CLI 0.13.0 /
-// SDK 0.19.0 exact (#141); older/newer SDK refused. Pin-check pre-open
+if (typeof sdk.runDirectSession !== 'function') fail('SDK runDirectSession not exported (need @flop-labs/sdk 0.20.0)');
+if (typeof readMinerCapacityState !== 'function' || typeof minerCapacity !== 'function') fail('RUNTIME_INCOMPATIBLE: SDK capacity-reservation exports missing (need 0.20.0)', 75);
+// Runtime 1014062 (live by 31 Dec) is only admitted by CLI 0.15.1 /
+// SDK 0.20.0 exact (#144, supersedes #141 0.19.0 pin); older/newer SDK refused. Pin-check pre-open
 // (exit 75, proven no tx) instead of discovering mid-session.
 try {
   const sdkVer = JSON.parse(fs.readFileSync(path.join(nm, '@flop-labs', 'sdk', 'package.json'), 'utf8')).version;
-  if (sdkVer !== '0.19.0') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.19.0 (exact pin #141, not 0.19.1)`, 75);
+  if (sdkVer !== '0.20.0') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.20.0 (exact pin #144, runtime 1014062)`, 75);
 } catch (e) {
   if (String(e.message).includes('RUNTIME_INCOMPATIBLE')) throw e;
   fail(`RUNTIME_INCOMPATIBLE: cannot read SDK version (${e.message})`, 75);

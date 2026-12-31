@@ -428,7 +428,7 @@ let STRUCTURED, encodeChatTurnEnvelope, u8aEq, decodeTextTurnOutput;
 let channelIdV1, forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob;
 try {
   const sdkVer = JSON.parse(fs.readFileSync(path.join(nm, '@flop-labs', 'sdk', 'package.json'), 'utf8')).version;
-  if (sdkVer !== '0.19.0') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.19.0 (exact pin #141, not 0.19.1)`, 75);
+  if (sdkVer !== '0.20.0') fail(`RUNTIME_INCOMPATIBLE: @flop-labs/sdk ${sdkVer} != 0.20.0 (exact pin #144, runtime 1014062)`, 75);
   sdk = await import(path.join(nm, '@flop-labs', 'sdk', 'dist', 'index.js'));
   ({ Keyring } = await import(path.join(nm, '@polkadot', 'keyring', 'index.js')));
   ({ cryptoWaitReady, decodeAddress, randomAsU8a } = await import(path.join(nm, '@polkadot', 'util-crypto', 'index.js')));
@@ -457,7 +457,7 @@ for (const [name, fn] of Object.entries({
   forceSettlePayable, renderDirectChat, SessionKey, ready, buildVerifiedTurns, TranscriptBlob,
   readMinerCapacityState, minerCapacity,
 })) {
-  if (typeof fn !== 'function') fail(`RUNTIME_INCOMPATIBLE: SDK deep export ${name} missing (need 0.19.0)`, 75);
+  if (typeof fn !== 'function') fail(`RUNTIME_INCOMPATIBLE: SDK deep export ${name} missing (need 0.20.0)`, 75);
 }
 try { process.env[sdk.RPC_TIMEOUT_ENV] = '60000'; } catch { /* best effort */ }
 
