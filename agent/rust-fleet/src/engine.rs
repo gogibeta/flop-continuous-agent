@@ -3006,14 +3006,17 @@ impl Engine {
                     continue;
                 }
             }
-            gated += 1;
             // #111 fleet miner/offer lock BEFORE validation:
             // parallel agents validating same miner raced the
             // single-use offer nonce (nonce_used funnel).
+            // #146: fleet-busy skips must not burn gated budget
+            // (cheap fleet-busy rows starved repriced high-min
+            // candidates later in the scan, live 31 Dec).
             if !self.registry.claim_with_limit_ttl(&cand.miner, &st.cfg.address, ctx.now, ctx.parallel, 900) {
                 st.log("INFO", &format!("spend: offer miner {} fleet-busy/full (pre-validation lock) — next candidate", cand.miner), ctx.now);
                 continue;
             }
+            gated += 1;
             let release = |eng: &Self| eng.registry.release(&cand.miner, &st.cfg.address, ctx.now);
             if !self.gate_ok_cool(st, &cand.miner, ctx.now, "offer", &cand.endpoint) {
                 release(self); continue;
