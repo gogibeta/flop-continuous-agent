@@ -129,6 +129,27 @@ pub fn probe_allowed(balance: f64, fee: f64, attempts_today: u32, nonsettled_fee
         && nonsettled_fee_today < PROBE_FEE_LOSS_SUBCAP
         && balance - PROBE_ESCROW_CAP - fee >= PROBE_HARD_FREE_MIN
 }
+/// #146 user-approved 31 Dec: funded signed-offer sessions may
+/// escrow at a repriced miner minimum above the old 1.6 auto
+/// gate (live mins 5.9-14 at fee 100x). Bounded: funded-SDK
+/// approved + SDK path only, never probe/low/friends, escrow =
+/// live_min+0.01 (cheapest known minimum, no blind extra), and
+/// post-spend free balance must stay >= max(2.0, reserve) so
+/// reclaim/timeout fees remain payable. Floor-10 entry gate,
+/// fee gate 1.38/110x, tip, fee-loss ledger unchanged; engine
+/// forces single-session (no parallel high-min) and agent-06
+/// waits for agent-01 ack/settle proof.
+pub const SIGNED_HIGH_MIN_THRESHOLD: f64 = 1.6;
+pub const SIGNED_HIGH_MIN_POST_FREE_MIN: f64 = 2.0;
+pub fn signed_high_min_escrow(live_min: f64) -> f64 { live_min + 0.01 }
+pub fn signed_high_min_ok(funded_sdk_approved: bool, sdk_path: bool, probe: bool, low: bool,
+    balance: f64, fee: f64, reserve: f64, live_min: f64, escrow: f64) -> bool {
+    funded_sdk_approved && sdk_path && !probe && !low
+        && live_min > SIGNED_HIGH_MIN_THRESHOLD
+        && escrow >= live_min && escrow <= signed_high_min_escrow(live_min) + 1e-9
+        && balance.is_finite() && fee.is_finite() && fee > 0.0
+        && balance - escrow - fee >= SIGNED_HIGH_MIN_POST_FREE_MIN.max(reserve)
+}
 /// Timeout-fee coefficient (reclaim bridge: timeout fee ~= 0.015016 x
 /// NextFeeMultiplier FLOP). kvzuobai lesson (15 Dec): never open a
 /// channel whose post-escrow+fee free balance cannot pay a timeout
@@ -1820,6 +1841,16 @@ mod tests {
         assert_eq!(miner_gate(&g(), Some(&v), now_ms), MinerGate::Ok);
         let v = serde_json::json!({"blacklisted": true});
         assert_eq!(miner_gate(&g(), Some(&v), now_ms), MinerGate::HardSkip);
+    }
+    #[test]
+    fn signed_high_min_146() {
+        assert!(signed_high_min_ok(true,true,false,false,11.576,1.28,1.712,5.9,5.91));
+        assert!(!signed_high_min_ok(true,true,false,false,11.576,1.28,1.712,10.0,10.01), "post-free <2");
+        assert!(!signed_high_min_ok(false,true,false,false,11.576,1.28,1.712,5.9,5.91), "friend never");
+        assert!(!signed_high_min_ok(true,false,false,false,11.576,1.28,1.712,5.9,5.91), "cli never");
+        assert!(!signed_high_min_ok(true,true,true,false,11.576,1.28,1.712,5.9,5.91), "probe never");
+        assert!(!signed_high_min_ok(true,true,false,false,11.576,1.28,1.712,5.9,7.0), "no blind extra");
+        assert!(!signed_high_min_ok(true,true,false,false,11.576,1.28,1.712,1.6,1.61), "cheap unchanged");
     }
     #[test]
     fn probe_validation() {
