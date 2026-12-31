@@ -791,7 +791,10 @@ pub fn bare_gate_ok(c: &Candidate) -> bool {
         && c.fraud_upheld <= 0.0
         && c.active != Some(false)
         && c.capacity_fits != Some(false)
-        && (!c.min_escrow_known || c.min_escrow <= BARE_ESCROW_CAP)
+        // #145 fail closed: unknown-min bare opens now get
+        // rejected at miner session/open ("deposit too low",
+        // evidence-fee minimum 5.9-10) AFTER channel+fee lock.
+        && c.min_escrow_known && c.min_escrow <= BARE_ESCROW_CAP
 }
 
 /// Size a bare session for a miner with live reservation
@@ -1750,7 +1753,7 @@ mod tests {
         c.min_escrow = 9.0; c.min_escrow_known = true;
         assert!(!bare_gate_ok(&c), "known minEscrow>cap rejected at miner open, not supply");
         c.min_escrow_known = false; // catalog placeholder: unknown minimum
-        assert!(bare_gate_ok(&c), "unknown minimum is bare supply (info-proof)");
+        assert!(!bare_gate_ok(&c), "#145 unknown minimum rejected: miner deposit-too-low after lock");
         c.min_escrow = 0.5; c.min_escrow_known = true;
         // #117 adaptive shape at proven scale2 rate 7409: the
         // duration search beats the fixed 3600s/15.9M shape on

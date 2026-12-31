@@ -3237,6 +3237,16 @@ impl Engine {
                 st.log("INFO", &format!(
                     "spend: capacity fit miner {} need_secs={:?} duration={} rate={:.0} free_cap={:.0} target_gn={:.0}",
                     req.miner, need, req.duration, cap_read.session_cap_rate, free_cap, req.target_gn), now);
+                // #145 exact saturation: reserved>=cap means bridge
+                // capacity pre-open will reject fully_reserved;
+                // abort+cool here instead of wasting a wrapper cycle
+                // and re-picking the same miner (31 Dec loop).
+                if cap_read.miner_cap > 0.0 && free_cap <= 0.0 {
+                    st.log("INFO", &format!("spend: capacity saturated abort miner {} free_cap={:.0} — cool 10m, no attempt counted", req.miner, free_cap), now);
+                    st.cool_miner(&req.miner, 10.0, now);
+                    self.registry.release(&req.miner, &st.cfg.address, now);
+                    return None;
+                }
                 // #110 fit-abort removed: settleable scaling below salvages >=4t, else skips
                 if req.turns > 1 {
                     if let Some(cap_turns) = settleable_turn_cap(
@@ -3820,7 +3830,9 @@ impl Engine {
             }
             Outcome::Preopen => {
                 let ec = last.get("error_class").and_then(|v| v.as_str()).unwrap_or("");
-                if ec == "no_live_offer" || ec == "nonce_used" {
+                if ec == "no_live_offer" || ec == "nonce_used" || ec == "preflight_bridge" {
+                    // #145 preflight capacity rejection must cool,
+                    // else same saturated miner re-picked every cycle.
                     st.cool_miner(&req.miner, g.preopen_cool_mins, now2);
                 }
                 // 503 instant cooldown (ugoz, #93): discovery 503
