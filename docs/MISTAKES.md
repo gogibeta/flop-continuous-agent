@@ -1117,3 +1117,13 @@ Tests: bare gate test updated PASS; 147 unit ok before unrelated crypto tests hu
 User approved 31 Dec: allow signed sessions at escrow 5.9+ to try earning after #145 (miners repriced, signed 14B mins 5.9-14, fee 100x, zero-burn waiting). Binds were auto-rung min_escrow>1.6 silent skip + AUTO_ESCROW_CAP 2.5 sizing, not the funded cap 27.
 Fix bounded: funded-SDK approved + SDK path only (never friends/probe/low/CLI), escrow = live_min+0.01 cheapest known minimum, post-spend free >= max(2.0, reserve), single-session only (no parallel high-min multiply), agent-06 high-min waits for agent-01 ack/settle proof file (canary first), high-min proven-supply union (14B min>1.6 settled>=500 cheapest first) + funnel146 log. Floor-10 entry, fee gate 1.38/110x, tip 0.1, fee-loss ledger, bare #145 fail-closed unchanged.
 Tests: signed_high_min_146 PASS, guards 17 PASS, escalation 9 PASS; full suite crypto tests hang on this VM (not claimed). Musl b644b6cd deployed 31 Dec ~15:12 UTC, rollback flop-fleetd.prev-146 (b2b60905), daemon LIVE spend enabled, dashboard 401 local+public.
+
+## #146b/#146c — fleet-busy starvation, capacity fits, wrapper cap (31 Dec 2026)
+Fleet-busy registry skips burned gated-validation budget, starving
+high-min candidates; they no longer count. Bridge capacity
+fits=false when free_cap < session rate (reserved 654942 / cap
+654965 / rate 19263) — prepare now aborts+cools pre-dispatch.
+Wrapper+bridge long-session escrow cap 2.5 blocked funded signed
+high-min escrow 6.01; funded signed cap is the 27 ceiling
+(daemon #146 bounds escrow=min+0.01, post-free>=2, single),
+friends/low unchanged 2.5, bare unchanged 1.5.

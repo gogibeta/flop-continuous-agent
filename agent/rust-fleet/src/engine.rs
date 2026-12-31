@@ -3282,7 +3282,10 @@ impl Engine {
                 // capacity pre-open will reject fully_reserved;
                 // abort+cool here instead of wasting a wrapper cycle
                 // and re-picking the same miner (31 Dec loop).
-                if cap_read.miner_cap > 0.0 && free_cap <= 0.0 {
+                // #146c bridge fits=false when free_cap < rate
+                // (reserved 654942 cap 654965 rate 19263 live):
+                // abort+cool pre-dispatch, zero burn.
+                if cap_read.miner_cap > 0.0 && cap_read.session_cap_rate > 0.0 && free_cap < cap_read.session_cap_rate {
                     st.log("INFO", &format!("spend: capacity saturated abort miner {} free_cap={:.0} — cool 10m, no attempt counted", req.miner, free_cap), now);
                     st.cool_miner(&req.miner, 10.0, now);
                     self.registry.release(&req.miner, &st.cfg.address, now);

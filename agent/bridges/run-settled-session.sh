@@ -229,7 +229,10 @@ except ValueError:
 long_mode = turns >= 17 or duration > 1200
 bare = len(sys.argv) > 10 and sys.argv[10] == "bare"
 ctx_reset = len(sys.argv) > 11 and sys.argv[11] == "1"
-long_ok = (900 <= duration <= 10800 and esc <= 1.5) if bare else ((900 <= duration <= 3600 and esc <= 2.5) if ctx_reset else ((not long_mode) or (2400 <= duration <= 3600 and esc <= 2.5 and (turns < 17 or esc >= 1.0))))
+# #146 user-approved funded signed high-min: esc<=27 ceiling
+# (daemon bounds escrow=min+0.01, post-free>=2, single).
+long_esc_cap = 27.0 if funded else 2.5
+long_ok = (900 <= duration <= 10800 and esc <= 1.5) if bare else ((900 <= duration <= 3600 and esc <= long_esc_cap) if ctx_reset else ((not long_mode) or (2400 <= duration <= 3600 and esc <= long_esc_cap and (turns < 17 or esc >= 1.0))))
 # Multi-turn (auto/explicit) may use a 3600s channel under CLI
 # guards — duration only, escrow/fee/mult hard caps unchanged.
 max_duration = 10800 if bare else (3600 if (funded or turns > 1) else 1200)

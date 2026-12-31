@@ -276,11 +276,14 @@ if (!(escrowFlop >= 0.5 && escrowFlop <= escrowCap && escrowCap <= 27.0)) {
 // escrow >= max(0.5, targetGn*2e-8*1.1). Rust enforces live_min.
 const tariffExempt = isBare || (contextReset && escrowFlop >= Math.max(0.5, targetGn * 2e-8 * 1.1)) || (!contextReset && turns >= 2 && escrowFlop >= 0.5 && escrowFlop <= 1.0); // #101 retained tariff-sized
 if (!tariffExempt && feeEstimate > 0.5 * escrowFlop) fail(`fee estimate ${feeEstimate} exceeds 50% of escrow ${escrowFlop} (ratio guard)`);
-if (turns >= 17 && !(escrowFlop >= 1.0 && escrowFlop <= 2.5)) {
-  fail(`long multi-turn (turns>=17) escrow must be 1.0-2.5, got ${env.MAX_FLOP}`);
+// #146 funded signed high-min esc<=27 (daemon-bounded);
+// friends/low unchanged 2.5.
+const longEscCap = env.FUNDED_SDK === '1' ? 27 : 2.5;
+if (turns >= 17 && !(escrowFlop >= 1.0 && escrowFlop <= longEscCap)) {
+  fail(`long multi-turn (turns>=17) escrow must be 1.0-${longEscCap}, got ${env.MAX_FLOP}`);
 }
-if (isLong && escrowFlop > 2.5) {
-  fail(`long multi-turn escrow cap 2.5 (funded 27 is a ceiling, never a target), got ${env.MAX_FLOP}`);
+if (isLong && escrowFlop > longEscCap) {
+  fail(`long multi-turn escrow cap ${longEscCap}, got ${env.MAX_FLOP}`);
 }
 
 
